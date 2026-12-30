@@ -164,6 +164,14 @@ async fn probe_or_reuse_session_configs(
     configs: Vec<McpServerConfig>,
     force_refresh: bool,
 ) -> SessionMcpSchemaSnapshot {
+    probe_or_reuse_configs(configs, force_refresh, true).await
+}
+
+async fn probe_or_reuse_configs(
+    configs: Vec<McpServerConfig>,
+    force_refresh: bool,
+    session_scope: bool,
+) -> SessionMcpSchemaSnapshot {
     let futs = configs.into_iter().map(|config| async move {
         let id_key = (config.name.clone(), config.spawn_identity());
         let lock = identity_probe_lock(&id_key.0, &id_key.1).await;
@@ -173,7 +181,18 @@ async fn probe_or_reuse_session_configs(
                 return (config, hit);
             }
         }
-        let probe = McpRegistry::from_session_configs_background(vec![config.clone()]);
+        let probe = if session_scope {
+            McpRegistry::from_session_configs_background(vec![config.clone()])
+        } else {
+            // Probe `global` servers in isolated project mode so `probe.shutdown()`
+            // actually tears down the short-lived child instead of leaving a
+            // persistent singleton inside `GlobalMcpPool`.
+            let mut isolated = config.clone();
+            if isolated.scope == McpScope::Global {
+                isolated.scope = McpScope::Project;
+            }
+            McpRegistry::from_non_session_configs_background(vec![isolated])
+        };
         let snapshot = probe_session_registry(probe, vec![config.clone()]).await;
         let status = snapshot
             .statuses
@@ -203,6 +222,22 @@ async fn probe_or_reuse_session_configs(
     });
     let results = futures::future::join_all(futs).await;
     assemble_session_snapshot(results)
+}
+
+/// Probe (or reuse `by_identity`) non-session (`project` / `global`) MCP server
+/// metadata via short-lived probes that immediately shut down after `tools/list`.
+pub async fn ensure_non_session_mcp_schema(
+    configs: Vec<McpServerConfig>,
+) -> SessionMcpSchemaSnapshot {
+    probe_or_reuse_configs(configs, false, false).await
+}
+
+/// Force-refresh non-session (`project` / `global`) MCP server metadata via
+/// short-lived probes that immediately shut down after `tools/list`.
+pub async fn refresh_non_session_mcp_schema(
+    configs: Vec<McpServerConfig>,
+) -> SessionMcpSchemaSnapshot {
+    probe_or_reuse_configs(configs, true, false).await
 }
 
 async fn probe_lock(project_dir: &Path) -> Arc<Mutex<()>> {

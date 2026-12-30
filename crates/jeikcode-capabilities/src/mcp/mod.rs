@@ -39,13 +39,13 @@ mod util;
 
 pub use client::{McpClient, McpToolInfo};
 pub use config::{
-    collect_merged_mcp_server_maps, global_mcp_path, load_all_mcp_configs, load_global_mcp_config,
-    load_mcp_config, merge_http_mcp_server_into_json_file,
-    merge_http_mcp_server_with_options_into_json_file, merge_http_oauth_mcp_server_into_json_file,
-    merge_stdio_mcp_server_into_json_file, merge_stdio_mcp_server_with_options_into_json_file,
-    read_raw_servers, remove_mcp_server_from_json_file, resolve_project_mcp_path,
-    strip_json_comments, McpHttpAuthConfig, McpOAuthConfig, McpScope, McpServerConfig,
-    McpTransportConfig,
+    collect_merged_mcp_server_maps, default_scope_for_source, global_mcp_path,
+    load_all_mcp_configs, load_global_mcp_config, load_mcp_config,
+    merge_http_mcp_server_into_json_file, merge_http_mcp_server_with_options_into_json_file,
+    merge_http_oauth_mcp_server_into_json_file, merge_stdio_mcp_server_into_json_file,
+    merge_stdio_mcp_server_with_options_into_json_file, read_raw_servers,
+    remove_mcp_server_from_json_file, resolve_project_mcp_path, strip_json_comments,
+    McpHttpAuthConfig, McpOAuthConfig, McpScope, McpServerConfig, McpTransportConfig,
 };
 pub use global_pool::GlobalMcpPool;
 pub use oauth::{
@@ -56,9 +56,10 @@ pub use pool::{CachedMcpRegistry, ProjectMcpHandle, ProjectMcpPool, MCP_CACHE_MA
 pub use registry::{project_trust_key, McpConnectEvent, McpRegistry};
 pub use schema_cache::{
     cached_global_session_mcp_schema, cached_global_session_mcp_schema_status,
-    cached_session_mcp_schema, ensure_global_session_mcp_schema, ensure_session_mcp_schema,
-    invalidate_global_session_mcp_schema, refresh_global_session_mcp_schema,
-    refresh_session_mcp_schema, SessionMcpSchemaSnapshot,
+    cached_session_mcp_schema, ensure_global_session_mcp_schema, ensure_non_session_mcp_schema,
+    ensure_session_mcp_schema, invalidate_global_session_mcp_schema,
+    refresh_global_session_mcp_schema, refresh_non_session_mcp_schema, refresh_session_mcp_schema,
+    SessionMcpSchemaSnapshot,
 };
 pub use search_tool::{
     approval_display_identity, approval_persist_target, unwrap_mcp_call_event_for_display,

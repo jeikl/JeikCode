@@ -75,7 +75,7 @@ jeikcode mcp logout github
 ### 1.4 常用字段
 
 - `description`：可选。用一句简短、精炼的话概括这个 MCP 的整体用途，让 Agent 更容易理解服务用途并正确配置；只写用途，不堆砌内部实现细节。省略时只显示服务名，服务下会列出全部已发现的工具名。
-- `scope`：进程共享范围。`"global"` 跨项目共用；`"project"` 为默认值，同项目共用；`"session"` 每会话独立进程并注入 `JEIKCODE_SESSION_ID`，闲置回收由 `[mcp.session] idle_ttl_secs` 控制。
+- `scope`：进程共享范围。`"global"` 跨项目共用（`~/.jeikcode/mcp.json` 缺省值）；`"project"` 同项目共用（`<workspace>/.mcp.json` / `<workspace>/.jeikcode/mcp.json` 缺省值）；`"session"` 每会话独立进程并注入 `JEIKCODE_SESSION_ID`。各作用域服务均先通过短命探针缓存元数据并在首次工具调用时按需启动，闲置回收由 `[mcp.session] idle_ttl_secs` 控制。
 - `maxConcurrentCalls`：单服务并发上限，范围 `1 ~ 64`，默认 `8`；有状态或单线程服务设为 `1`。
 - `disabled`：设为 `true` 临时停用该服务。
 

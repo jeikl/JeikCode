@@ -6,18 +6,104 @@
 
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
 use super::client::McpClient;
 use super::config::{McpServerConfig, McpTransportConfig};
 use super::transport_http::HttpClient;
 use super::transport_stdio::StdioClient;
-use super::types::ServerStatus;
+use super::types::{CallToolResult, InitializeResult, ListToolsResult, ServerStatus};
+
+struct GlobalCallGuard {
+    in_flight: Arc<AtomicUsize>,
+    last_activity: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl GlobalCallGuard {
+    fn enter(in_flight: &Arc<AtomicUsize>, last_activity: &Arc<std::sync::Mutex<Instant>>) -> Self {
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        *last_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+        Self {
+            in_flight: Arc::clone(in_flight),
+            last_activity: Arc::clone(last_activity),
+        }
+    }
+}
+
+impl Drop for GlobalCallGuard {
+    fn drop(&mut self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TrackedGlobalClient {
+    inner: Arc<dyn McpClient>,
+    in_flight: Arc<AtomicUsize>,
+    last_activity: Arc<std::sync::Mutex<Instant>>,
+}
+
+#[async_trait::async_trait]
+impl McpClient for TrackedGlobalClient {
+    async fn initialize(&mut self) -> Result<InitializeResult> {
+        anyhow::bail!("global pooled MCP client is already initialized")
+    }
+
+    async fn list_tools(&self) -> Result<ListToolsResult> {
+        self.inner.list_tools().await
+    }
+
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<CallToolResult> {
+        let _guard = GlobalCallGuard::enter(&self.in_flight, &self.last_activity);
+        self.inner.call_tool(tool_name, arguments).await
+    }
+
+    async fn call_tool_with_options(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        is_read_only: bool,
+    ) -> Result<CallToolResult> {
+        let _guard = GlobalCallGuard::enter(&self.in_flight, &self.last_activity);
+        self.inner
+            .call_tool_with_options(tool_name, arguments, is_read_only)
+            .await
+    }
+
+    fn server_name(&self) -> &str {
+        self.inner.server_name()
+    }
+
+    fn status(&self) -> ServerStatus {
+        self.inner.status()
+    }
+
+    async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+
+    fn kill_now(&self) {
+        self.inner.kill_now();
+    }
+}
 
 struct GlobalPoolEntry {
     client: Arc<dyn McpClient>,
     spawn_identity: String,
+    in_flight: Arc<AtomicUsize>,
+    last_activity: Arc<std::sync::Mutex<Instant>>,
 }
 
 /// Global singleton pool keyed by server name.
@@ -104,7 +190,14 @@ impl GlobalMcpPool {
         };
 
         client.initialize().await?;
-        let client_arc: Arc<dyn McpClient> = Arc::from(client);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let inner: Arc<dyn McpClient> = Arc::from(client);
+        let client_arc: Arc<dyn McpClient> = Arc::new(TrackedGlobalClient {
+            inner,
+            in_flight: Arc::clone(&in_flight),
+            last_activity: Arc::clone(&last_activity),
+        });
         super::register_mcp_client(&client_arc);
 
         let mut clients = self.clients.write().await;
@@ -113,6 +206,8 @@ impl GlobalMcpPool {
             GlobalPoolEntry {
                 client: Arc::clone(&client_arc),
                 spawn_identity: expected_id,
+                in_flight,
+                last_activity,
             },
         );
         Ok(client_arc)
@@ -147,6 +242,41 @@ impl GlobalMcpPool {
         for client in stale {
             client.shutdown().await;
         }
+    }
+
+    /// Shut down global shared transports that have had no `call_tool` activity
+    /// for at least `ttl` and have zero in-flight calls. Next `call_tool` lazily respawns.
+    pub async fn reap_idle(&self, ttl: Duration) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let _lifecycle = self.lifecycle.lock().await;
+        let stale: Vec<Arc<dyn McpClient>> = {
+            let mut clients = self.clients.write().await;
+            let drop_keys: Vec<String> = clients
+                .iter()
+                .filter(|(_, entry)| {
+                    if entry.in_flight.load(Ordering::Acquire) > 0 {
+                        return false;
+                    }
+                    let last = *entry
+                        .last_activity
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    last.elapsed() >= ttl
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            drop_keys
+                .into_iter()
+                .filter_map(|k| clients.remove(&k).map(|e| e.client))
+                .collect()
+        };
+        let count = stale.len();
+        for client in stale {
+            client.shutdown().await;
+        }
+        count
     }
 
     /// Tear down all global shared processes on host exit.
@@ -249,6 +379,8 @@ mod tests {
                 GlobalPoolEntry {
                     client: Arc::clone(&mock_client),
                     spawn_identity: config.spawn_identity(),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    last_activity: Arc::new(std::sync::Mutex::new(Instant::now())),
                 },
             );
         }
@@ -267,5 +399,40 @@ mod tests {
             pool.clients.read().await.is_empty(),
             "shutdown_all must drain clients"
         );
+    }
+
+    #[tokio::test]
+    async fn global_mcp_pool_reaps_idle_entries_and_spares_in_flight() {
+        let pool = GlobalMcpPool::new();
+        let mock_client: Arc<dyn McpClient> = Arc::new(MockConnectedClient);
+        let old_time = Instant::now() - Duration::from_secs(60);
+
+        {
+            let mut clients = pool.clients.write().await;
+            clients.insert(
+                "idle".to_string(),
+                GlobalPoolEntry {
+                    client: Arc::clone(&mock_client),
+                    spawn_identity: "id-idle".to_string(),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    last_activity: Arc::new(std::sync::Mutex::new(old_time)),
+                },
+            );
+            clients.insert(
+                "busy".to_string(),
+                GlobalPoolEntry {
+                    client: Arc::clone(&mock_client),
+                    spawn_identity: "id-busy".to_string(),
+                    in_flight: Arc::new(AtomicUsize::new(1)),
+                    last_activity: Arc::new(std::sync::Mutex::new(old_time)),
+                },
+            );
+        }
+
+        let reaped = pool.reap_idle(Duration::from_secs(10)).await;
+        assert_eq!(reaped, 1);
+        let clients = pool.clients.read().await;
+        assert!(!clients.contains_key("idle"));
+        assert!(clients.contains_key("busy"));
     }
 }

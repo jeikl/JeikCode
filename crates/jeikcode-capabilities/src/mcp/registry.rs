@@ -1141,6 +1141,81 @@ impl McpRegistry {
         registry
     }
 
+    /// Build a lazy non-session (`project` / `global`) registry that stays
+    /// catalog-ready from `schema_cache` and spawns transports only on `call_tool`.
+    /// When `trust_dir` is `Some`, untrusted project-source servers are withheld
+    /// and never inserted into `pending_configs`.
+    pub(crate) fn from_non_session_configs_lazy(
+        configs: Vec<McpServerConfig>,
+        trust_dir: Option<&std::path::Path>,
+        event_tx: Option<mpsc::UnboundedSender<McpConnectEvent>>,
+    ) -> Self {
+        let mut registry = Self::new();
+        registry.lazy_connect = true;
+        registry.connect_events = event_tx.or(registry.connect_events.clone());
+
+        let configs: Vec<_> = configs
+            .into_iter()
+            .filter(|config| config.scope != super::config::McpScope::Session)
+            .collect();
+        let (configs, blocked) = match trust_dir {
+            Some(project_dir) => Self::partition_by_trust(configs, project_dir),
+            None => (configs, Vec::new()),
+        };
+        for b in &blocked {
+            registry
+                .status_overrides
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(b.name.clone(), ServerStatus::BlockedUntrusted);
+            if let Some(tx) = &registry.connect_events {
+                let _ = tx.send(McpConnectEvent::BlockedUntrusted {
+                    name: b.name.clone(),
+                });
+            }
+        }
+        for config in &configs {
+            registry.apply_trust_from_config(config);
+            registry.record_server_description(&config.name, &config.description);
+        }
+        {
+            let mut names = match registry.configured_servers.write() {
+                Ok(names) => names,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            names.extend(configs.iter().map(|config| config.name.clone()));
+        }
+        {
+            let mut identities = registry
+                .configured_identities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for config in &configs {
+                identities.insert(config.name.clone(), config.spawn_identity());
+            }
+        }
+        {
+            let mut pending = match registry.pending_configs.write() {
+                Ok(pending) => pending,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for config in configs {
+                pending.insert(config.name.clone(), config);
+            }
+        }
+        registry.finish_initial_connections();
+        registry
+    }
+
+    pub(crate) fn pending_configs_snapshot(&self) -> Vec<McpServerConfig> {
+        self.pending_configs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn server_descriptions_snapshot(&self) -> BTreeMap<String, String> {
         self.server_descriptions
             .read()
@@ -1388,16 +1463,22 @@ impl McpRegistry {
     /// Spawn the session-owned transport on first use. No-op when already live
     /// or when this registry is the eager project/probe path.
     pub async fn ensure_server_connected(&self, server_name: &str) -> Result<()> {
-        if self.servers.read().await.contains_key(server_name) {
-            return Ok(());
+        if let Some(client) = self.servers.read().await.get(server_name).cloned() {
+            if matches!(client.status(), ServerStatus::Connected) {
+                return Ok(());
+            }
         }
         if !self.lazy_connect {
             anyhow::bail!("MCP server '{}' not found", server_name);
         }
         let lock = self.lazy_connect_lock(server_name).await;
         let _guard = lock.lock().await;
-        if self.servers.read().await.contains_key(server_name) {
-            return Ok(());
+        if let Some(client) = self.servers.read().await.get(server_name).cloned() {
+            if matches!(client.status(), ServerStatus::Connected) {
+                return Ok(());
+            }
+            // Drop stale handle (e.g. global singleton reaped while idle) before respawning.
+            self.servers.write().await.remove(server_name);
         }
         let config = self
             .pending_configs
@@ -1493,6 +1574,11 @@ impl McpRegistry {
                 config.name.clone(),
                 Arc::new(Semaphore::new(config.max_concurrent_calls)),
             );
+            self.failed_servers.write().await.remove(&config.name);
+            self.status_overrides
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&config.name);
             return Ok(());
         }
 
@@ -1838,17 +1924,37 @@ impl McpRegistry {
         if last.elapsed() < ttl {
             return false;
         }
-        let servers: Vec<Arc<dyn McpClient>> = {
+        let global_names = self
+            .global_pool_servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let servers: Vec<(String, Arc<dyn McpClient>)> = {
             let mut map = self.servers.write().await;
             if map.is_empty() {
                 return false;
             }
-            let clients: Vec<_> = map.values().cloned().collect();
-            map.clear();
-            clients
+            std::mem::take(&mut *map).into_iter().collect()
         };
-        for server in servers {
-            server.shutdown().await;
+        if self.lazy_connect {
+            let mut overrides = self
+                .status_overrides
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (name, client) in &servers {
+                if matches!(client.status(), ServerStatus::Connected) {
+                    overrides
+                        .entry(name.clone())
+                        .or_insert(ServerStatus::Connected);
+                }
+            }
+        }
+        // Only shut down transports owned by this registry; `scope=global`
+        // singletons are reclaimed by `GlobalMcpPool::reap_idle`.
+        for (name, server) in servers {
+            if !global_names.contains(&name) {
+                server.shutdown().await;
+            }
         }
         true
     }

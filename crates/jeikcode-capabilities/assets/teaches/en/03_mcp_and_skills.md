@@ -75,7 +75,7 @@ jeikcode mcp logout github
 ### 1.4 Common Fields
 
 - `description`: Optional. Summarize the MCP server's overall purpose in one short, concise sentence so the agent can understand and configure it correctly; describe only its purpose, not internal implementation details. When omitted, only the server name is shown, followed by all discovered tool names.
-- `scope`: Process sharing scope. `"global"` shares across all projects; `"project"` is the default and shares within a project; `"session"` spawns one process per session with `JEIKCODE_SESSION_ID` injected and idle cleanup controlled by `[mcp.session] idle_ttl_secs`.
+- `scope`: Process sharing scope. `"global"` shares across all projects (default in `~/.jeikcode/mcp.json`); `"project"` shares within a project (default in `<workspace>/.mcp.json` / `<workspace>/.jeikcode/mcp.json`); `"session"` spawns one process per session with `JEIKCODE_SESSION_ID` injected. All scopes cache metadata via short-lived probes, connect lazily on first tool call, and share idle cleanup controlled by `[mcp.session] idle_ttl_secs`.
 - `maxConcurrentCalls`: Concurrency cap per server, range `1 ~ 64`, default `8`; set `1` for stateful or single-threaded servers.
 - `disabled`: Set `true` to disable a server without deleting it.
 

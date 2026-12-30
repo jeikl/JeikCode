@@ -35550,6 +35550,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip the immediate startup tick so cold boot stays completely untouched.
             interval.tick().await;
+            let mut idle_heap_compacted_for_sqlite = false;
             loop {
                 interval.tick().await;
                 let idle_no_active = active_chats
@@ -35557,6 +35558,24 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                     .active_count
                     .load(std::sync::atomic::Ordering::Relaxed)
                     == 0;
+                if !idle_no_active {
+                    idle_heap_compacted_for_sqlite = false;
+                }
+                let mcp_idle_ttl_secs = jeikcode_config::config::McpClientConfig::load_effective()
+                    .session
+                    .idle_ttl_secs;
+                let mcp_reaped = if mcp_idle_ttl_secs > 0 {
+                    let ttl = std::time::Duration::from_secs(mcp_idle_ttl_secs);
+                    let parked_proj = jeikcode_capabilities::mcp::ProjectMcpPool::global()
+                        .reap_idle(ttl)
+                        .await;
+                    let reaped_global = jeikcode_capabilities::mcp::GlobalMcpPool::global()
+                        .reap_idle(ttl)
+                        .await;
+                    parked_proj.saturating_add(reaped_global)
+                } else {
+                    0
+                };
                 let evicted_dtc = sweep_idle_display_transcript_cache();
                 let evicted_dc = if idle_no_active {
                     sweep_idle_display_cache()
@@ -35598,25 +35617,43 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                 }
                 let mut sqlite_trimmed = false;
                 let mut evicted_sc = 0usize;
+                let mut evicted_sqlite_shards = 0usize;
                 if idle_no_active {
                     evicted_sc = jeikcode_capabilities::session::sweep_idle_session_caches(
                         std::time::Duration::from_secs(10 * 60),
                     );
+                    evicted_sqlite_shards =
+                        jeikcode_capabilities::session::evict_idle_session_shards(
+                            std::time::Duration::from_secs(10 * 60),
+                        );
                     jeikcode_capabilities::codeintel::shrink_idle_codeintel_db();
                     sqlite_trimmed = true;
                 }
+                let should_compact_sqlite = evicted_sqlite_shards > 0
+                    || (sqlite_trimmed && !idle_heap_compacted_for_sqlite);
                 if evicted_dc == 0
                     && !models_evicted
                     && !ci_tier2
-                    && (evicted_dtc > 0 || bash_evicted > 0 || evicted_sc > 0)
+                    && (evicted_dtc > 0
+                        || bash_evicted > 0
+                        || evicted_sc > 0
+                        || mcp_reaped > 0
+                        || should_compact_sqlite)
                 {
                     perf_os::compact_process_heap();
                 }
+                if sqlite_trimmed {
+                    idle_heap_compacted_for_sqlite = true;
+                }
                 if has_collect_hook
-                    && (ci_tier2 || models_evicted || evicted_dc > 0 || idle_no_active)
+                    && (ci_tier2
+                        || models_evicted
+                        || evicted_dc > 0
+                        || mcp_reaped > 0
+                        || idle_no_active)
                 {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = (evicted_dtc, sqlite_trimmed);
+                        let _ = evicted_dtc;
                         jeikcode_capabilities::session::perf_trace::record_phase_mem(
                             "mi_collect_before",
                         );

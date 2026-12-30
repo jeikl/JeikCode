@@ -187,7 +187,7 @@ struct McpServerEntry {
     )]
     max_concurrent_calls: Option<usize>,
     #[serde(default)]
-    scope: McpScope,
+    scope: Option<McpScope>,
 }
 
 use serde::Deserialize;
@@ -386,15 +386,33 @@ fn load_config_file(path: &Path, source: McpConfigSource) -> Result<Vec<McpServe
         if entry.disabled && entry.command.is_none() && entry.url.is_none() {
             continue;
         }
-        let mut config = server_entry_to_config(&name, entry)?;
-        config.source = source;
+        let config = server_entry_to_config_for_source(&name, entry, source)?;
         configs.push(config);
     }
 
     Ok(configs)
 }
 
+/// Default process ownership scope when a config entry omits `scope`.
+/// User-level (`~/.jeikcode/mcp.json`) servers default to `Global` so generic
+/// tools share one process across projects; project-level configs default to
+/// `Project` to keep repository boundaries isolated.
+pub fn default_scope_for_source(source: McpConfigSource) -> McpScope {
+    match source {
+        McpConfigSource::User => McpScope::Global,
+        McpConfigSource::Project => McpScope::Project,
+    }
+}
+
 fn server_entry_to_config(name: &str, entry: McpServerEntry) -> Result<McpServerConfig> {
+    server_entry_to_config_for_source(name, entry, McpConfigSource::Project)
+}
+
+fn server_entry_to_config_for_source(
+    name: &str,
+    entry: McpServerEntry,
+    source: McpConfigSource,
+) -> Result<McpServerConfig> {
     let trust = entry.trust;
     let disabled = entry.disabled;
     let transport = if let Some(command) = entry.command {
@@ -454,11 +472,13 @@ fn server_entry_to_config(name: &str, entry: McpServerEntry) -> Result<McpServer
         disabled,
         description: entry.description.unwrap_or_default(),
         config: transport,
-        source: McpConfigSource::Project, // default; overwritten by load_config_file
+        source,
         trust,
         auto_approve: entry.auto_approve,
         max_concurrent_calls,
-        scope: entry.scope,
+        scope: entry
+            .scope
+            .unwrap_or_else(|| default_scope_for_source(source)),
     })
 }
 
@@ -1480,6 +1500,37 @@ mod tests {
             r#"{"mcpServers":{"bad":{"command":"bad","scope":"invalid_scope"}}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn user_config_defaults_to_global_and_preserves_explicit_project_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user-mcp.json");
+        std::fs::write(
+            &user_path,
+            r#"{
+              "mcpServers": {
+                "shared-default": { "command": "echo" },
+                "explicit-project": { "command": "echo", "scope": "project" },
+                "explicit-session": { "command": "echo", "scope": "session" }
+              }
+            }"#,
+        )
+        .unwrap();
+        let user_cfgs = load_config_file(&user_path, McpConfigSource::User).unwrap();
+        let by_name: BTreeMap<_, _> = user_cfgs.into_iter().map(|c| (c.name, c.scope)).collect();
+        assert_eq!(by_name["shared-default"], McpScope::Global);
+        assert_eq!(by_name["explicit-project"], McpScope::Project);
+        assert_eq!(by_name["explicit-session"], McpScope::Session);
+
+        let proj_path = dir.path().join("project-mcp.json");
+        std::fs::write(
+            &proj_path,
+            r#"{ "mcpServers": { "repo-local": { "command": "echo" } } }"#,
+        )
+        .unwrap();
+        let proj_cfgs = load_config_file(&proj_path, McpConfigSource::Project).unwrap();
+        assert_eq!(proj_cfgs[0].scope, McpScope::Project);
     }
 
     #[test]

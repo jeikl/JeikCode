@@ -71,7 +71,11 @@ impl ProjectMcpPool {
         if let Some(existing) = self.global_slot.read().await.clone() {
             return existing;
         }
-        let registry = Arc::new(McpRegistry::from_global_config_background());
+        let configs = super::config::load_global_mcp_config().unwrap_or_default();
+        let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
+            configs, None, None,
+        ));
+        spawn_non_session_schema_hydration(registry.clone(), false);
         spawn_mcp_registry_warmup(registry.clone());
         tokio::spawn(async {
             let _ = super::schema_cache::ensure_global_session_mcp_schema().await;
@@ -160,7 +164,10 @@ impl ProjectMcpPool {
                 return existing;
             }
         }
-        let registry = Arc::new(McpRegistry::from_non_session_configs_background(uncovered));
+        let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
+            uncovered, None, None,
+        ));
+        spawn_non_session_schema_hydration(registry.clone(), false);
         spawn_mcp_registry_warmup(registry.clone());
         let stale = {
             let mut slot = self.global_slot.write().await;
@@ -190,7 +197,11 @@ impl ProjectMcpPool {
         super::GlobalMcpPool::global().reconcile_from_disk().await;
         super::schema_cache::invalidate_global_session_mcp_schema().await;
         let _lifecycle = self.global_lifecycle.lock().await;
-        let registry = Arc::new(McpRegistry::from_global_config_background());
+        let configs = super::config::load_global_mcp_config().unwrap_or_default();
+        let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
+            configs, None, None,
+        ));
+        spawn_non_session_schema_hydration(registry.clone(), true);
         spawn_mcp_registry_warmup(registry.clone());
         let stale = {
             let mut slot = self.global_slot.write().await;
@@ -244,7 +255,13 @@ impl ProjectMcpPool {
         let project_dir = project_key(project_dir);
         super::schema_cache::refresh_session_mcp_schema(&project_dir).await;
         let _lifecycle = self.lifecycle.lock().await;
-        let registry = Arc::new(McpRegistry::from_config_background(&project_dir));
+        let configs = super::config::load_mcp_config(&project_dir).unwrap_or_default();
+        let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
+            configs,
+            Some(&project_dir),
+            None,
+        ));
+        spawn_non_session_schema_hydration(registry.clone(), true);
         spawn_mcp_registry_warmup(registry.clone());
         let (stale, evicted) = {
             let mut slots = self.slots.write().await;
@@ -356,7 +373,13 @@ impl ProjectMcpPool {
             }
         }
 
-        let registry = Arc::new(McpRegistry::from_config_background(project_dir));
+        let configs = super::config::load_mcp_config(project_dir).unwrap_or_default();
+        let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
+            configs,
+            Some(project_dir),
+            None,
+        ));
+        spawn_non_session_schema_hydration(registry.clone(), false);
         spawn_mcp_registry_warmup(registry.clone());
         tokio::spawn({
             let project_dir = project_dir.to_path_buf();
@@ -379,6 +402,33 @@ impl ProjectMcpPool {
         };
         shutdown_slot(evicted).await;
         registry
+    }
+
+    /// Park idle project/global-slot transports after `ttl` of `call_tool` inactivity.
+    /// Keeps schema caches hydrated so the next `call_tool` lazily respawns.
+    pub async fn reap_idle(&self, ttl: std::time::Duration) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let registries: Vec<Arc<McpRegistry>> = {
+            let mut out = Vec::new();
+            let slots = self.slots.read().await;
+            for slot in slots.values() {
+                out.push(slot.registry.clone());
+            }
+            drop(slots);
+            if let Some(global) = self.global_slot.read().await.clone() {
+                out.push(global);
+            }
+            out
+        };
+        let mut parked = 0usize;
+        for registry in registries {
+            if registry.park_if_idle(ttl).await {
+                parked += 1;
+            }
+        }
+        parked
     }
 
     /// Explicit owner shutdown for long-lived drivers. Draining the map first
@@ -472,6 +522,26 @@ async fn shutdown_distinct(stale: Option<ProjectMcpSlot>, current: &Arc<McpRegis
             stale.registry.shutdown().await;
         }
     }
+}
+
+fn spawn_non_session_schema_hydration(registry: Arc<McpRegistry>, force_refresh: bool) {
+    let configs = registry.pending_configs_snapshot();
+    if configs.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let snapshot = tokio::select! {
+            snapshot = async {
+                if force_refresh {
+                    super::schema_cache::refresh_non_session_mcp_schema(configs).await
+                } else {
+                    super::schema_cache::ensure_non_session_mcp_schema(configs).await
+                }
+            } => snapshot,
+            _ = registry.wait_for_cancellation() => return,
+        };
+        registry.hydrate_session_schema(&snapshot).await;
+    });
 }
 
 fn spawn_mcp_registry_warmup(registry: Arc<McpRegistry>) {

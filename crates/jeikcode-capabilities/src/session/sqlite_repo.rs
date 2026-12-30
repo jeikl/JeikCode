@@ -503,19 +503,21 @@ impl SqliteSessionStore {
         let gen = summary.generation.max(1) as i64;
         let ts = summary.updated_at_ms as i64;
         let meta_json = serde_json::to_string(summary).map_err(io_err)?;
-        self.engine.shards[shard_idx].write_immediate(move |tx| {
-            tx.execute(
-                "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
+        self.engine
+            .shard_at(shard_idx)?
+            .write_immediate(move |tx| {
+                tx.execute(
+                    "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
                  VALUES (?1, ?2, 1, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET
                      generation = MAX(session_heads.generation, excluded.generation),
                      meta_json = excluded.meta_json,
                      updated_at_ms = excluded.updated_at_ms",
-                params![sid, gen, meta_json, ts],
-            )
-            .map_err(io_err)?;
-            Ok(())
-        })?;
+                    params![sid, gen, meta_json, ts],
+                )
+                .map_err(io_err)?;
+                Ok(())
+            })?;
 
         let s = summary.clone();
         self.engine.catalog.write_immediate(move |tx| {
@@ -611,7 +613,7 @@ impl SqliteSessionStore {
         let part_kinds: Vec<String> = item.parts.iter().map(|p| p.part_kind.clone()).collect();
         let seq = self
             .engine
-            .shard(&item.session_id)
+            .shard(&item.session_id)?
             .write_immediate(move |tx| {
                 // Invariant 3: idempotency check BEFORE incrementing `next_seq`.
                 if let Some(cid) = item_w.client_input_id.as_deref() {
@@ -755,7 +757,7 @@ impl SqliteSessionStore {
         let sid = session_id.to_string();
         let blob = compress_zstd_bytes(partial_bytes);
         let ts = now_ms().max(0);
-        self.engine.shard(session_id).write_group_async(move |tx| {
+        self.engine.shard(session_id)?.write_group_async(move |tx| {
             tx.execute(
                 "INSERT INTO stream_checkpoints (
                      session_id, turn_id, seq_anchor, partial_blob, updated_at_ms
@@ -781,7 +783,7 @@ impl SqliteSessionStore {
     ) -> io::Result<Vec<StoredTimelineItem>> {
         let cap = limit.clamp(1, 500) as i64;
         let upper = before_seq.map(|s| s as i64).unwrap_or(i64::MAX);
-        self.engine.shard(session_id).with_reader(|conn| {
+        self.engine.shard(session_id)?.with_reader(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, session_id, seq, turn_id, role, item_kind, audience,
@@ -851,7 +853,7 @@ impl SqliteSessionStore {
     pub fn truncate_after_seq(&self, session_id: &str, keep_through_seq: u64) -> io::Result<u64> {
         let sid = session_id.to_string();
         let ts = now_ms().max(0);
-        let new_gen = self.engine.shard(session_id).write_immediate(move |tx| {
+        let new_gen = self.engine.shard(session_id)?.write_immediate(move |tx| {
             tx.execute(
                 "DELETE FROM timeline_items WHERE session_id = ?1 AND seq > ?2",
                 params![sid, keep_through_seq as i64],
@@ -924,7 +926,7 @@ impl SqliteSessionStore {
         let blob_bytes = prepared.payload_blob.len() as u64;
         let sid = session_id.to_string();
         let ts = now_ms().max(0);
-        let res = self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id)?.write_immediate(move |tx| {
             let updated = tx
                 .execute(
                     "UPDATE session_heads
@@ -977,7 +979,7 @@ impl SqliteSessionStore {
     pub fn load_context_snapshot(&self, session_id: &str) -> io::Result<Option<SessionSnapshot>> {
         let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let head_stamp: Option<SnapshotHeadStamp> =
-            self.engine.shard(session_id).with_reader(|conn| {
+            self.engine.shard(session_id)?.with_reader(|conn| {
                 conn.query_row(
                     "SELECT cache_epoch, turn_counter, request_counter, updated_at_ms
                      FROM session_heads WHERE id = ?1",
@@ -1011,7 +1013,7 @@ impl SqliteSessionStore {
             }
         }
         let epoch = context_snapshot_cache_epoch().load(Ordering::Acquire);
-        let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
+        let blob: Option<Vec<u8>> = self.engine.shard(session_id)?.with_reader(|conn| {
             conn.query_row(
                 "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
                 params![session_id],
@@ -1091,7 +1093,7 @@ impl SqliteSessionStore {
         let blob = compress_zstd_bytes(bytes);
         let raw_len = bytes.len() as i64;
         let ts = now_ms().max(0);
-        let res = self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id)?.write_immediate(move |tx| {
             if doc_kind_uses_chunks(&kind) {
                 tx.execute(
                     "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
@@ -1132,7 +1134,7 @@ impl SqliteSessionStore {
         let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let res = self
             .engine
-            .shard(session_id)
+            .shard(session_id)?
             .with_reader(|conn| load_session_doc_in_conn(conn, session_id, doc_kind));
         if let Some(start) = trace_start {
             let bytes = res
@@ -1159,7 +1161,7 @@ impl SqliteSessionStore {
         byte_offset: u64,
     ) -> io::Result<Option<Vec<u8>>> {
         let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
-        let res = self.engine.shard(session_id).with_reader(|conn| {
+        let res = self.engine.shard(session_id)?.with_reader(|conn| {
             load_session_doc_from_offset_in_conn(conn, session_id, doc_kind, byte_offset)
         });
         if let Some(start) = trace_start {
@@ -1184,7 +1186,7 @@ impl SqliteSessionStore {
         doc_kind: &str,
     ) -> io::Result<Option<(u64, u64)>> {
         let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
-        let res = self.engine.shard(session_id).with_reader(|conn| {
+        let res = self.engine.shard(session_id)?.with_reader(|conn| {
             conn.query_row(
                 "SELECT raw_len, updated_at_ms FROM session_docs
                  WHERE session_id = ?1 AND doc_kind = ?2",
@@ -1207,7 +1209,7 @@ impl SqliteSessionStore {
         let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let sid = session_id.to_string();
         let kind = doc_kind.to_string();
-        let res = self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id)?.write_immediate(move |tx| {
             if doc_kind_uses_chunks(&kind) {
                 tx.execute(
                     "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
@@ -1249,7 +1251,7 @@ impl SqliteSessionStore {
         let written_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mutated_w = Arc::clone(&mutated);
         let written_w = Arc::clone(&written_bytes);
-        let res = self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id)?.write_immediate(move |tx| {
             let decoded = load_session_doc_in_conn(tx, &sid, &kind)?;
             let (mutation, value) = f(decoded)?;
             match mutation {
@@ -1329,7 +1331,7 @@ impl SqliteSessionStore {
         let extra = append.to_vec();
         let extra_len = extra.len() as u64;
         let ts = now_ms().max(0);
-        let res = self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id)?.write_immediate(move |tx| {
             let existing: Option<(Vec<u8>, i64)> = tx
                 .query_row(
                     "SELECT payload_blob, raw_len FROM session_docs
@@ -1503,7 +1505,7 @@ impl SqliteSessionStore {
         let tail = tail_bytes.to_vec();
         let tail_len = tail.len() as u64;
         let ts = now_ms().max(0);
-        let spliced = self.engine.shard(session_id).write_immediate(move |tx| {
+        let spliced = self.engine.shard(session_id)?.write_immediate(move |tx| {
             let Some((blob, raw_len)) = tx
                 .query_row(
                     "SELECT payload_blob, raw_len FROM session_docs
@@ -1712,10 +1714,12 @@ impl SqliteSessionStore {
         let gen = summary.generation.max(1) as i64;
         let ts = summary.updated_at_ms as i64;
         let json_owned = meta_json.to_string();
-        self.engine.shards[shard_idx].write_immediate(move |tx| {
-            if let Some(ref prepared) = snap_entry {
-                tx.execute(
-                    "INSERT INTO session_heads (
+        self.engine
+            .shard_at(shard_idx)?
+            .write_immediate(move |tx| {
+                if let Some(ref prepared) = snap_entry {
+                    tx.execute(
+                        "INSERT INTO session_heads (
                          id, generation, next_seq, cache_epoch, turn_counter, request_counter,
                          meta_json, updated_at_ms
                      ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)
@@ -1726,30 +1730,30 @@ impl SqliteSessionStore {
                          request_counter = excluded.request_counter,
                          meta_json = excluded.meta_json,
                          updated_at_ms = excluded.updated_at_ms",
-                    params![
-                        sid,
-                        gen,
-                        prepared.cache_epoch,
-                        prepared.turn_counter,
-                        prepared.request_counter,
-                        json_owned,
-                        ts,
-                    ],
-                )
-                .map_err(io_err)?;
-                tx.execute(
-                    "INSERT INTO context_snapshots (
+                        params![
+                            sid,
+                            gen,
+                            prepared.cache_epoch,
+                            prepared.turn_counter,
+                            prepared.request_counter,
+                            json_owned,
+                            ts,
+                        ],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
+                        "INSERT INTO context_snapshots (
                          session_id, cache_epoch, payload_blob, updated_at_ms
                      ) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(session_id) DO UPDATE SET
                          cache_epoch = excluded.cache_epoch,
                          payload_blob = excluded.payload_blob,
                          updated_at_ms = excluded.updated_at_ms",
-                    params![sid, prepared.cache_epoch, &prepared.payload_blob, ts],
-                )
-                .map_err(io_err)?;
-            } else {
-                tx.execute(
+                        params![sid, prepared.cache_epoch, &prepared.payload_blob, ts],
+                    )
+                    .map_err(io_err)?;
+                } else {
+                    tx.execute(
                     "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
                      VALUES (?1, ?2, 1, ?3, ?4)
                      ON CONFLICT(id) DO UPDATE SET
@@ -1759,22 +1763,22 @@ impl SqliteSessionStore {
                     params![sid, gen, json_owned, ts],
                 )
                 .map_err(io_err)?;
-            }
-            if let Some((payload_blob, raw_len)) = pres_entry {
-                tx.execute(
-                    "INSERT INTO session_docs (
+                }
+                if let Some((payload_blob, raw_len)) = pres_entry {
+                    tx.execute(
+                        "INSERT INTO session_docs (
                          session_id, doc_kind, payload_blob, raw_len, updated_at_ms
                      ) VALUES (?1, 'presentation', ?2, ?3, ?4)
                      ON CONFLICT(session_id, doc_kind) DO UPDATE SET
                          payload_blob = excluded.payload_blob,
                          raw_len = excluded.raw_len,
                          updated_at_ms = excluded.updated_at_ms",
-                    params![sid, payload_blob, raw_len, ts],
-                )
-                .map_err(io_err)?;
-            }
-            Ok(())
-        })?;
+                        params![sid, payload_blob, raw_len, ts],
+                    )
+                    .map_err(io_err)?;
+                }
+                Ok(())
+            })?;
         invalidate_context_snapshot_cache(self.engine.data_dir(), &summary.id);
         self.upsert_catalog_summary(
             summary,
@@ -1810,7 +1814,7 @@ impl SqliteSessionStore {
     }
 
     pub fn load_raw_meta_json(&self, session_id: &str) -> io::Result<Option<String>> {
-        self.engine.shard(session_id).with_reader(|conn| {
+        self.engine.shard(session_id)?.with_reader(|conn| {
             conn.query_row(
                 "SELECT meta_json FROM session_heads WHERE id = ?1",
                 params![session_id],
@@ -1822,7 +1826,7 @@ impl SqliteSessionStore {
     }
 
     pub fn stat_session_meta(&self, session_id: &str) -> io::Result<Option<(u64, u64)>> {
-        self.engine.shard(session_id).with_reader(|conn| {
+        self.engine.shard(session_id)?.with_reader(|conn| {
             conn.query_row(
                 "SELECT LENGTH(CAST(meta_json AS BLOB)), updated_at_ms
                  FROM session_heads WHERE id = ?1",
@@ -1843,7 +1847,7 @@ impl SqliteSessionStore {
         if self.stat_session_meta(session_id)?.is_some() {
             return Ok(true);
         }
-        let has_snap = self.engine.shard(session_id).with_reader(|conn| {
+        let has_snap = self.engine.shard(session_id)?.with_reader(|conn| {
             conn.query_row(
                 "SELECT 1 FROM context_snapshots WHERE session_id = ?1",
                 params![session_id],
@@ -1971,7 +1975,7 @@ impl SqliteSessionStore {
     pub fn list_doc_session_ids(&self, doc_kind: &str) -> io::Result<Vec<String>> {
         let mut ids = std::collections::BTreeSet::new();
         for idx in 0..self.engine.shard_count() {
-            let chunk: Vec<String> = self.engine.shards[idx].with_reader(|conn| {
+            let chunk: Vec<String> = self.engine.shard_at(idx)?.with_reader(|conn| {
                 let mut stmt = conn
                     .prepare("SELECT DISTINCT session_id FROM session_docs WHERE doc_kind = ?1")
                     .map_err(io_err)?;
@@ -2044,7 +2048,7 @@ impl SqliteSessionStore {
 
     pub fn delete_timeline_items_for_session(&self, session_id: &str) -> io::Result<()> {
         let sid = session_id.to_string();
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        self.engine.shard(session_id)?.write_immediate(move |tx| {
             tx.execute(
                 "DELETE FROM timeline_items WHERE session_id = ?1",
                 params![sid],
@@ -2085,7 +2089,7 @@ impl SqliteSessionStore {
             return Ok(());
         }
         let sid = session_id.to_string();
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        self.engine.shard(session_id)?.write_immediate(move |tx| {
             let has_head = tx
                 .query_row(
                     "SELECT 1 FROM session_heads WHERE id = ?1",
@@ -2323,7 +2327,7 @@ impl SqliteSessionStore {
     /// Delete shard rows first, mark deleted in `catalog.db`, then release `blob_refs` (2-phase GC).
     pub fn delete_session_hard(&self, session_id: &str) -> io::Result<()> {
         let sid = session_id.to_string();
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        self.engine.shard(session_id)?.write_immediate(move |tx| {
             tx.execute(
                 "DELETE FROM session_doc_chunks WHERE session_id = ?1",
                 params![sid],
@@ -2496,15 +2500,18 @@ impl SqliteSessionStore {
         }
         let use_fts = q.chars().count() >= 3;
         let cap = limit_per_shard.clamp(1, 100) as i64;
-        let shards = &self.engine.shards;
+        let engine = &self.engine;
+        let shard_count = engine.shard_count();
         let mut results: Vec<TimelineSearchHit> = std::thread::scope(|scope| {
-            let handles: Vec<_> = shards
-                .iter()
-                .map(|shard| {
+            let handles: Vec<_> = (0..shard_count)
+                .map(|idx| {
                     scope.spawn(move || -> Vec<TimelineSearchHit> {
                         if cancel.load(Ordering::Relaxed) {
                             return Vec::new();
                         }
+                        let Ok(shard) = engine.shard_at(idx) else {
+                            return Vec::new();
+                        };
                         shard
                             .with_reader(|conn| {
                                 if use_fts {
@@ -2718,6 +2725,7 @@ mod tests {
                     let head_counters: (i64, i64, i64) = st
                         .engine
                         .shard(&sid)
+                        .unwrap()
                         .with_reader(|conn| {
                             conn.query_row(
                                 "SELECT cache_epoch, turn_counter, request_counter FROM session_heads WHERE id = ?1",
@@ -2835,6 +2843,7 @@ mod tests {
 
         let (header_blob, chunk_meta): (Vec<u8>, Vec<(i64, i64, i64)>) = engine
             .shard("s-fresh")
+            .unwrap()
             .with_reader(|conn| {
                 let blob: Vec<u8> = conn
                     .query_row(
@@ -2927,6 +2936,7 @@ mod tests {
             .unwrap();
         let legacy_chunks_after_set: i64 = engine
             .shard("s-legacy")
+            .unwrap()
             .with_reader(|conn| {
                 conn.query_row(
                     "SELECT COUNT(*) FROM session_doc_chunks WHERE session_id='s-legacy'",
@@ -2946,6 +2956,7 @@ mod tests {
         store.delete_session_hard("s-del").unwrap();
         let leftover_chunks: i64 = engine
             .shard("s-fresh")
+            .unwrap()
             .with_reader(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM session_doc_chunks", [], |r| r.get(0))
                     .map_err(io_err)
@@ -2964,6 +2975,7 @@ mod tests {
         let sid = "s-tl-diff";
         engine
             .shard(sid)
+            .unwrap()
             .write_immediate(move |tx| {
                 tx.execute(
                     "INSERT INTO session_heads (id, generation, next_seq, cache_epoch, turn_counter, request_counter, meta_json, updated_at_ms)
@@ -3005,6 +3017,7 @@ mod tests {
         // 记录无变更前后的写连接 `total_changes()`，证明未改动行不会触发 `timeline_au` 重写 FTS5。
         let before_write: i64 = engine
             .shard(sid)
+            .unwrap()
             .write_immediate(|tx| {
                 tx.query_row("SELECT total_changes()", [], |r| r.get(0))
                     .map_err(io_err)
@@ -3020,6 +3033,7 @@ mod tests {
 
         let after_noop: i64 = engine
             .shard(sid)
+            .unwrap()
             .write_immediate(|tx| {
                 tx.query_row("SELECT total_changes()", [], |r| r.get(0))
                     .map_err(io_err)
@@ -3039,6 +3053,7 @@ mod tests {
         store.index_timeline_rows(sid, updated_rows, true).unwrap();
         let hits = engine
             .shard(sid)
+            .unwrap()
             .with_reader(|conn| {
                 let old_cnt: i64 = conn
                     .query_row(
@@ -3071,6 +3086,7 @@ mod tests {
         store.index_timeline_rows(sid, vec![notice], false).unwrap();
         let final_counts = engine
             .shard(sid)
+            .unwrap()
             .with_reader(|conn| {
                 let total: i64 = conn
                     .query_row(
@@ -3102,6 +3118,7 @@ mod tests {
         let sid = "s-tl-insert-order";
         engine
             .shard(sid)
+            .unwrap()
             .write_immediate(move |tx| {
                 tx.execute(
                     "INSERT INTO session_heads (id, generation, next_seq, cache_epoch, turn_counter, request_counter, meta_json, updated_at_ms)
@@ -3173,6 +3190,7 @@ mod tests {
 
         let (ordered, fts_ok, fts_notice, next_seq) = engine
             .shard(sid)
+            .unwrap()
             .with_reader(|conn| {
                 let mut stmt = conn
                     .prepare(
@@ -3271,6 +3289,7 @@ mod tests {
         // 验证前两个 chunk 未被删除重写（原 chunk_idx 与 byte_offset 保持不变）。
         let chunks: Vec<(i64, i64, i64)> = engine
             .shard("s-sp")
+            .unwrap()
             .with_reader(|conn| {
                 let mut stmt = conn
                     .prepare(

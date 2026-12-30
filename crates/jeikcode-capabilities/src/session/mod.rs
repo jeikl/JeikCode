@@ -228,6 +228,19 @@ pub fn sweep_idle_session_caches(snapshot_ttl: std::time::Duration) -> usize {
     }
 }
 
+/// Close idle SQLite session shard handles (and their OS writer threads) after `idle_ttl`.
+pub fn evict_idle_session_shards(idle_ttl: std::time::Duration) -> usize {
+    #[cfg(feature = "codeintel")]
+    {
+        sqlite_engine::evict_idle_shared_engines(idle_ttl)
+    }
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = idle_ttl;
+        0
+    }
+}
+
 /// The jeikcode config/data root — delegates to the crate-shared
 /// [`crate::paths::config_dir`] (one home for the rule + its documented `sudo`
 /// divergence from production).

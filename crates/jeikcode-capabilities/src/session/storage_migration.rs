@@ -3162,7 +3162,8 @@ mod tests {
 
             // Check total timeline rows and verify live FTS trigger was restored cleanly.
             let mut total_tl = 0usize;
-            for shard in &store.engine().shards {
+            for idx in 0..store.engine().shard_count() {
+                let shard = store.engine().shard_at(idx).unwrap();
                 let n: i64 = shard
                     .with_reader(|c| {
                         c.query_row("SELECT COUNT(*) FROM timeline_items", [], |r| r.get(0))

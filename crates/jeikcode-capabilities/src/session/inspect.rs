@@ -332,7 +332,9 @@ mod tests {
             .unwrap();
 
         let sid_clone = sid.clone();
-        engine.shards[shard_id]
+        engine
+            .shard_at(shard_id)
+            .unwrap()
             .write_immediate(move |tx| {
                 tx.execute(
                     "INSERT INTO session_heads (id, generation, next_seq, cache_epoch, turn_counter, request_counter, meta_json, updated_at_ms)

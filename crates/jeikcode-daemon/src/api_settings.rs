@@ -519,7 +519,7 @@ fn dto_to_entry_value(
     }
     if let Some(scope) = &entry.scope {
         let trimmed = scope.trim();
-        if !trimmed.is_empty() && trimmed != "project" {
+        if !trimmed.is_empty() {
             if !matches!(trimmed, "global" | "project" | "session") {
                 return Err(format!(
                     "MCP server '{}' has invalid scope '{trimmed}' (expected global, project, or session)",

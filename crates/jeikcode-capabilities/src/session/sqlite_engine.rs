@@ -44,6 +44,7 @@ static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>
     OnceLock::new();
 
 /// Non-blocking `PRAGMA shrink_memory` across all cached sharded SQLite engines.
+/// Only touches already-open shard slots (never wakes cold shards).
 pub fn shrink_memory_shared_engines() {
     let Some(cache) = SHARED_ENGINES.get() else {
         return;
@@ -53,14 +54,34 @@ pub fn shrink_memory_shared_engines() {
     };
     for engine in guard.values() {
         engine.catalog.try_shrink_memory();
-        for shard in &engine.shards {
-            shard.try_shrink_memory();
+        for slot in &engine.shards {
+            if let Ok(open_guard) = slot.state.try_lock() {
+                if let Some(open) = open_guard.as_ref() {
+                    open.handle.try_shrink_memory();
+                }
+            }
         }
     }
 }
 
-/// Non-blocking idle `PRAGMA wal_checkpoint(PASSIVE)` for any shard/catalog whose
-/// `-wal` file reached `min_wal_bytes`. Never waits on foreground readers or writers.
+/// Close idle shard handles across all cached sharded SQLite engines without
+/// touching cold slots or blocking foreground requests.
+pub fn evict_idle_shared_engines(ttl: std::time::Duration) -> usize {
+    let Some(cache) = SHARED_ENGINES.get() else {
+        return 0;
+    };
+    let Ok(guard) = cache.try_lock() else {
+        return 0;
+    };
+    let mut evicted = 0usize;
+    for engine in guard.values() {
+        evicted = evicted.saturating_add(engine.evict_idle_shards(ttl));
+    }
+    evicted
+}
+
+/// Non-blocking idle `PRAGMA wal_checkpoint(PASSIVE)` for any already-open shard/catalog
+/// whose `-wal` file reached `min_wal_bytes`. Never waits on foreground readers or writers.
 pub fn passive_checkpoint_shared_engines(min_wal_bytes: u64) {
     let Some(cache) = SHARED_ENGINES.get() else {
         return;
@@ -70,8 +91,12 @@ pub fn passive_checkpoint_shared_engines(min_wal_bytes: u64) {
     };
     for engine in guard.values() {
         engine.catalog.try_passive_checkpoint_wal(min_wal_bytes);
-        for shard in &engine.shards {
-            shard.try_passive_checkpoint_wal(min_wal_bytes);
+        for slot in &engine.shards {
+            if let Ok(open_guard) = slot.state.try_lock() {
+                if let Some(open) = open_guard.as_ref() {
+                    open.handle.try_passive_checkpoint_wal(min_wal_bytes);
+                }
+            }
         }
     }
 }
@@ -143,6 +168,7 @@ pub fn shared_engines_stats() -> serde_json::Value {
         let mut total_reader_schema_bytes: u64 = cat_schema;
         let mut total_reader_stmt_bytes: u64 = cat_stmt;
         let mut shard_files = Vec::with_capacity(engine.shard_count);
+        let mut open_shard_count: usize = 0;
         for idx in 0..engine.shard_count {
             let db_path = engine
                 .data_dir
@@ -156,7 +182,16 @@ pub fn shared_engines_stats() -> serde_json::Value {
             if wal_bytes > max_wal_bytes {
                 max_wal_bytes = wal_bytes;
             }
-            let (rc, r_cache, r_schema, r_stmt) = reader_db_status_bytes(&engine.shards[idx]);
+            let (rc, r_cache, r_schema, r_stmt) = match engine.shards[idx].state.try_lock() {
+                Ok(open_guard) => match open_guard.as_ref() {
+                    Some(open) => {
+                        open_shard_count += 1;
+                        reader_db_status_bytes(&open.handle)
+                    }
+                    None => (0, 0, 0, 0),
+                },
+                Err(_) => (0, 0, 0, 0),
+            };
             total_reader_conns = total_reader_conns.saturating_add(rc);
             total_reader_cache_bytes = total_reader_cache_bytes.saturating_add(r_cache);
             total_reader_schema_bytes = total_reader_schema_bytes.saturating_add(r_schema);
@@ -172,6 +207,7 @@ pub fn shared_engines_stats() -> serde_json::Value {
         }
         engines.push(serde_json::json!({
             "shard_count": engine.shard_count,
+            "open_shard_count": open_shard_count,
             "total_db_bytes": total_db_bytes,
             "total_wal_bytes": total_wal_bytes,
             "max_wal_bytes": max_wal_bytes,
@@ -1298,8 +1334,9 @@ impl DbHandle {
     }
 
     /// Non-blocking idle memory trim for reader connections and writer thread.
+    /// Drains idle read-only connections so quiet databases drop reader buffers too.
     pub fn try_shrink_memory(&self) {
-        if let Ok(pool) = self.readers.try_lock() {
+        if let Ok(mut pool) = self.readers.try_lock() {
             if pool.active == 0 && !pool.closing {
                 for conn in &pool.conns {
                     let _ = conn.execute_batch("PRAGMA shrink_memory;");
@@ -1307,6 +1344,7 @@ impl DbHandle {
                         rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
                     }
                 }
+                pool.conns.clear();
             }
         }
         let _ = self.writer_tx.try_send(DbCmd::ShrinkMemory);
@@ -1617,11 +1655,21 @@ fn run_writer_actor(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
 }
 
 /// Process-wide coordinator owning `data/catalog.db` and `N` hash-sharded `sessions-XX.db` files.
+struct OpenShard {
+    handle: Arc<DbHandle>,
+    last_used: std::time::Instant,
+}
+
+struct LazyShardSlot {
+    state: Mutex<Option<OpenShard>>,
+}
+
 pub struct ShardedSqliteEngine {
     data_dir: PathBuf,
     shard_count: usize,
+    durability: SyncDurability,
     pub catalog: DbHandle,
-    pub shards: Vec<DbHandle>,
+    shards: Vec<LazyShardSlot>,
 }
 
 impl ShardedSqliteEngine {
@@ -1688,21 +1736,16 @@ impl ShardedSqliteEngine {
 
         let shards_dir = data_dir.join("shards");
         fs::create_dir_all(&shards_dir)?;
-        let mut shards = Vec::with_capacity(shard_count);
-        for idx in 0..shard_count {
-            let path = shards_dir.join(format!("sessions-{idx:02}.db"));
-            let handle = DbHandle::open(
-                path,
-                format!("jeikcode-shard-{idx:02}"),
-                durability,
-                migrate_shard,
-            )?;
-            shards.push(handle);
-        }
+        let shards = (0..shard_count)
+            .map(|_| LazyShardSlot {
+                state: Mutex::new(None),
+            })
+            .collect();
 
         Ok(Self {
             data_dir,
             shard_count,
+            durability,
             catalog,
             shards,
         })
@@ -1748,17 +1791,101 @@ impl ShardedSqliteEngine {
         shard_index_for(session_id, self.shard_count)
     }
 
-    pub fn shard(&self, session_id: &str) -> &DbHandle {
-        &self.shards[self.shard_idx(session_id)]
+    pub fn open_shard_count(&self) -> usize {
+        self.shards
+            .iter()
+            .filter(|slot| slot.state.try_lock().map_or(false, |guard| guard.is_some()))
+            .count()
+    }
+
+    /// Lazily open (and migrate on first touch) the shard at `idx`.
+    /// Single-flight per shard slot; releases the slot lock before callers run SQL.
+    pub fn shard_at(&self, idx: usize) -> io::Result<Arc<DbHandle>> {
+        let Some(slot) = self.shards.get(idx) else {
+            return Err(io_err(format!(
+                "shard index {idx} out of bounds (shard_count={})",
+                self.shard_count
+            )));
+        };
+        let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = guard.as_mut() {
+            open.last_used = std::time::Instant::now();
+            return Ok(Arc::clone(&open.handle));
+        }
+        let path = self
+            .data_dir
+            .join("shards")
+            .join(format!("sessions-{idx:02}.db"));
+        let handle = Arc::new(DbHandle::open(
+            path,
+            format!("jeikcode-shard-{idx:02}"),
+            self.durability,
+            migrate_shard,
+        )?);
+        *guard = Some(OpenShard {
+            handle: Arc::clone(&handle),
+            last_used: std::time::Instant::now(),
+        });
+        Ok(handle)
+    }
+
+    pub fn shard(&self, session_id: &str) -> io::Result<Arc<DbHandle>> {
+        self.shard_at(self.shard_idx(session_id))
+    }
+
+    /// Close shards idle for at least `ttl` with zero external `Arc` references.
+    /// Holds each slot lock during `shutdown()` so a concurrent reopen waits for
+    /// pending async group commits to finish flushing.
+    pub fn evict_idle_shards(&self, ttl: std::time::Duration) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        for slot in &self.shards {
+            let Ok(mut guard) = slot.state.try_lock() else {
+                continue;
+            };
+            let should_evict = match guard.as_ref() {
+                Some(open) => {
+                    Arc::strong_count(&open.handle) == 1
+                        && open.last_used.elapsed() >= ttl
+                        && open
+                            .handle
+                            .readers
+                            .try_lock()
+                            .map_or(false, |pool| pool.active == 0)
+                }
+                None => false,
+            };
+            if should_evict {
+                if let Some(open) = guard.take() {
+                    open.handle.shutdown();
+                    evicted += 1;
+                }
+            }
+        }
+        evicted
     }
 
     /// Check all `.db-wal` files and return any exceeding `WAL_WARN_BYTES` (stuck reader signal).
+    /// Inspects paths directly without waking cold shard handles.
     pub fn wal_size_warnings(&self) -> Vec<(PathBuf, u64)> {
         let mut warnings = Vec::new();
-        for handle in std::iter::once(&self.catalog).chain(self.shards.iter()) {
-            let mut wal_os = handle.path().as_os_str().to_owned();
+        let catalog_wal = {
+            let mut wal_os = self.catalog.path().as_os_str().to_owned();
             wal_os.push("-wal");
-            let wal_path = PathBuf::from(wal_os);
+            PathBuf::from(wal_os)
+        };
+        if let Ok(meta) = fs::metadata(&catalog_wal) {
+            if meta.len() > WAL_WARN_BYTES {
+                warnings.push((catalog_wal, meta.len()));
+            }
+        }
+        for idx in 0..self.shard_count {
+            let wal_path = self
+                .data_dir
+                .join("shards")
+                .join(format!("sessions-{idx:02}.db-wal"));
             if let Ok(meta) = fs::metadata(&wal_path) {
                 if meta.len() > WAL_WARN_BYTES {
                     warnings.push((wal_path, meta.len()));
@@ -1776,10 +1903,11 @@ impl ShardedSqliteEngine {
         &self,
         mut on_step: impl FnMut(usize, usize),
     ) -> io::Result<()> {
-        let total = 1 + self.shards.len();
+        let total = 1 + self.shard_count;
         self.catalog.quick_check()?;
         on_step(1, total);
-        for (idx, shard) in self.shards.iter().enumerate() {
+        for idx in 0..self.shard_count {
+            let shard = self.shard_at(idx)?;
             shard.quick_check()?;
             on_step(idx + 2, total);
         }
@@ -1794,10 +1922,11 @@ impl ShardedSqliteEngine {
         &self,
         mut on_step: impl FnMut(usize, usize),
     ) -> io::Result<()> {
-        let total = 1 + self.shards.len();
+        let total = 1 + self.shard_count;
         self.catalog.maintain()?;
         on_step(1, total);
-        for (idx, shard) in self.shards.iter().enumerate() {
+        for idx in 0..self.shard_count {
+            let shard = self.shard_at(idx)?;
             shard.maintain()?;
             on_step(idx + 2, total);
         }
@@ -1806,13 +1935,14 @@ impl ShardedSqliteEngine {
 
     /// Create an online consistent snapshot of `catalog.db` and every shard via `VACUUM INTO`.
     pub fn vacuum_backup_to(&self, dest_dir: &Path) -> io::Result<Vec<PathBuf>> {
-        let mut out = Vec::with_capacity(1 + self.shards.len());
+        let mut out = Vec::with_capacity(1 + self.shard_count);
         let cat_dest = dest_dir.join("catalog.db");
         self.catalog.vacuum_into(&cat_dest)?;
         out.push(cat_dest);
         let shards_dest = dest_dir.join("shards");
         fs::create_dir_all(&shards_dest)?;
-        for (idx, shard) in self.shards.iter().enumerate() {
+        for idx in 0..self.shard_count {
+            let shard = self.shard_at(idx)?;
             let dest = shards_dest.join(format!("sessions-{idx:02}.db"));
             shard.vacuum_into(&dest)?;
             out.push(dest);
@@ -1923,8 +2053,11 @@ impl ShardedSqliteEngine {
     }
 
     pub fn graceful_shutdown(&self) {
-        for shard in &self.shards {
-            shard.shutdown();
+        for slot in &self.shards {
+            let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(open) = guard.take() {
+                open.handle.shutdown();
+            }
         }
         self.catalog.shutdown();
     }
@@ -1932,7 +2065,8 @@ impl ShardedSqliteEngine {
     /// Reclaim up to `max_pages` freed pages per database using `PRAGMA incremental_vacuum`.
     pub fn incremental_vacuum_all(&self, max_pages: u32) -> io::Result<()> {
         let pages = max_pages.max(1);
-        for shard in &self.shards {
+        for idx in 0..self.shard_count {
+            let shard = self.shard_at(idx)?;
             shard.write_immediate(move |tx| {
                 tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
                     .map_err(io_err)
@@ -2372,5 +2506,61 @@ mod tests {
         assert_eq!(parse_cgroup_limit_bytes("0\n"), None);
         assert_eq!(parse_cgroup_limit_bytes("9223372036854771712\n"), None);
         assert_eq!(parse_cgroup_limit_bytes("402653184\n"), Some(384 * MIB));
+    }
+
+    #[test]
+    fn lazy_shards_open_on_demand_and_evict_when_idle() {
+        use super::{io_err, ShardedSqliteEngine};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ShardedSqliteEngine::open(dir.path(), Some(4)).unwrap();
+        assert_eq!(
+            engine.open_shard_count(),
+            0,
+            "opening engine must not eagerly open shard databases"
+        );
+
+        let shard = engine.shard("session-alpha").unwrap();
+        assert_eq!(engine.open_shard_count(), 1);
+        shard
+            .write_immediate(|tx| {
+                tx.execute(
+                    "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
+                     VALUES ('session-alpha', 1, 1, '{}', 1000)",
+                    [],
+                )
+                .map_err(io_err)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Held Arc prevents premature eviction.
+        assert_eq!(
+            engine.evict_idle_shards(std::time::Duration::from_nanos(1)),
+            0
+        );
+        drop(shard);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(
+            engine.evict_idle_shards(std::time::Duration::from_millis(1)),
+            1
+        );
+        assert_eq!(engine.open_shard_count(), 0);
+
+        // Reopening preserves committed data.
+        let reopened = engine.shard("session-alpha").unwrap();
+        let exists: i64 = reopened
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM session_heads WHERE id = 'session-alpha'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(io_err)
+            })
+            .unwrap();
+        assert_eq!(exists, 1);
+        drop(reopened);
+        engine.graceful_shutdown();
     }
 }

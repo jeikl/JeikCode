@@ -137,7 +137,10 @@ const KNOWN_MCP_KEYS = new Set([
   'description',
 ]);
 
-function serializeServersToJson(servers: McpServerConfigEntry[]): string {
+function serializeServersToJson(
+  servers: McpServerConfigEntry[],
+  defaultScope: 'global' | 'project' = 'project',
+): string {
   const mcpServers: Record<string, Record<string, any>> = {};
   for (const s of servers) {
     const key = s.name.trim() || 'unnamed';
@@ -156,7 +159,7 @@ function serializeServersToJson(servers: McpServerConfigEntry[]): string {
       if (s.args && s.args.length > 0) obj.args = s.args;
       if (s.env && Object.keys(s.env).length > 0) obj.env = s.env;
     }
-    if (s.scope && s.scope !== 'project') obj.scope = s.scope;
+    if (s.scope && s.scope !== defaultScope) obj.scope = s.scope;
     if (typeof s.maxConcurrentCalls === 'number' && s.maxConcurrentCalls > 0) {
       obj.maxConcurrentCalls = s.maxConcurrentCalls;
     }
@@ -170,7 +173,10 @@ function serializeServersToJson(servers: McpServerConfigEntry[]): string {
   return JSON.stringify({ mcpServers }, null, 2) + '\n';
 }
 
-function parseJsoncToServers(raw: string): { servers: McpServerConfigEntry[]; error?: string } {
+function parseJsoncToServers(
+  raw: string,
+  defaultScope: 'global' | 'project' = 'project',
+): { servers: McpServerConfigEntry[]; error?: string } {
   try {
     const cleanRaw = (raw || '{}').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(stripJsonComments(cleanRaw));
@@ -211,7 +217,7 @@ function parseJsoncToServers(raw: string): { servers: McpServerConfigEntry[]; er
         scope:
           entry.scope === 'global' || entry.scope === 'session' || entry.scope === 'project'
             ? entry.scope
-            : 'project',
+            : defaultScope,
         timeout_ms: typeof entry.timeout_ms === 'number' ? entry.timeout_ms : undefined,
         description: typeof entry.description === 'string' ? entry.description : '',
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
@@ -475,7 +481,7 @@ export function McpSkillsSettingsPane({
         baselineStampRef.current = res.stamp || '';
         setMcpData(res);
         setMcpServers(res.servers || []);
-        setMcpRawJson(res.raw_json || serializeServersToJson(res.servers || []));
+        setMcpRawJson(res.raw_json || serializeServersToJson(res.servers || [], scope === 'global' ? 'global' : 'project'));
         setMcpDirty(false);
         const sk = settingsScopeKey(scope, wd);
         const savedMap = loadSettingsUiState().mcpSkills?.expandedMcpByScope;
@@ -584,7 +590,7 @@ export function McpSkillsSettingsPane({
   const switchMcpMode = (next: EditMode) => {
     if (next === mcpMode) return;
     if (next === 'visual') {
-      const parsed = parseJsoncToServers(mcpRawJson);
+      const parsed = parseJsoncToServers(mcpRawJson, scope === 'global' ? 'global' : 'project');
       if (parsed.error) {
         showToast(parsed.error, 'error');
         return;
@@ -597,7 +603,7 @@ export function McpSkillsSettingsPane({
   const updateMcpServers = (updater: (prev: McpServerConfigEntry[]) => McpServerConfigEntry[]) => {
     setMcpServers((prev) => {
       const next = updater(prev);
-      setMcpRawJson(serializeServersToJson(next));
+      setMcpRawJson(serializeServersToJson(next, scope === 'global' ? 'global' : 'project'));
       setMcpDirty(true);
       return next;
     });
@@ -1278,15 +1284,13 @@ export function McpSkillsSettingsPane({
                         <span class={'mcp-status-dot ' + status} />
                         <strong class="notranslate" translate={false}>{srv.name}</strong>
                         <span class="settings-v2-tag">{srv.transport}</span>
-                        {srv.scope && (
-                          <span class="settings-v2-tag is-subtle">
-                            {srv.scope === 'global'
-                              ? t('settings.mcpScopeGlobal')
-                              : srv.scope === 'session'
-                                ? t('settings.mcpScopeSession')
-                                : t('settings.mcpScopeProject')}
-                          </span>
-                        )}
+                        <span class="settings-v2-tag is-subtle">
+                          {(srv.scope || (scope === 'global' ? 'global' : 'project')) === 'global'
+                            ? t('settings.mcpScopeGlobal')
+                            : (srv.scope || (scope === 'global' ? 'global' : 'project')) === 'session'
+                              ? t('settings.mcpScopeSession')
+                              : t('settings.mcpScopeProject')}
+                        </span>
                         {!srv.disabled && status === 'connected' && live?.tool_count != null && (
                           <span
                             class="settings-v2-tag is-ok is-compact-num"
@@ -1443,7 +1447,7 @@ export function McpSkillsSettingsPane({
                             <span>{t('settings.mcpScope')}</span>
                             <select
                               class="mcp-field-input is-compact-ctrl"
-                              value={srv.scope || 'project'}
+                              value={srv.scope || (scope === 'global' ? 'global' : 'project')}
                               onChange={(e) => {
                                 const val = (e.target as HTMLSelectElement).value as 'project' | 'session' | 'global';
                                 updateMcpServers((prev) =>
