@@ -6,9 +6,9 @@ JeikCode 是以 Rust 打造的極簡、高快取、高自由度 AI 程式開發�
 
 它相容從輕量到前沿的工具流模型，包含 Claude、Grok、DeepSeek、Step，同時也相容 GPT、Mimo 等終端流模型。
 
-## 跨平台
+## 跨平台、極致記憶體最佳化
 
-JeikCode 支援 Windows、Linux、macOS、OpenWrt、iStoreOS 等幾乎所有常見平台，可執行於桌面端、TUI 與網頁端，甚至能在一般的 512MB 記憶體路由器、Amlogic 電視盒、Raspberry Pi、NAS 裝置與低階伺服器上運行，並支援透過 HTTP 與 HTTPS 進行遠端存取。
+JeikCode 支援 Windows、Linux、macOS、OpenWrt、iStoreOS 等幾乎所有常見平台，在未掛載任何 MCP 伺服器的情況下，後端冷啟動最低僅需 20MB 記憶體，可執行於桌面端、TUI 與網頁端，甚至能在一般的 256MB 記憶體路由器、Amlogic 電視盒、Raspberry Pi、NAS 裝置與低階伺服器上運行，並支援透過 HTTP 與 HTTPS 進行遠端存取。
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"
@@ -27,7 +27,7 @@ JeikCode 支援 Windows、Linux、macOS、OpenWrt、iStoreOS 等幾乎所有常�
 
 ## 高快取效率
 
-JeikCode 的每一次請求都嚴格遵循四大 AI 協定的特性，快取命中率可達 97% 以上，在確保首字回應速度的同時有效控制成本。
+JeikCode 的每一次請求都嚴格遵循四大 AI 協定的特性，快取命中率可達 99% 以上，在確保首字回應速度的同時有效控制成本。
 
 <ProductFigure
   src="/images/product/cache-hit-rate.png?v=2"

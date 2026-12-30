@@ -6,9 +6,9 @@ JeikCode es un agente de programación con IA minimalista, obsesionado con la ca
 
 Funciona con modelos orientados a herramientas desde los más ligeros hasta los de frontera, incluyendo Claude, Grok, DeepSeek y Step, así como modelos orientados a terminal como GPT y Mimo.
 
-## Multiplataforma
+## Multiplataforma y memoria mínima
 
-JeikCode es compatible con Windows, Linux, macOS, OpenWrt, iStoreOS y casi cualquier plataforma común. Se ejecuta en escritorio, TUI y web, e incluso puede ejecutarse en un router común de 512 MB, cajas Amlogic, Raspberry Pi, dispositivos NAS y servidores de gama baja. El acceso remoto admite HTTP y HTTPS.
+JeikCode es compatible con Windows, Linux, macOS, OpenWrt, iStoreOS y casi cualquier plataforma común. Sin servidores MCP montados, el arranque en frío del backend consume tan solo 20 MB de memoria. Se ejecuta en escritorio, TUI y web, e incluso puede ejecutarse en un router común de 256 MB, cajas Amlogic, Raspberry Pi, dispositivos NAS y servidores de gama baja. El acceso remoto admite HTTP y HTTPS.
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"
@@ -27,7 +27,7 @@ Si has construido agentes en serio, sabes que el verdadero trabajo consiste en r
 
 ## Alta eficiencia de caché
 
-Cada solicitud de JeikCode sigue el comportamiento de los cuatro principales protocolos de IA. Las tasas de acierto de caché pueden alcanzar el 97 % o más, preservando la velocidad del primer token y manteniendo los costos bajo control.
+Cada solicitud de JeikCode sigue el comportamiento de los cuatro principales protocolos de IA. Las tasas de acierto de caché pueden alcanzar el 99 % o más, preservando la velocidad del primer token y manteniendo los costos bajo control.
 
 <ProductFigure
   src="/images/product/cache-hit-rate.png?v=2"

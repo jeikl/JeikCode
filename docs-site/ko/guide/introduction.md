@@ -6,9 +6,9 @@ JeikCode는 Rust로 구축된 미니멀하고 캐시 효율을 극대화한 고�
 
 Claude, Grok, DeepSeek, Step 같은 경량부터 프론티어급 도구 지향 모델은 물론, GPT, Mimo 같은 터미널 지향 모델과도 함께 동작합니다.
 
-## 크로스 플랫폼
+## 크로스 플랫폼 · 초경량 메모리
 
-JeikCode는 Windows, Linux, macOS, OpenWrt, iStoreOS 등 거의 모든 일반 플랫폼을 지원합니다. 데스크톱, TUI, 웹에서 실행되며 일반 512MB 라우터, Amlogic 박스, Raspberry Pi, NAS 장치 및 저사양 서버에서도 구동할 수 있습니다. 원격 접속은 HTTP와 HTTPS를 지원합니다.
+JeikCode는 Windows, Linux, macOS, OpenWrt, iStoreOS 등 거의 모든 일반 플랫폼을 지원합니다. MCP 서버를 마운트하지 않은 상태에서 백엔드 콜드 스타트는 최소 20MB 메모리만으로 실행됩니다. 데스크톱, TUI, 웹에서 실행되며 일반 256MB 라우터, Amlogic 박스, Raspberry Pi, NAS 장치 및 저사양 서버에서도 구동할 수 있습니다. 원격 접속은 HTTP와 HTTPS를 지원합니다.
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"
@@ -27,7 +27,7 @@ AI 에이전트는 단순히 작다고 해서 더 좋은 것이 아닙니다.
 
 ## 높은 캐시 효율
 
-JeikCode의 모든 요청은 4대 주요 AI 프로토콜의 동작 방식을 따릅니다. 캐시 적중률은 97% 이상에 도달할 수 있어 첫 토큰 응답 속도를 유지하고 비용을 안정적으로 통제합니다.
+JeikCode의 모든 요청은 4대 주요 AI 프로토콜의 동작 방식을 따릅니다. 캐시 적중률은 99% 이상에 도달할 수 있어 첫 토큰 응답 속도를 유지하고 비용을 안정적으로 통제합니다.
 
 <ProductFigure
   src="/images/product/cache-hit-rate.png?v=2"

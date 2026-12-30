@@ -6,9 +6,9 @@ JeikCode ist ein minimalistischer, auf Cache-Effizienz getrimmter KI-Coding-Agen
 
 Er arbeitet sowohl mit tool-orientierten Modellen – von leichtgewichtigen Modellen bis hin zu Frontier-Modellen wie Claude, Grok, DeepSeek und Step – als auch mit terminal-orientierten Modellen wie GPT und Mimo.
 
-## Plattformübergreifend
+## Plattformübergreifend & minimaler RAM
 
-JeikCode unterstützt Windows, Linux, macOS, OpenWrt, iStoreOS und nahezu jede gängige Plattform. Es läuft auf dem Desktop, als TUI und im Web – und sogar auf einem gewöhnlichen 512-MB-Router, Amlogic-Boxen, Raspberry Pi, NAS-Geräten sowie leistungsschwachen Servern. Der Fernzugriff unterstützt HTTP und HTTPS.
+JeikCode unterstützt Windows, Linux, macOS, OpenWrt, iStoreOS und nahezu jede gängige Plattform. Ohne eingebundene MCP-Server startet das Backend kalt mit nur 20 MB RAM. Es läuft auf dem Desktop, als TUI und im Web – und sogar auf einem gewöhnlichen 256-MB-Router, Amlogic-Boxen, Raspberry Pi, NAS-Geräten sowie leistungsschwachen Servern. Der Fernzugriff unterstützt HTTP und HTTPS.
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"
@@ -27,7 +27,7 @@ Wer ernsthaft Agents entwickelt hat, weiß, dass die eigentliche Arbeit darin be
 
 ## Hohe Cache-Effizienz
 
-Jede JeikCode-Anfrage folgt exakt dem Verhalten der vier großen KI-Protokolle. Die Cache-Trefferquote erreicht 97 % oder mehr, schützt die First-Token-Geschwindigkeit und hält die Kosten unter Kontrolle.
+Jede JeikCode-Anfrage folgt exakt dem Verhalten der vier großen KI-Protokolle. Die Cache-Trefferquote erreicht 99 % oder mehr, schützt die First-Token-Geschwindigkeit und hält die Kosten unter Kontrolle.
 
 <ProductFigure
   src="/images/product/cache-hit-rate.png?v=2"

@@ -6,9 +6,9 @@ JeikCode は、Rust で構築されたミニマルでキャッシュ効率を徹
 
 軽量モデルからフロンティアモデルまで幅広いツール志向モデル（Claude、Grok、DeepSeek、Step など）に加え、GPT や Mimo といったターミナル志向モデルにも対応しています。
 
-## クロスプラットフォーム
+## クロスプラットフォーム・超省メモリ
 
-JeikCode は Windows、Linux、macOS、OpenWrt、iStoreOS など、ほぼすべての一般的なプラットフォームに対応しています。デスクトップ、TUI、Web 上で動作し、わずか 512MB の一般的なルーター、Amlogic ボックス、Raspberry Pi、NAS デバイス、低スペックサーバー上でも稼働します。リモートアクセスは HTTP と HTTPS に対応しています。
+JeikCode は Windows、Linux、macOS、OpenWrt、iStoreOS など、ほぼすべての一般的なプラットフォームに対応しています。MCP サーバー未マウント時のバックエンドコールドスタートは最小わずか 20MB のメモリで起動します。デスクトップ、TUI、Web 上で動作し、わずか 256MB の一般的なルーター、Amlogic ボックス、Raspberry Pi、NAS デバイス、低スペックサーバー上でも稼働します。リモートアクセスは HTTP と HTTPS に対応しています。
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"
@@ -27,7 +27,7 @@ AI エージェントは、ただ小さければ優れているというわけ�
 
 ## 高いキャッシュ効率
 
-JeikCode のすべてのリクエストは、4 大 AI プロトコルの挙動に準拠しています。キャッシュヒット率は 97% 以上に達し、初回トークン生成速度を維持しながらコストを抑制します。
+JeikCode のすべてのリクエストは、4 大 AI プロトコルの挙動に準拠しています。キャッシュヒット率は 99% 以上に達し、初回トークン生成速度を維持しながらコストを抑制します。
 
 <ProductFigure
   src="/images/product/cache-hit-rate.png?v=2"

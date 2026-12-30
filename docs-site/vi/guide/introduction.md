@@ -6,9 +6,9 @@ JeikCode là một AI coding agent tối giản, tối ưu triệt để cho cac
 
 JeikCode hoạt động tốt với các mô hình thiên về gọi công cụ từ gọn nhẹ đến tiên phong, bao gồm Claude, Grok, DeepSeek và Step, cũng như các mô hình thiên về terminal như GPT và Mimo.
 
-## Đa nền tảng
+## Đa nền tảng & tối ưu bộ nhớ
 
-JeikCode hỗ trợ Windows, Linux, macOS, OpenWrt, iStoreOS và hầu hết mọi nền tảng phổ biến. Ứng dụng chạy trên máy tính để bàn, TUI và web, thậm chí có thể chạy trên một bộ định tuyến 512MB thông thường, các đầu thu Amlogic, Raspberry Pi, thiết bị NAS và máy chủ cấu hình thấp. Truy cập từ xa hỗ trợ HTTP và HTTPS.
+JeikCode hỗ trợ Windows, Linux, macOS, OpenWrt, iStoreOS và hầu hết mọi nền tảng phổ biến. Khi chưa gắn máy chủ MCP nào, tiến trình backend khởi động lạnh chỉ tốn tối thiểu 20MB RAM. Ứng dụng chạy trên máy tính để bàn, TUI và web, thậm chí có thể chạy trên một bộ định tuyến 256MB thông thường, các đầu thu Amlogic, Raspberry Pi, thiết bị NAS và máy chủ cấu hình thấp. Truy cập từ xa hỗ trợ HTTP và HTTPS.
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"
@@ -27,7 +27,7 @@ Nếu bạn từng xây dựng agent một cách nghiêm túc, bạn sẽ biết
 
 ## Hiệu suất cache cao
 
-Mọi yêu cầu của JeikCode đều tuân thủ hành vi của bốn giao thức AI lớn. Tỷ lệ trúng cache có thể đạt từ 97% trở lên, giúp giữ tốc độ phản hồi token đầu tiên và kiểm soát chi phí.
+Mọi yêu cầu của JeikCode đều tuân thủ hành vi của bốn giao thức AI lớn. Tỷ lệ trúng cache có thể đạt từ 99% trở lên, giúp giữ tốc độ phản hồi token đầu tiên và kiểm soát chi phí.
 
 <ProductFigure
   src="/images/product/cache-hit-rate.png?v=2"
