@@ -74,17 +74,21 @@ function hashFile(filePath) {
   };
 }
 
-function collectBinaries(distDir, tag) {
-  const binaries = {};
+function collectBinaries(distDir, tag, options = {}) {
+  const binaries = { ...(options.existingManifest?.binaries || {}) };
+  const required =
+    Array.isArray(options.requireTargets) && options.requireTargets.length > 0
+      ? options.requireTargets
+      : TARGETS;
   const missing = [];
   for (const target of TARGETS) {
     const name = assetName(tag, target);
     const filePath = path.join(distDir, name);
-    if (!fs.existsSync(filePath)) {
+    if (fs.existsSync(filePath)) {
+      binaries[target] = hashFile(filePath);
+    } else if (required.includes(target) && !binaries[target]) {
       missing.push(name);
-      continue;
     }
-    binaries[target] = hashFile(filePath);
   }
   if (missing.length) {
     throw new Error(`缺少产物，拒绝发布半套清单: ${missing.join(', ')}`);
@@ -495,20 +499,26 @@ function resolveDesktopCompat({ root, tag }) {
   };
 }
 
-function publish({ root, distDir, tag, date, commits }) {
+function publish({ root, distDir, tag, date, commits, requireTargets, mergeManifestPath }) {
   const stable = isStableTag(tag);
-  const binaries = collectBinaries(distDir, tag);
-  const day = date || new Date().toISOString().slice(0, 10);
+  const existingManifest =
+    mergeManifestPath && fs.existsSync(mergeManifestPath)
+      ? JSON.parse(fs.readFileSync(mergeManifestPath, 'utf8'))
+      : null;
+  const binaries = collectBinaries(distDir, tag, { requireTargets, existingManifest });
+  const day = existingManifest?.released_at || date || new Date().toISOString().slice(0, 10);
   const section = buildReleaseSection({
     root,
     tag,
     day,
     commits: commits || collectCommits(tag),
   });
-  const desktop = resolveDesktopCompat({ root, tag });
+  const desktop = existingManifest?.desktop || resolveDesktopCompat({ root, tag });
   const notes = renderReleaseNotes(tag, section);
   fs.mkdirSync(distDir, { recursive: true });
-  fs.writeFileSync(path.join(root, 'release_notes.md'), notes);
+  if (!existingManifest) {
+    fs.writeFileSync(path.join(root, 'release_notes.md'), notes);
+  }
   fs.writeFileSync(
     path.join(distDir, 'latest.json'),
     `${JSON.stringify({ version: tag, released_at: day, binaries, desktop }, null, 2)}\n`,
@@ -517,12 +527,24 @@ function publish({ root, distDir, tag, date, commits }) {
 }
 
 function parseArgs(argv) {
-  const out = { root: process.cwd(), dist: 'dist', tag: process.env.TAG_NAME || '' };
+  const out = {
+    root: process.cwd(),
+    dist: 'dist',
+    tag: process.env.TAG_NAME || '',
+    requireTargets: null,
+    mergeManifest: '',
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--tag') out.tag = argv[++i];
     else if (arg === '--dist') out.dist = argv[++i];
     else if (arg === '--root') out.root = argv[++i];
+    else if (arg === '--require-targets') {
+      out.requireTargets = String(argv[++i] || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (arg === '--merge-manifest') out.mergeManifest = argv[++i];
     else if (!arg.startsWith('-') && !out.tag) out.tag = arg;
   }
   return out;
@@ -531,7 +553,9 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.tag) {
-    console.error('Usage: node scripts/publish-release.js --tag vX.Y.Z [--dist dist] [--root .]');
+    console.error(
+      'Usage: node scripts/publish-release.js --tag vX.Y.Z [--dist dist] [--root .] [--require-targets a,b] [--merge-manifest latest.json]',
+    );
     process.exit(1);
   }
   const root = path.resolve(args.root);
@@ -539,6 +563,8 @@ function main() {
     root,
     distDir: path.resolve(root, args.dist),
     tag: args.tag,
+    requireTargets: args.requireTargets,
+    mergeManifestPath: args.mergeManifest ? path.resolve(root, args.mergeManifest) : '',
   });
   const kind = result.stable ? 'stable' : 'prerelease';
   console.log(`release notes written (${kind}), binaries=${Object.keys(result.binaries).length}`);

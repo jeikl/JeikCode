@@ -22,6 +22,7 @@
   "cli": [
     {
       "id": "darwin-arm64",
+      "tier": "primary",
       "buildFamily": "macos",
       "os": "darwin",
       "arch": "arm64",
@@ -36,6 +37,7 @@
     },
     {
       "id": "darwin-x64",
+      "tier": "secondary",
       "buildFamily": "macos",
       "os": "darwin",
       "arch": "x64",
@@ -50,6 +52,7 @@
     },
     {
       "id": "linux-arm64",
+      "tier": "primary",
       "buildFamily": "linux",
       "os": "linux",
       "arch": "arm64",
@@ -65,6 +68,7 @@
     },
     {
       "id": "linux-x64",
+      "tier": "primary",
       "buildFamily": "linux",
       "os": "linux",
       "arch": "x64",
@@ -80,6 +84,7 @@
     },
     {
       "id": "windows-arm64",
+      "tier": "secondary",
       "buildFamily": "windows",
       "os": "windows",
       "arch": "arm64",
@@ -95,6 +100,7 @@
     },
     {
       "id": "windows-x64",
+      "tier": "primary",
       "buildFamily": "windows",
       "os": "windows",
       "arch": "x64",

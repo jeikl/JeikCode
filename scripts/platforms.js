@@ -116,6 +116,9 @@ function validate() {
     if (!['macos', 'linux', 'windows'].includes(entry.buildFamily)) {
       fail(`platforms.json: ${entry.id} has unknown buildFamily ${entry.buildFamily}`);
     }
+    if (entry.tier !== undefined && !['primary', 'secondary'].includes(entry.tier)) {
+      fail(`platforms.json: ${entry.id} has unknown tier ${entry.tier}`);
+    }
     if (!['arm64', 'x64'].includes(entry.arch)) {
       fail(`platforms.json: ${entry.id} has unknown arch ${entry.arch}`);
     }
@@ -498,33 +501,57 @@ function githubMatrices() {
   validate();
   const desktopByCli = new Map(DESKTOP_BUILDS.map((entry) => [entry.cliTarget, entry]));
   const families = {};
+  const primaryFamilies = {};
+  const secondaryFamilies = {};
+  const primaryTargets = [];
+  const secondaryTargets = [];
   for (const entry of CLI) {
-    if (!families[entry.buildFamily]) families[entry.buildFamily] = [];
+    const tier = entry.tier || 'primary';
     const desktop = desktopByCli.get(entry.id);
-    families[entry.buildFamily].push({
+    const row = {
       target: entry.triple,
       arch: entry.arch,
       runner: entry.runner,
       cli_id: entry.id,
       ext: entry.ext,
+      tier,
       desktop_key: desktop ? desktop.key : '',
       desktop_bundles: desktop ? desktop.bundles : '',
       desktop_rust_target: desktop ? desktop.rust_target : '',
       desktop_mac_arch: desktop ? desktop.mac_arch : '',
-    });
+    };
+    if (!families[entry.buildFamily]) families[entry.buildFamily] = [];
+    families[entry.buildFamily].push(row);
+    if (tier === 'secondary') {
+      if (!secondaryFamilies[entry.buildFamily]) secondaryFamilies[entry.buildFamily] = [];
+      secondaryFamilies[entry.buildFamily].push(row);
+      secondaryTargets.push(entry.id);
+    } else {
+      if (!primaryFamilies[entry.buildFamily]) primaryFamilies[entry.buildFamily] = [];
+      primaryFamilies[entry.buildFamily].push(row);
+      primaryTargets.push(entry.id);
+    }
   }
   const matrices = {};
   for (const [family, include] of Object.entries(families)) {
     matrices[family] = { include };
   }
+  for (const [family, include] of Object.entries(primaryFamilies)) {
+    matrices[`${family}_primary`] = { include };
+  }
+  for (const [family, include] of Object.entries(secondaryFamilies)) {
+    matrices[`${family}_secondary`] = { include };
+  }
   matrices.desktop = { include: DESKTOP_BUILDS };
+  matrices.primary_targets = primaryTargets.join(',');
+  matrices.secondary_targets = secondaryTargets.join(',');
   return matrices;
 }
 
 function emitGithubMatrix() {
   const matrices = githubMatrices();
   for (const [name, value] of Object.entries(matrices)) {
-    console.log(`${name}=${JSON.stringify(value)}`);
+    console.log(`${name}=${typeof value === 'string' ? value : JSON.stringify(value)}`);
   }
 }
 
