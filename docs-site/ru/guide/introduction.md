@@ -11,7 +11,7 @@ JeikCode — это минималистичный AI-агент для разр
 JeikCode поддерживает Windows, Linux, macOS, OpenWrt, iStoreOS и почти все распространённые платформы. Он работает как десктопное приложение, в TUI и в браузере, и способен запускаться даже на обычном роутере с 512 МБ ОЗУ, приставках Amlogic, Raspberry Pi, NAS-устройствах и маломощных серверах. Удалённый доступ поддерживает HTTP и HTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="Рабочее пространство JeikCode для ПК с сессиями, графом кода и управлением Git"
   title="Рабочее пространство для ПК"
   description="Сессии, графы кода, операции Git и редактор объединены в одном рабочем пространстве."
@@ -30,7 +30,7 @@ AI-агент не становится лучше просто потому, ч
 Каждый запрос JeikCode следует поведению четырёх основных AI-протоколов. Коэффициент попадания в кэш достигает 97% и выше, сохраняя высокую скорость первого токена и удерживая расходы под контролем.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="Панель использования токенов и кэша в JeikCode"
   title="Попадания в кэш и расход токенов"
   description="Отслеживайте контекст, входные токены, кэш и вывод сразу после каждого запроса."
@@ -51,19 +51,19 @@ AI-агент не становится лучше просто потому, ч
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'Настройки промптов и правил в JeikCode',
       title: 'Промпты и правила',
       description: 'Настраивайте системные правила, стратегию выполнения и обёртку промптов глобально или для каждого рабочего пространства.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'Управление MCP-серверами в JeikCode',
       title: 'MCP-серверы',
       description: 'Управляйте внешними инструментами, состоянием подключений и областью действия в одном месте.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'Управление Skills в JeikCode',
       title: 'Skills',
       description: 'Превращайте предметные знания в переиспользуемые сценарии, активируемые по запросу.',
@@ -80,7 +80,7 @@ AI-агент не становится лучше просто потому, ч
 Привыкнув к JeikCode, вы начнёте жаловаться на сочетания клавиш в любом другом агенте.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="Терминальная TUI-сессия JeikCode"
   title="Терминальный TUI"
   description="Команды, выполнение инструментов и история диалога объединены в одном потоке с приоритетом клавиатуры."

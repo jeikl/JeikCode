@@ -11,7 +11,7 @@ Il fonctionne avec les modèles orientés outils, des plus légers aux modèles 
 JeikCode prend en charge Windows, Linux, macOS, OpenWrt, iStoreOS et presque toutes les plateformes courantes. Il fonctionne sur bureau, TUI et web, et peut même tourner sur un simple routeur de 512 Mo, des boîtiers Amlogic, un Raspberry Pi, des NAS et des serveurs modestes. L'accès à distance prend en charge HTTP et HTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="Espace de travail bureau JeikCode avec sessions, graphe de code et contrôles Git"
   title="Espace de travail bureau"
   description="Les sessions, les graphes de code, les opérations Git et l'éditeur cohabitent dans un même espace de travail."
@@ -30,7 +30,7 @@ Si vous avez déjà conçu des agents sérieusement, vous savez que le vrai trav
 Chaque requête JeikCode suit le comportement des quatre grands protocoles d'IA. Les taux de succès du cache peuvent atteindre 97 % ou plus, préservant la vitesse du premier jeton et maîtrisant les coûts.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="Panneau d'utilisation des jetons et du cache de JeikCode"
   title="Succès de cache et utilisation des jetons"
   description="Inspectez directement l'utilisation du contexte, de l'entrée, du cache et de la sortie après chaque requête."
@@ -51,19 +51,19 @@ Vous pouvez personnaliser chaque prompt, outil, serveur MCP, Skill, règle globa
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'Paramètres de prompts et de règles JeikCode',
       title: 'Prompts et règles',
       description: 'Configurez les règles système, la stratégie d\'exécution et l\'enrobage des prompts globalement ou par espace de travail.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'Gestion des serveurs MCP JeikCode',
       title: 'Serveurs MCP',
       description: 'Gérez les outils externes, l\'état de connexion et la portée au même endroit.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'Gestion des Skills JeikCode',
       title: 'Skills',
       description: 'Transformez les connaissances métier en workflows réutilisables activés à la demande.',
@@ -80,7 +80,7 @@ Vous pouvez répondre aux questions de l'agent avec les touches numériques, rev
 Une fois habitué à JeikCode, vous trouverez à redire sur les raccourcis de tous les autres agents.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="Session TUI dans le terminal JeikCode"
   title="TUI Terminal"
   description="Les commandes, l'exécution des outils et l'historique de conversation restent dans un flux pensé pour le clavier."

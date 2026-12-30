@@ -11,7 +11,7 @@ JeikCode 是以 Rust 打造的極簡、高快取、高自由度 AI 程式開發�
 JeikCode 支援 Windows、Linux、macOS、OpenWrt、iStoreOS 等幾乎所有常見平台，可執行於桌面端、TUI 與網頁端，甚至能在一般的 512MB 記憶體路由器、Amlogic 電視盒、Raspberry Pi、NAS 裝置與低階伺服器上運行，並支援透過 HTTP 與 HTTPS 進行遠端存取。
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="JeikCode 桌面端工作區，包含工作階段、程式碼圖譜與 Git 控制"
   title="桌面端工作區"
   description="工作階段、程式碼圖譜、Git 操作與編輯器整合於同一個工作區中。"
@@ -30,7 +30,7 @@ JeikCode 支援 Windows、Linux、macOS、OpenWrt、iStoreOS 等幾乎所有常�
 JeikCode 的每一次請求都嚴格遵循四大 AI 協定的特性，快取命中率可達 97% 以上，在確保首字回應速度的同時有效控制成本。
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="JeikCode Token 與快取用量面板"
   title="快取命中與 Token 用量"
   description="每次請求後可直接檢視上下文、輸入、快取與輸出用量。"
@@ -51,19 +51,19 @@ JeikCode 的每一次請求都嚴格遵循四大 AI 協定的特性，快取命�
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'JeikCode 提示詞與規則設定介面',
       title: '提示詞與規則',
       description: '以全域或工作區為單位，設定系統規則、執行策略與提示詞包裝。',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'JeikCode MCP 伺服器管理介面',
       title: 'MCP 伺服器',
       description: '集中管理外部工具、連線健康狀態與作用域。',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'JeikCode Skills 技能管理介面',
       title: 'Skills',
       description: '將領域知識封裝為可重複使用的工作流，依需求自動啟用。',
@@ -80,7 +80,7 @@ JeikCode 的每一次請求都嚴格遵循四大 AI 協定的特性，快取命�
 一旦習慣了 JeikCode，你一定會開始抱怨其他 Agent 的快捷鍵設計。
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="JeikCode 終端機 TUI 工作階段介面"
   title="終端機 TUI"
   description="指令、工具執行與對話歷史都在單一鍵盤優先的流程中連貫進行。"

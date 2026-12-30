@@ -11,7 +11,7 @@ JeikCode hoạt động tốt với các mô hình thiên về gọi công cụ 
 JeikCode hỗ trợ Windows, Linux, macOS, OpenWrt, iStoreOS và hầu hết mọi nền tảng phổ biến. Ứng dụng chạy trên máy tính để bàn, TUI và web, thậm chí có thể chạy trên một bộ định tuyến 512MB thông thường, các đầu thu Amlogic, Raspberry Pi, thiết bị NAS và máy chủ cấu hình thấp. Truy cập từ xa hỗ trợ HTTP và HTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="Không gian làm việc desktop của JeikCode với các phiên làm việc, đồ thị mã nguồn và điều khiển Git"
   title="Không gian làm việc desktop"
   description="Các phiên làm việc, đồ thị mã nguồn, thao tác Git và trình chỉnh sửa cùng nằm trong một không gian làm việc."
@@ -30,7 +30,7 @@ Nếu bạn từng xây dựng agent một cách nghiêm túc, bạn sẽ biết
 Mọi yêu cầu của JeikCode đều tuân thủ hành vi của bốn giao thức AI lớn. Tỷ lệ trúng cache có thể đạt từ 97% trở lên, giúp giữ tốc độ phản hồi token đầu tiên và kiểm soát chi phí.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="Bảng thống kê token và mức sử dụng cache của JeikCode"
   title="Tỷ lệ trúng cache và mức dùng token"
   description="Kiểm tra trực tiếp lượng sử dụng ngữ cảnh, đầu vào, cache và đầu ra ngay sau mỗi yêu cầu."
@@ -51,19 +51,19 @@ Bạn có thể tùy chỉnh mọi prompt, công cụ, máy chủ MCP, Skill, qu
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'Cài đặt prompt và quy tắc của JeikCode',
       title: 'Prompt và quy tắc',
       description: 'Cấu hình quy tắc hệ thống, chiến lược thực thi và bọc prompt ở mức toàn cục hoặc theo từng workspace.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'Quản lý máy chủ MCP của JeikCode',
       title: 'Máy chủ MCP',
       description: 'Quản lý công cụ bên ngoài, tình trạng kết nối và phạm vi hoạt động tại một nơi.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'Quản lý Skills của JeikCode',
       title: 'Skills',
       description: 'Biến tri thức chuyên ngành thành các quy trình tái sử dụng, kích hoạt khi cần.',
@@ -80,7 +80,7 @@ Bạn có thể trả lời câu hỏi của agent bằng phím số, quay lại
 Một khi đã quen dùng JeikCode, bạn sẽ dễ thấy khó chịu với thiết kế phím tắt của mọi agent khác.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="Phiên terminal TUI của JeikCode"
   title="Terminal TUI"
   description="Lệnh, quá trình thực thi công cụ và lịch sử hội thoại cùng nằm trong một luồng thao tác ưu tiên bàn phím."

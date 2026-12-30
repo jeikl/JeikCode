@@ -11,7 +11,7 @@ Er arbeitet sowohl mit tool-orientierten Modellen – von leichtgewichtigen Mode
 JeikCode unterstützt Windows, Linux, macOS, OpenWrt, iStoreOS und nahezu jede gängige Plattform. Es läuft auf dem Desktop, als TUI und im Web – und sogar auf einem gewöhnlichen 512-MB-Router, Amlogic-Boxen, Raspberry Pi, NAS-Geräten sowie leistungsschwachen Servern. Der Fernzugriff unterstützt HTTP und HTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="JeikCode-Desktop-Arbeitsbereich mit Sitzungen, Code-Graph und Git-Steuerung"
   title="Desktop-Arbeitsbereich"
   description="Sitzungen, Code-Graphen, Git-Operationen und der Editor befinden sich gemeinsam in einem Arbeitsbereich."
@@ -30,7 +30,7 @@ Wer ernsthaft Agents entwickelt hat, weiß, dass die eigentliche Arbeit darin be
 Jede JeikCode-Anfrage folgt exakt dem Verhalten der vier großen KI-Protokolle. Die Cache-Trefferquote erreicht 97 % oder mehr, schützt die First-Token-Geschwindigkeit und hält die Kosten unter Kontrolle.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="JeikCode-Panel für Token- und Cache-Nutzung"
   title="Cache-Treffer und Token-Verbrauch"
   description="Prüfe Kontext-, Eingabe-, Cache- und Ausgabeverbrauch direkt nach jeder Anfrage."
@@ -51,19 +51,19 @@ Du kannst jeden JeikCode-Prompt, jedes Tool, jeden MCP-Server, jedes Skill, jede
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'JeikCode-Einstellungen für Prompts und Regeln',
       title: 'Prompts und Regeln',
       description: 'Konfiguriere Systemregeln, Ausführungsstrategien und Prompt-Wrapping global oder pro Arbeitsbereich.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'JeikCode-Verwaltung für MCP-Server',
       title: 'MCP-Server',
       description: 'Verwalte externe Tools, Verbindungsstatus und Gültigkeitsbereich zentral an einem Ort.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'JeikCode-Verwaltung für Skills',
       title: 'Skills',
       description: 'Verwandle Domänenwissen in wiederverwendbare Workflows, die bei Bedarf aktiviert werden.',
@@ -80,7 +80,7 @@ Du kannst Agent-Rückfragen mit Zifferntasten beantworten, mit Esc zurückgehen,
 Sobald du dich an JeikCode gewöhnt hast, wirst du dich über die Tastenkürzel jedes anderen Agents beschweren.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="JeikCode-Terminal-TUI-Sitzung"
   title="Terminal-TUI"
   description="Befehle, Tool-Ausführungen und Gesprächsverlauf bleiben in einem tastaturzentrierten Flow."

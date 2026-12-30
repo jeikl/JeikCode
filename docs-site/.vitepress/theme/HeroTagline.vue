@@ -10,7 +10,7 @@ interface TaglineToken {
 }
 
 const SPEC_KEYWORDS = [
-  '仅有 512MB 内存的路由器',
+  '仅有 256MB 内存的路由器',
   '僅有 512MB 記憶體的路由器',
   'router with just 512MB of RAM',
   '512MB のメモリしか搭載していないルーター',
