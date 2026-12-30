@@ -21,6 +21,48 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.3 (2026-12-30)
+
+- **[Desktop & Self-Update] Reliable Cross-Platform Hot and Full Updates**:
+  - Defaulted the desktop update dialog to the fast hot-update core whenever available instead of switching to full desktop installer mode automatically.
+  - Fixed Windows full desktop updates failing to close and relaunch cleanly by starting the installer independently and exiting the desktop shell gracefully, and fixed tray restarts so `--minimized` instances no longer exit on single-instance checks (including PR #142 and PR #144).
+  - Hardened macOS `.app.tar.gz` and Linux AppImage full updates with detached replacement, bounded exit waiting, cleanup on failure, and clean AppImage restart environments; kept `.dmg`, `.deb`, and read-only locations open for manual installation instead of closing the app prematurely.
+  - Preserved pending desktop shell installers across core hot-updates while cleaning up stale or invalid entries, added manual open/reveal recovery actions on launch errors, and hardened Unix/Windows in-place hot-update replacement and restart fallback behavior.
+
+- **[WebUI & PWA] Light-Mode Contrast, Standalone PWA, Drafts & Provider Badges**:
+  - Deepened light-mode text and semantic accent colors across WebUI to meet WCAG AA readability on light surfaces.
+  - Added standalone PWA installation support (manifest, standard/maskable/Apple Touch icons, passthrough service worker, and proper cache headers), dynamic `theme-color` status bar synchronization matching manual theme overrides, and landscape/drawer safe-area insets.
+  - Added an optional right-side provider badge toggle for the composer model selector across all 11 locales without repeating the provider prefix in the model name (PR #141).
+  - Persisted composer drafts independently per project so switching workspaces keeps unsent messages intact (PR #143).
+
+- **[Mobile] Lightweight Android WebView Shell**:
+  - Added a standalone Kotlin + System WebView Android shell (`mobile-android/`) with QR code scanning, saved host management, strict TLS verification, unencrypted public HTTP warnings, file upload/download support, brand icons, all 11 WebUI locales, and a GitHub Actions APK build pipeline.
+
+- **[API Compatibility & Docs] Endpoint Normalization & Refreshed Documentation Site**:
+  - Automatically appended `/v1` for host-root OpenAI-compatible endpoints and returned JSON 404 responses for unmatched non-GET API routes.
+  - Refreshed `docs-site` product screenshots, theme layout, and aligned copy across all 11 locales (`20MB` cold start without MCP, `256MB` router support, and `99%+` cache hit rate).
+
+---
+
+- **[桌面端与自动更新] 全平台热更新与全量更新可靠性升级**：
+  - 打开桌面端更新弹窗时，只要支持快速热更新内核则默认优先选中热更新，不再自动切换到全量桌面端更新。
+  - 修复 Windows 全量更新未正确退出并自动重启的问题（改为独立拉起安装器并优雅退出桌面壳），并修复托盘/原生更新在 `--minimized` 模式下重启撞单实例检查直接退出的问题（PR #142、PR #144）。
+  - 加固 macOS `.app.tar.gz` 与 Linux AppImage 全量更新的分离替换、有界等待、失败清理及 AppImage 重启环境隔离；对于 `.dmg`、`.deb` 及只读安装目录仅外部打开供手动安装并保持应用继续运行。
+  - 仅热更新内核后保留仍待安装的桌面壳更新包，自动清理失效或旧格式缓存记录；启动失败时提供打开安装包/定位目录恢复入口，并加固 Unix/Windows 原地热更新替换与重启回退逻辑。
+
+- **[WebUI 与 PWA] 亮色模式对比度、独立 PWA、分项目草稿与提供商徽标**：
+  - 加深亮色模式下过亮过饱和的文本与语义色，提升浅色背景下的可读性并满足 WCAG AA 对比度。
+  - 新增标准独立全屏 PWA 支持（Manifest、普通/maskable/Apple Touch 图标、纯透传 Service Worker 及正确响应头与缓存头），支持随手动亮/暗主题动态同步状态栏 `theme-color`，并补齐横屏左右及侧栏抽屉安全区。
+  - 为输入框模型选择器新增可选的右侧提供商徽标开关（同步全部 11 种语言），不在模型名中重复显示提供商前缀（PR #141）。
+  - 按项目独立持久化输入框草稿，切换工作区不再丢失未发送内容（PR #143）。
+
+- **[移动端] 轻量级安卓 WebView 壳与打包流水线**：
+  - 新增独立的 Kotlin + System WebView 安卓壳工程（`mobile-android/`），支持扫码连接、已保存主机管理、严格 TLS 校验、非内网明文 HTTP 风险提醒、文件上传下载、品牌图标、11 种语言及 GitHub Actions 自动构建 APK 流水线。
+
+- **[接口兼容与文档站] 端点自动补全与文档站内容更新**：
+  - 对仅填写根域名的 OpenAI 兼容端点自动补全 `/v1`，并对未匹配的 non-GET API 请求返回 JSON 404。
+  - 更新 `docs-site` 产品截图与布局，并同步全部 11 种语言的文案（无任何 MCP 挂载时最低 `20MB` 冷启动、`256MB` 路由器支持与 `99%` 以上缓存命中率）。
+
 ## v7.8.0-beta.2 (2026-12-29)
 
 - **[Tool Results & Compatible APIs] Accurate Metadata for Blocked and Unstarted Calls**:
