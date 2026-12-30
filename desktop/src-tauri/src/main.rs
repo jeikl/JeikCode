@@ -30,6 +30,9 @@ static MIGRATION_QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 /// 仅当子进程因「软件更新」或「小地球更换端口/地址立即重启」主动以该退出码退出时，
 /// 桌面壳才重新拉起新实例，避免异常崩溃时陷入无条件死循环。
 const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
+/// 与 `jeikcode_updater::DESKTOP_INSTALLER_EXIT_CODE` 对齐的桌面安装包交接退出码。
+/// 仅当分离的桌面安装/替换器确认启动成功后，桌面壳才优雅退出并交由安装器重启。
+const DESKTOP_INSTALLER_EXIT_CODE: i32 = 76;
 const DESKTOP_RESTART_ENV: &str = "JEIKCODE_DESKTOP_RESTART";
 
 /// 这次桌面壳拉起的 WebUI。端口可能因占用从 13457 顺延。
@@ -2616,18 +2619,20 @@ async fn install_desktop_shell_update(
         return Err("没有已就绪的桌面端更新包".to_string());
     };
 
-    // 先标记关停并退出托管子进程，确保安装器覆盖文件时不锁句柄、不触发 supervise_webui 重拉
+    // Windows NSIS 覆盖前需先释放托管子进程句柄；macOS/Linux 原生替换失败时应保留后端存活
+    #[cfg(target_os = "windows")]
     terminate_managed_child(&app);
 
     update
         .install(&bytes)
         .map_err(|e| format!("安装桌面端更新失败: {e}"))?;
 
-    #[cfg(not(windows))]
-    app.restart();
+    #[cfg(not(target_os = "windows"))]
+    terminate_managed_child(&app);
 
-    #[cfg(windows)]
-    Ok(())
+    // 统一走 restart_desktop_process，确保设置 JEIKCODE_DESKTOP_RESTART=1，
+    // 避免带 --minimized 启动的托盘实例被单实例互斥体误判为重复启动
+    restart_desktop_process(&app);
 }
 
 struct WebuiLaunch {
@@ -2907,6 +2912,12 @@ fn supervise_webui(
                 return;
             };
             if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
+                return;
+            }
+            if exit_code == Some(DESKTOP_INSTALLER_EXIT_CODE) {
+                DESKTOP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                terminate_managed_child(&app);
+                app.exit(0);
                 return;
             }
 

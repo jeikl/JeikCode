@@ -1382,6 +1382,31 @@ body pre {
   font-family: var(--app-monospace-font-family);
   color: var(--app-primary-foreground);
 }
+.update-installer-path {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--app-secondary-foreground);
+}
+.update-installer-path span {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+  font-family: var(--app-monospace-font-family);
+}
+.update-installer-download-link {
+  align-self: flex-start;
+  margin-top: 8px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--app-link-color);
+  cursor: pointer;
+  font-size: 12px;
+  text-decoration: underline;
+}
 .modal-footer.update-dialog-footer {
   display: flex;
   justify-content: space-between;

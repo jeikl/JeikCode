@@ -5858,6 +5858,8 @@ export interface UpdateStatus {
   error?: string | null;
   /** Stable backend failure code; the dialog localizes `update.error.<code>`. */
   error_code?: string | null;
+  /** 已完成校验的桌面安装包绝对路径 */
+  installer_path?: string | null;
 }
 
 export interface ConfigDiffItem {

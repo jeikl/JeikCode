@@ -7,6 +7,8 @@ import {
   fetchReleaseNotes,
   getUpdateSourceConfig,
   getUpdateStatus,
+  openFileWithOs,
+  revealInFileExplorer,
   installPreparedDesktopUpdate,
   probeUpdateMirrors,
   saveUpdateSourceConfig,
@@ -148,6 +150,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
   const [activePathBEngine, setActivePathBEngine] = useState<PathBEngine>('none');
   const [pollBackendStatus, setPollBackendStatus] = useState(false);
   const [installingDesktop, setInstallingDesktop] = useState(false);
+  const [installerPath, setInstallerPath] = useState<string | null>(null);
 
   const initialSource = loadFallbackUpdateSource();
   const [sourceRegion, setSourceRegion] = useState<UpdateRegion>(initialSource.region);
@@ -243,6 +246,22 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
       }
     })();
     doCheckUpdate(channel);
+    void getUpdateStatus()
+      .then((saved) => {
+        if (
+          !cancelled &&
+          isMounted.current &&
+          saved.installer_path &&
+          (saved.status === 'ready' || saved.status === 'error')
+        ) {
+          setStatus(saved);
+          setInstallerPath(saved.installer_path);
+          setActiveExecMode('desktop');
+          setActivePathBEngine('backend_assisted');
+          setUpdating(true);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -391,18 +410,21 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
         if (!isMounted.current || stopped || updateRunEpochRef.current !== pollEpoch) return;
         misses = 0;
         setStatus(s);
+        if (s.installer_path) setInstallerPath(s.installer_path);
         if (s.status === 'error') {
           stopped = true;
           window.clearInterval(timer);
           setPollBackendStatus(false);
+          setInstallingDesktop(false);
           return;
         }
-        // 路径 B 后端辅助模式下载并校验完成后停在 ready，等待用户点击“安装并重启”
+        // 路径 B 后端辅助模式下载并校验完成后（或仅打开手动安装包后）停在 ready，等待用户操作
         if (activeExecModeRef.current === 'desktop' && activePathBEngineRef.current === 'backend_assisted') {
           if (s.status === 'ready') {
             stopped = true;
             window.clearInterval(timer);
             setPollBackendStatus(false);
+            setInstallingDesktop(false);
           }
           return;
         }
@@ -564,12 +586,40 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     }
   };
 
+  const handleDownloadInstaller = async () => {
+    if (isChecking || !targetVersion || plan.remoteReadonlyBlocked) return;
+    const runEpoch = ++updateRunEpochRef.current;
+    setStatus(null);
+    setInstallerPath(null);
+    setActiveExecMode('desktop');
+    setActivePathBEngine('backend_assisted');
+    setUpdating(true);
+    setPollBackendStatus(true);
+    try {
+      await executeUpdate({
+        channel,
+        version: targetVersion,
+        force: true,
+        mode: 'desktop_installer',
+      });
+    } catch (err: any) {
+      if (isMounted.current && updateRunEpochRef.current === runEpoch) {
+        setPollBackendStatus(false);
+        setStatus({
+          status: 'error',
+          progress: 0,
+          bytes: 0,
+          total: 0,
+          error: err?.message || t('update.startFailed'),
+        });
+      }
+    }
+  };
+
   const handleStartUpdate = async () => {
     if (isChecking || !targetVersion || plan.remoteReadonlyBlocked) return;
     if (effectiveMode === 'desktop' && plan.pathBEngine === 'manual') {
-      if (plan.desktopHost?.installer_url) {
-        window.open(plan.desktopHost.installer_url, '_blank', 'noopener,noreferrer');
-      }
+      await handleDownloadInstaller();
       return;
     }
 
@@ -581,6 +631,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     setActiveExecMode(effectiveMode);
     setActivePathBEngine(plan.pathBEngine);
     setStatus(null);
+    setInstallerPath(null);
     setUpdating(true);
 
     if (effectiveMode === 'desktop' && plan.pathBEngine === 'tauri_native') {
@@ -704,6 +755,30 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     }
   };
 
+  const handleOpenInstaller = async () => {
+    if (!installerPath) return;
+    try {
+      await openFileWithOs(installerPath);
+    } catch (err: any) {
+      setStatus((prev) => ({
+        ...(prev || { status: 'ready', progress: 100, bytes: 0, total: 0 }),
+        error: err?.message || String(err),
+      }));
+    }
+  };
+
+  const handleRevealInstaller = async () => {
+    if (!installerPath) return;
+    try {
+      await revealInFileExplorer(installerPath);
+    } catch (err: any) {
+      setStatus((prev) => ({
+        ...(prev || { status: 'ready', progress: 100, bytes: 0, total: 0 }),
+        error: err?.message || String(err),
+      }));
+    }
+  };
+
   const handleInstallDesktop = async () => {
     if (installingDesktop) return;
     setInstallingDesktop(true);
@@ -725,9 +800,13 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
         if (!res?.success) {
           throw new Error(res?.message || t('update.startFailed'));
         }
+        if (isMounted.current) {
+          setPollBackendStatus(true);
+        }
       }
     } catch (err: any) {
       if (isMounted.current) {
+        setPollBackendStatus(false);
         setInstallingDesktop(false);
         setStatus({
           status: 'error',
@@ -996,6 +1075,16 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
               <p class="update-channel-desc">
                 {effectiveMode === 'desktop' ? t('update.modeDesktopDesc') : t('update.modeBinaryDesc')}
               </p>
+              {effectiveMode === 'desktop' && plan.desktopHost?.installer_url && plan.desktopHost?.installer_sha256 && (
+                <button
+                  type="button"
+                  class="update-installer-download-link"
+                  disabled={updating || isChecking}
+                  onClick={() => void handleDownloadInstaller()}
+                >
+                  {t('update.btnDownloadInstaller')}
+                </button>
+              )}
             </div>
           )}
 
@@ -1173,6 +1262,17 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
             </>
           ) : status?.status === 'error' ? (
             <>
+              {isDesktopProgress && installerPath && (
+                <div class="update-installer-path" title={installerPath}>
+                  <span>{t('update.installerPath')}: {installerPath}</span>
+                  <button type="button" class="btn btn-secondary" onClick={() => void handleRevealInstaller()}>
+                    {t('update.openInstallerFolder')}
+                  </button>
+                  <button type="button" class="btn btn-secondary" onClick={() => void handleOpenInstaller()}>
+                    {t('update.openInstaller')}
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 class="btn btn-secondary"
@@ -1190,6 +1290,17 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
             </>
           ) : isDesktopProgress && (status?.status === 'ready' || installingDesktop) ? (
             <>
+              {installerPath && (
+                <div class="update-installer-path" title={installerPath}>
+                  <span>{t('update.installerPath')}: {installerPath}</span>
+                  <button type="button" class="btn btn-secondary" onClick={() => void handleRevealInstaller()}>
+                    {t('update.openInstallerFolder')}
+                  </button>
+                  <button type="button" class="btn btn-secondary" onClick={() => void handleOpenInstaller()}>
+                    {t('update.openInstaller')}
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 class="btn btn-secondary"
