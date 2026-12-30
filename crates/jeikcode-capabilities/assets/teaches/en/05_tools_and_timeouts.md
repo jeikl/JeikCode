@@ -34,6 +34,8 @@ provider = "exa"                  # "exa" or "duckduckgo"
 
 Env overrides: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES`, `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`.
 
+MCP output uses the general tool budget and has no separate threshold. Set `no_fold_tools` to `mcp_call` to exempt all MCP output, or use a real tool name such as `mcp__rea__analyze_function` to exempt only that tool.
+
 ## Streaming Timeouts & Auto-Compaction
 
 ```toml

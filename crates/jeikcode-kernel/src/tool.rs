@@ -309,6 +309,11 @@ pub trait Tool: Send + Sync {
     fn aliases(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Logical target of a generic dispatcher call, if any. Middlewares use this
+    /// for policy matching while the model-facing name and arguments stay intact.
+    fn call_target_name(&self, _args: &str) -> Option<String> {
+        None
+    }
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> serde_json::Value;
     /// Risk classification for THIS call — arg-aware, so e.g. a bash tool can rate
@@ -326,6 +331,12 @@ pub trait Tool: Send + Sync {
     /// cannot modify anything, so it is safe during read-only exploration.
     fn read_only_hint(&self) -> bool {
         false
+    }
+
+    /// Call-specific read-only classification for generic dispatch tools.
+    /// `None` means the tool has no call-specific classification.
+    fn read_only_call(&self, _args: &str) -> Option<bool> {
+        None
     }
     /// Whether THIS call (with these args) may run CONCURRENTLY with other tools in
     /// the same assistant message. Arg-aware: a tool's safety can depend on its

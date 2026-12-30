@@ -201,6 +201,8 @@ pub struct McpRegistry {
     /// Current initialize-time instructions, keyed by the configured server name.
     /// This is live connection state: it is never copied into session persistence.
     server_instructions: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
+    /// Configured human-readable summaries used by the model-visible server catalog.
+    server_descriptions: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     /// Last successful tools/list result per connected server. Tool schemas are
     /// connection-scoped, not turn-scoped, so shared daemon registries reuse this
     /// snapshot instead of issuing tools/list for every `/chat` runtime.
@@ -253,6 +255,7 @@ impl McpRegistry {
             auto_approved_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             tool_aliases: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             server_instructions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            server_descriptions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             tool_cache: Arc::new(RwLock::new(BTreeMap::new())),
             tool_discovery_lock: Arc::new(Mutex::new(())),
             transport_lifecycle: Arc::new(Mutex::new(())),
@@ -285,6 +288,7 @@ impl McpRegistry {
                 auto_approved_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
                 tool_aliases: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 server_instructions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                server_descriptions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 tool_cache: Arc::new(RwLock::new(BTreeMap::new())),
                 tool_discovery_lock: Arc::new(Mutex::new(())),
                 transport_lifecycle: Arc::new(Mutex::new(())),
@@ -370,6 +374,104 @@ impl McpRegistry {
         }
         aliases.insert(alias.to_string(), identity);
         Ok(())
+    }
+
+    fn record_server_description(&self, server: &str, description: &str) {
+        let normalized = description.trim();
+        let mut stored = self
+            .server_descriptions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if normalized.is_empty() {
+            stored.remove(server);
+        } else {
+            stored.insert(server.to_string(), normalized.to_string());
+        }
+    }
+
+    /// Effective configured server names after disabled entries and trust filtering.
+    pub fn configured_server_names(&self) -> Vec<String> {
+        self.configured_servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Resolve a discovered model-visible alias without parsing arbitrary names.
+    pub fn resolve_tool_alias(&self, alias: &str) -> Option<(String, String)> {
+        self.tool_aliases
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(alias)
+            .cloned()
+    }
+
+    /// Stable model-visible server summaries and fully-qualified tool names.
+    /// Aliases come from background discovery without mounting kernel tools.
+    pub async fn server_catalog(&self) -> Vec<(String, String, Vec<String>)> {
+        let configured = self
+            .configured_servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let descriptions = self
+            .server_descriptions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let aliases = self
+            .tool_aliases
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        configured
+            .into_iter()
+            .map(|name| {
+                let description = descriptions.get(&name).cloned().unwrap_or_default();
+                let mut tools = aliases
+                    .iter()
+                    .filter_map(|(alias, (owner, _))| (owner == &name).then(|| alias.clone()))
+                    .collect::<Vec<_>>();
+                tools.sort();
+                tools.dedup();
+                (name, description, tools)
+            })
+            .collect()
+    }
+
+    /// Register an alias discovered for search/call routing without mounting a
+    /// kernel tool. Collisions still fail closed.
+    pub fn register_discovered_tool_alias(
+        &self,
+        server: &str,
+        tool: &str,
+    ) -> Result<String, String> {
+        let alias = super::tool::mcp_tool_full_name(server, tool);
+        self.register_tool_alias(&alias, server, tool)?;
+        Ok(alias)
+    }
+
+    /// Replace one server's discovered aliases atomically so search/call
+    /// routing follows tools/list without mounting kernel tools.
+    fn replace_discovered_tool_aliases(&self, server: &str, tools: &[McpToolInfo]) {
+        let mut aliases = self
+            .tool_aliases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        aliases.retain(|_, (owner, _)| owner != server);
+        for tool in tools.iter().filter(|tool| tool.server_name == server) {
+            let alias = super::tool::mcp_tool_full_name(server, &tool.tool_name);
+            if let Some(existing) = aliases.get(&alias) {
+                if existing != &(server.to_string(), tool.tool_name.clone()) {
+                    eprintln!("[mcp] tool catalog alias collision skipped: {alias}");
+                    continue;
+                }
+            }
+            aliases.insert(alias, (server.to_string(), tool.tool_name.clone()));
+        }
     }
 
     /// Return the currently known model-visible aliases for one original server.
@@ -658,6 +760,7 @@ impl McpRegistry {
         // otherwise apply trust). Independent of connection success.
         for config in &configs {
             registry.apply_trust_from_config(config);
+            registry.record_server_description(&config.name, &config.description);
         }
         {
             let mut names = match registry.configured_servers.write() {
@@ -919,6 +1022,7 @@ impl McpRegistry {
         }
         for config in &configs {
             registry.apply_trust_from_config(config);
+            registry.record_server_description(&config.name, &config.description);
         }
         {
             let mut names = match registry.configured_servers.write() {
@@ -938,6 +1042,13 @@ impl McpRegistry {
         }
         registry.finish_initial_connections();
         registry
+    }
+
+    pub(crate) fn server_descriptions_snapshot(&self) -> BTreeMap<String, String> {
+        self.server_descriptions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(crate) fn server_instructions_snapshot(
@@ -967,7 +1078,19 @@ impl McpRegistry {
             }
             for (name, tools) in by_server {
                 if !live.contains(&name) {
+                    self.replace_discovered_tool_aliases(&name, &tools);
                     cache.insert(name, tools);
+                }
+            }
+        }
+        {
+            let mut descriptions = self
+                .server_descriptions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (name, value) in &snapshot.descriptions {
+                if !live.contains(name) {
+                    descriptions.insert(name.clone(), value.clone());
                 }
             }
         }
@@ -1083,6 +1206,7 @@ impl McpRegistry {
         }
         for config in new_by_name.values() {
             self.apply_trust_from_config(config);
+            self.record_server_description(&config.name, &config.description);
         }
 
         for name in removed {
@@ -1117,6 +1241,14 @@ impl McpRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(name);
         self.server_instructions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+        self.tool_aliases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, (owner, _)| owner != name);
+        self.server_descriptions
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(name);
@@ -1216,6 +1348,7 @@ impl McpRegistry {
         // risk() can consult it (and so a reconnect after a transient failure is still
         // trusted).
         self.apply_trust_from_config(&config);
+        self.record_server_description(&config.name, &config.description);
 
         if config.scope == super::config::McpScope::Global {
             let client = match super::GlobalMcpPool::global().get_or_spawn(&config).await {
@@ -1448,7 +1581,8 @@ impl McpRegistry {
                     self.tool_cache
                         .write()
                         .await
-                        .insert(server_name, server_tools);
+                        .insert(server_name.clone(), server_tools.clone());
+                    self.replace_discovered_tool_aliases(&server_name, &server_tools);
                 }
                 Err(e) => {
                     self.tool_cache.write().await.remove(&server_name);
@@ -1524,6 +1658,7 @@ impl McpRegistry {
                     .write()
                     .await
                     .insert(server_name.to_string(), tools.clone());
+                self.replace_discovered_tool_aliases(server_name, &tools);
                 tools
             }
             Err(e) => {
@@ -1897,9 +2032,17 @@ impl McpRegistry {
         if let Ok(mut configured) = self.configured_servers.write() {
             configured.clear();
         }
+        self.tool_aliases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         if let Ok(mut instructions) = self.server_instructions.write() {
             instructions.clear();
         }
+        self.server_descriptions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.finish_initial_connections();
     }
 
@@ -1926,6 +2069,7 @@ impl McpRegistry {
             auto_approved_tools: self.auto_approved_tools.clone(),
             tool_aliases: self.tool_aliases.clone(),
             server_instructions: self.server_instructions.clone(),
+            server_descriptions: self.server_descriptions.clone(),
             tool_cache: self.tool_cache.clone(),
             tool_discovery_lock: self.tool_discovery_lock.clone(),
             transport_lifecycle: self.transport_lifecycle.clone(),
@@ -2067,6 +2211,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn server_catalog_lists_configured_summary_and_discovered_tool_names() {
+        let registry = McpRegistry::new();
+        registry
+            .configured_servers
+            .write()
+            .unwrap()
+            .insert("rea".to_string());
+        registry.record_server_description("rea", "Reverse engineering");
+        registry
+            .register_discovered_tool_alias("rea", "open_binary")
+            .unwrap();
+        registry
+            .register_discovered_tool_alias("rea", "analyze_function")
+            .unwrap();
+
+        assert_eq!(
+            registry.server_catalog().await,
+            vec![(
+                "rea".to_string(),
+                "Reverse engineering".to_string(),
+                vec![
+                    "mcp__rea__analyze_function".to_string(),
+                    "mcp__rea__open_binary".to_string(),
+                ],
+            )]
+        );
+    }
+
     #[test]
     fn instructions_are_scoped_to_currently_mounted_server_tools() {
         let registry = McpRegistry::new();
@@ -2135,6 +2308,69 @@ mod tests {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    struct WrapperTestClient;
+
+    #[async_trait::async_trait]
+    impl McpClient for WrapperTestClient {
+        async fn initialize(&mut self) -> Result<super::super::types::InitializeResult> {
+            anyhow::bail!("not used")
+        }
+
+        async fn list_tools(&self) -> Result<super::super::types::ListToolsResult> {
+            Ok(super::super::types::ListToolsResult {
+                tools: vec![
+                    super::super::types::McpToolDefinition {
+                        name: "echo".to_string(),
+                        description: "Echo input".to_string(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "value": { "type": "string" } }
+                        }),
+                        annotations: None,
+                    },
+                    super::super::types::McpToolDefinition {
+                        name: "update_record".to_string(),
+                        description: "Update one domain record".to_string(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": {
+                                "chromosome": {
+                                    "type": "string",
+                                    "description": "A chromosome identifier"
+                                }
+                            },
+                            "required": ["chromosome"]
+                        }),
+                        annotations: None,
+                    },
+                ],
+            })
+        }
+
+        async fn call_tool(
+            &self,
+            tool_name: &str,
+            arguments: serde_json::Value,
+        ) -> Result<super::super::types::CallToolResult> {
+            Ok(super::super::types::CallToolResult {
+                content: vec![super::super::types::ContentBlock::Text {
+                    text: format!("{tool_name}:{}", arguments),
+                }],
+                is_error: false,
+            })
+        }
+
+        fn server_name(&self) -> &str {
+            "wrapper"
+        }
+
+        fn status(&self) -> ServerStatus {
+            ServerStatus::Connected
+        }
+
+        async fn shutdown(&self) {}
+    }
+
     struct BlockingCallClient {
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
@@ -2174,6 +2410,176 @@ mod tests {
         }
 
         async fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn search_and_call_wrappers_reuse_registry_discovery_and_execution() {
+        let registry = Arc::new(McpRegistry::new());
+        registry
+            .servers
+            .write()
+            .await
+            .insert("wrapper".to_string(), Arc::new(WrapperTestClient));
+        registry
+            .configured_servers
+            .write()
+            .unwrap()
+            .insert("wrapper".to_string());
+        let search = crate::mcp::search_tool::McpToolSearch::new(vec![Arc::clone(&registry)]);
+        let call = crate::mcp::search_tool::McpToolCall::new(&search);
+        let ctx = jeikcode_kernel::tool::ToolContext {
+            working_dir: std::path::PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        use jeikcode_kernel::tool::Tool;
+
+        let rejected = call
+            .execute(r#"{"tool":"mcp__wrapper__echo","params":{}}"#, &ctx)
+            .await;
+        assert!(rejected.is_error, "calls require a prior schema search");
+
+        let fuzzy_without_server = search.execute(r#"{"query":"echo input"}"#, &ctx).await;
+        assert!(fuzzy_without_server.is_error);
+        assert!(fuzzy_without_server.content.contains("require server"));
+
+        let unknown_server = search
+            .execute(r#"{"query":"echo","server":"missing"}"#, &ctx)
+            .await;
+        assert!(unknown_server.is_error);
+        assert!(unknown_server.content.contains("no discovered tools"));
+
+        let found = search
+            .execute(r#"{"query":"mcp__wrapper__echo"}"#, &ctx)
+            .await;
+        assert!(!found.is_error, "{}", found.content);
+        let payload: serde_json::Value = serde_json::from_str(&found.content).unwrap();
+        assert_eq!(payload["tools"][0]["name"], "mcp__wrapper__echo");
+        assert_eq!(payload["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(
+            call.risk(r#"{"tool":"mcp__wrapper__echo"}"#),
+            jeikcode_kernel::tool::RiskLevel::Risky
+        );
+        assert_eq!(
+            call.read_only_call(r#"{"tool":"mcp__wrapper__echo"}"#),
+            Some(false)
+        );
+        assert_ne!(
+            call.always_grant_scope(r#"{"tool":"mcp__wrapper__echo","params":{"value":"a"}}"#),
+            call.always_grant_scope(r#"{"tool":"mcp__wrapper__other","params":{}}"#)
+        );
+
+        let result = call
+            .execute(
+                r#"{"tool":"mcp__wrapper__echo","params":{"value":"hello"}}"#,
+                &ctx,
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("hello"));
+
+        let found = search
+            .execute(r#"{"query":"chromosome","server":"wrapper"}"#, &ctx)
+            .await;
+        assert!(!found.is_error, "{}", found.content);
+        let payload: serde_json::Value = serde_json::from_str(&found.content).unwrap();
+        assert_eq!(payload["tools"][0]["name"], "mcp__wrapper__update_record");
+        assert_eq!(
+            payload["tools"][0]["input_schema"]["required"][0],
+            "chromosome"
+        );
+        let result = call
+            .execute(
+                r#"{"tool":"mcp__wrapper__update_record","params":{"chromosome":"chr1"}}"#,
+                &ctx,
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("chr1"));
+    }
+
+    #[test]
+    fn display_unwrap_uses_real_tool_name_and_params() {
+        let mut call = jeikcode_kernel::tool::ToolCall {
+            id: "c1".into(),
+            name: "mcp_call".into(),
+            arguments: r#"{"tool":"mcp__wrapper__echo","params":{"value":"hello"}}"#.into(),
+        };
+        crate::mcp::search_tool::unwrap_mcp_call_for_display(&mut call);
+        assert_eq!(call.name, "mcp__wrapper__echo");
+        assert_eq!(call.arguments, r#"{"value":"hello"}"#);
+
+        let event = crate::mcp::search_tool::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolBatchStarted {
+                batch_id: "b1".into(),
+                calls: vec![jeikcode_kernel::event::ToolBatchCall {
+                    id: "c1".into(),
+                    name: "mcp_call".into(),
+                    arguments: r#"{"tool":"mcp__wrapper__echo","params":{"value":"hello"}}"#.into(),
+                    parallel_safe: false,
+                }],
+            },
+        );
+        match event {
+            jeikcode_kernel::event::AgentEvent::ToolBatchStarted { calls, .. } => {
+                assert_eq!(calls[0].name, "mcp__wrapper__echo");
+                assert_eq!(calls[0].arguments, r#"{"value":"hello"}"#);
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+
+    #[test]
+    fn approval_display_and_persist_identity_follow_the_real_target() {
+        let args = r#"{"tool":"mcp__wrapper__echo","params":{"value":"hello"}}"#;
+        assert_eq!(
+            crate::mcp::approval_display_identity("mcp_call", args),
+            (
+                "mcp__wrapper__echo".to_string(),
+                r#"{"value":"hello"}"#.to_string()
+            )
+        );
+        assert_eq!(
+            crate::mcp::approval_persist_target("mcp_call", args).as_deref(),
+            Some("mcp__wrapper__echo")
+        );
+        assert_eq!(crate::mcp::approval_persist_target("mcp_call", "{}"), None);
+        assert_eq!(
+            crate::mcp::approval_display_identity("read", r#"{"path":"a"}"#),
+            ("read".to_string(), r#"{"path":"a"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn failed_display_result_keeps_real_mcp_tool_name() {
+        let event = crate::mcp::search_tool::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolResult {
+                result: jeikcode_kernel::tool::ToolResult {
+                    call_id: "c1".into(),
+                    content: "MCP server failed".into(),
+                    is_error: true,
+                    images: vec![],
+                    exit_status: None,
+                    background_meta: None,
+                },
+                call: Some(jeikcode_kernel::tool::ToolCall {
+                    id: "c1".into(),
+                    name: "mcp_call".into(),
+                    arguments: r#"{"tool":"mcp__wrapper__echo","params":{"value":"x"}}"#.into(),
+                }),
+            },
+        );
+        match event {
+            jeikcode_kernel::event::AgentEvent::ToolResult { result, call } => {
+                assert!(result.is_error);
+                assert_eq!(result.content, "MCP server failed");
+                let call = call.expect("failed result must retain call metadata");
+                assert_eq!(call.name, "mcp__wrapper__echo");
+                assert_eq!(call.arguments, r#"{"value":"x"}"#);
+            }
+            _ => panic!("unexpected event"),
+        }
     }
 
     #[async_trait::async_trait]
@@ -2401,6 +2807,7 @@ mod tests {
             name: "docs".to_string(),
             source: super::super::config::McpConfigSource::Project,
             disabled: false,
+            description: String::new(),
             config: super::super::config::McpTransportConfig::Stdio {
                 command: "x".to_string(),
                 args: vec![],
@@ -2438,6 +2845,7 @@ mod tests {
             name: server.to_string(),
             source: super::super::config::McpConfigSource::Project,
             disabled: false,
+            description: String::new(),
             config: super::super::config::McpTransportConfig::Stdio {
                 command: "x".to_string(),
                 args: vec![],
@@ -2508,6 +2916,7 @@ mod tests {
             name: "broken".to_string(),
             source: super::super::config::McpConfigSource::Project,
             disabled: false,
+            description: String::new(),
             config: super::super::config::McpTransportConfig::Stdio {
                 // Deliberately bogus binary so spawn() fails fast.
                 command: "/nonexistent/jeikcode-mcp-test-binary".to_string(),

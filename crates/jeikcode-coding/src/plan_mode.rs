@@ -70,18 +70,24 @@ impl ToolMiddleware for PlanModeGate {
             return BeforeOutcome::Proceed;
         }
 
-        if call.name.starts_with("mcp__") {
+        if call.name.starts_with("mcp__") || call.name == "mcp_call" {
             // A server-declared read-only external query can't modify anything → proceed.
-            // It is `Safe`, so the ApprovalMiddleware won't prompt for it either; a later
-            // guard (e.g. SensitivePathGate) may still fire if the args touch a secret path,
-            // which is the intended exfiltration guard — same as outside plan mode.
-            if tool.read_only_hint() {
+            // Generic MCP dispatchers classify the resolved target per call.
+            if tool.read_only_hint() || tool.read_only_call(&call.arguments) == Some(true) {
                 return BeforeOutcome::Proceed;
             }
             // Mutating / unannotated MCP tool: prompt instead of hard-blocking. Owns the
             // decision (returns Allow/Deny) so the generic ApprovalMiddleware after it
             // never double-prompts — same pattern as the write gate.
-            if self.mcp_grants.is_granted(&call.name) {
+            let grant_name = if call.name == "mcp_call" {
+                serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .ok()
+                    .and_then(|value| value.get("tool")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| call.arguments.clone())
+            } else {
+                call.name.clone()
+            };
+            if self.mcp_grants.is_granted(&grant_name) {
                 return BeforeOutcome::Allow {
                     reason: Some("approved this session".into()),
                 };
@@ -97,7 +103,7 @@ impl ToolMiddleware for PlanModeGate {
                     reason: Some("approved once (plan mode)".into()),
                 },
                 PermissionDecision::AllowAlways => {
-                    self.mcp_grants.grant(&call.name);
+                    self.mcp_grants.grant(&grant_name);
                     BeforeOutcome::Allow {
                         reason: Some("approved always (plan mode)".into()),
                     }

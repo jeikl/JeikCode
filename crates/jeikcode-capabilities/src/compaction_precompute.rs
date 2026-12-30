@@ -33,7 +33,7 @@ use super::compaction_summary::{
 use super::span_has_non_anchor;
 
 /// 侧文件结构版本号（与历史/未来版本失配时静默销毁视为无缓存，绝不阻塞启动）。
-pub(super) const PRECOMPACT_SCHEMA_VERSION: u32 = 1;
+pub(super) const PRECOMPACT_SCHEMA_VERSION: u32 = 2;
 /// 单周期连续瞬态失败熔断阈值：达到 2 次暂停本周期后台预压缩直至下次压缩成功或切换模型。
 pub(super) const PRECOMPACT_TRANSIENT_BREAKER_LIMIT: u8 = 2;
 
@@ -257,7 +257,15 @@ pub fn has_ready_sidecar_on_disk(
         return false;
     };
     matches!(
-        evaluate_sidecar_compatibility(&sidecar, msgs, used_tokens, rt, budget, false),
+        evaluate_sidecar_compatibility(
+            &sidecar,
+            msgs,
+            used_tokens,
+            rt,
+            budget,
+            false,
+            sidecar.mcp_enabled,
+        ),
         SidecarCompatibility::Compatible
     )
 }
@@ -319,6 +327,8 @@ pub(super) struct PrecomputedSidecar {
     pub(super) nudged: bool,
     #[serde(default)]
     pub(super) created_ms: u64,
+    #[serde(default)]
+    pub(super) mcp_enabled: bool,
 }
 
 /// 「跳过工具正文的语义指纹」：
@@ -500,6 +510,7 @@ pub(super) fn evaluate_sidecar_compatibility(
     rt: &ContextCompactionRuntimeConfig,
     budget: u32,
     require_above_prefire: bool,
+    mcp_enabled: bool,
 ) -> SidecarCompatibility {
     if sidecar.summarized_end > msgs.len()
         || sidecar.drain_to == 0
@@ -513,6 +524,11 @@ pub(super) fn evaluate_sidecar_compatibility(
     if compute_semantic_fingerprint(msgs, sidecar.summarized_end) != sidecar.semantic_fingerprint {
         return SidecarCompatibility::Discard {
             reason: "fingerprint_mismatch",
+        };
+    }
+    if sidecar.mcp_enabled != mcp_enabled {
+        return SidecarCompatibility::Discard {
+            reason: "mcp_mount_changed",
         };
     }
 

@@ -9,7 +9,9 @@ use jeikcode_kernel::tool::{ToolRegistry, ToolResult};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub mod bilingual_nlp;
+/// Re-export the shared bilingual parser at the historical codeintel path.
+pub use crate::bilingual_nlp;
+
 pub mod comment_index;
 pub mod explore;
 pub mod graph;

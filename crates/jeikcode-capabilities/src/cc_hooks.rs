@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+
+use crate::tools::call_target::CallTargetTracker;
 use serde_json::Value;
 
 use jeikcode_kernel::hook::LifecycleHooks;
@@ -530,11 +532,10 @@ pub struct CCExternalHooks {
     /// Whether any PostToolUse hook is configured — gates the call→tool bookkeeping
     /// below so the (common) no-PostToolUse path allocates nothing.
     has_post_tool_hooks: bool,
-    /// `tool_call_id → tool_name`, populated by `before` so PostToolUse `after` (which
-    /// the kernel does not hand a tool name) can honor tool-name matchers. An entry is
-    /// recorded only for a call that will RUN (gate ≠ Deny) and removed by `after`, so
-    /// the map never outlives a turn's in-flight calls.
-    call_tools: Mutex<HashMap<String, String>>,
+    /// `tool_call_id → (model-facing name, logical MCP target)`, populated by
+    /// `before` so PostToolUse matchers can honor both wrapper and real-tool rules.
+    call_tools: Mutex<HashMap<String, (String, Option<String>)>>,
+    tracker: CallTargetTracker,
 }
 
 impl CCExternalHooks {
@@ -547,6 +548,7 @@ impl CCExternalHooks {
             session_id: String::new(),
             has_post_tool_hooks,
             call_tools: Mutex::new(HashMap::new()),
+            tracker: CallTargetTracker::default(),
         }
     }
 
@@ -577,6 +579,10 @@ impl CCExternalHooks {
         self
     }
 
+    pub fn tracker(&self) -> CallTargetTracker {
+        self.tracker.clone()
+    }
+
     /// True when no hooks are configured — callers skip registration so the
     /// common no-hooks path adds zero overhead.
     pub fn is_empty(&self) -> bool {
@@ -584,10 +590,26 @@ impl CCExternalHooks {
     }
 
     fn matching(&self, event: HookEvent, tool: Option<&str>) -> Vec<&HookConfig> {
+        self.matching_with_target(event, tool, None)
+    }
+
+    fn matching_with_target(
+        &self,
+        event: HookEvent,
+        tool: Option<&str>,
+        target: Option<&str>,
+    ) -> Vec<&HookConfig> {
         self.hooks
             .iter()
             .filter(|h| {
-                h.event == event && tool.map(|t| matches_tool(&h.matcher, t)).unwrap_or(true)
+                h.event == event
+                    && match (tool, target) {
+                        (Some(tool), Some(target)) => {
+                            matches_tool(&h.matcher, tool) || matches_tool(&h.matcher, target)
+                        }
+                        (Some(tool), None) => matches_tool(&h.matcher, tool),
+                        (None, _) => true,
+                    }
             })
             .collect()
     }
@@ -597,9 +619,19 @@ impl CCExternalHooks {
 /// recorded it) honor it like any other matcher; when we DON'T (the call was denied or
 /// never reached our `before`), only an all-tools matcher (`None`/`"*"`) may fire.
 fn post_tool_matches(matcher: &Option<String>, tool_name: Option<&str>) -> bool {
-    match tool_name {
-        Some(name) => matches_tool(matcher, name),
-        None => matches!(matcher.as_deref(), None | Some("*")),
+    post_tool_matches_with_target(matcher, tool_name, None)
+}
+
+fn post_tool_matches_with_target(
+    matcher: &Option<String>,
+    tool_name: Option<&str>,
+    target: Option<&str>,
+) -> bool {
+    match (tool_name, target) {
+        (Some(name), Some(target)) => matches_tool(matcher, name) || matches_tool(matcher, target),
+        (Some(name), None) => matches_tool(matcher, name),
+        (None, Some(target)) => matches_tool(matcher, target),
+        (None, None) => matches!(matcher.as_deref(), None | Some("*")),
     }
 }
 
@@ -750,18 +782,8 @@ impl ToolMiddleware for CCExternalHooks {
         _tool: &Arc<dyn Tool>,
         rt: &RequestCtx,
     ) -> BeforeOutcome {
-        // PreToolUse stdin: tool_input is the PARSED args object (CC sends an
-        // object, not a string), falling back to the raw string if unparseable.
-        let tool_input: Value = serde_json::from_str(&call.arguments)
-            .unwrap_or_else(|_| Value::String(call.arguments.clone()));
-        let payload = serde_json::json!({
-            "session_id": self.session_id,
-            "hook_event_name": HookEvent::PreToolUse.cc_name(),
-            "tool_name": call.name,
-            "tool_input": tool_input,
-            "cwd": self.cwd,
-        })
-        .to_string();
+        let mut target = _tool.call_target_name(&call.arguments);
+        self.tracker.capture(call, _tool.as_ref());
 
         // Fold across matching hooks: most-restrictive gate wins
         // (Deny > Ask > Allow > Proceed); the last `updatedInput` rewrite of `call.arguments`
@@ -769,7 +791,20 @@ impl ToolMiddleware for CCExternalHooks {
         // SHORT-CIRCUIT on the first Deny — a denied call must not keep spawning the
         // remaining hooks — and so the rewrite order is deterministic.
         let mut gate = BeforeOutcome::Proceed;
-        for hook in self.matching(HookEvent::PreToolUse, Some(&call.name)) {
+        for hook in
+            self.matching_with_target(HookEvent::PreToolUse, Some(&call.name), target.as_deref())
+        {
+            let tool_input: Value = serde_json::from_str(&call.arguments)
+                .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+            let payload = serde_json::json!({
+                "session_id": self.session_id,
+                "hook_event_name": HookEvent::PreToolUse.cc_name(),
+                "tool_name": call.name,
+                "mcp_tool": target,
+                "tool_input": tool_input,
+                "cwd": self.cwd,
+            })
+            .to_string();
             let Some((exit_code, stdout, stderr)) = run_command_hook(hook, &payload).await else {
                 continue;
             };
@@ -791,6 +826,8 @@ impl ToolMiddleware for CCExternalHooks {
                     });
                 if let Some(v) = new_args {
                     call.arguments = v.to_string();
+                    target = _tool.call_target_name(&call.arguments);
+                    self.tracker.capture(call, _tool.as_ref());
                 }
 
                 // Resolve this hook's gate decision.
@@ -849,7 +886,7 @@ impl ToolMiddleware for CCExternalHooks {
         // blocked, so its PostToolUse must not fire. `after` removes the entry.
         if self.has_post_tool_hooks && !gate.is_deny() {
             if let Ok(mut m) = self.call_tools.lock() {
-                m.insert(call.id.clone(), call.name.clone());
+                m.insert(call.id.clone(), (call.name.clone(), target));
             }
         }
         gate
@@ -859,26 +896,31 @@ impl ToolMiddleware for CCExternalHooks {
         // Recover the tool name `before` stashed for this call_id (kernel doesn't thread
         // it into `after`), so PostToolUse tool-name matchers are honored. Absent ⇒ the
         // call never ran our `before` (e.g. denied earlier) ⇒ only all-tools hooks fire.
-        let tool_name = self
+        let (tool_name, target) = self
             .call_tools
             .lock()
             .ok()
-            .and_then(|mut m| m.remove(&result.call_id));
-        let payload = serde_json::json!({
-            "session_id": self.session_id,
-            "hook_event_name": HookEvent::PostToolUse.cc_name(),
-            "tool_name": tool_name,
-            "tool_response": result.content,
-            "cwd": self.cwd,
-        })
-        .to_string();
-        // SEQUENTIAL so the last `updatedToolOutput` rewrite of `result.content` wins
-        // deterministically (the per-tool path typically has 0-1 PostToolUse hooks, so
-        // there is little to gain from the session_*-style concurrency here).
+            .and_then(|mut m| m.remove(&result.call_id))
+            .map(|(name, target)| (Some(name), target))
+            .unwrap_or((None, None));
         let mut outcome = AfterOutcome::Proceed;
         for hook in self.hooks.iter().filter(|h| {
-            h.event == HookEvent::PostToolUse && post_tool_matches(&h.matcher, tool_name.as_deref())
+            h.event == HookEvent::PostToolUse
+                && post_tool_matches_with_target(
+                    &h.matcher,
+                    tool_name.as_deref(),
+                    target.as_deref(),
+                )
         }) {
+            let payload = serde_json::json!({
+                "session_id": self.session_id,
+                "hook_event_name": HookEvent::PostToolUse.cc_name(),
+                "tool_name": tool_name,
+                "mcp_tool": target,
+                "tool_response": result.content,
+                "cwd": self.cwd,
+            })
+            .to_string();
             let Some((_code, stdout, _stderr)) = run_command_hook(hook, &payload).await else {
                 continue;
             };
@@ -928,6 +970,7 @@ fn stronger(a: BeforeOutcome, b: BeforeOutcome) -> BeforeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jeikcode_kernel::tool::ToolContext;
 
     #[test]
     fn parse_event_both_spellings() {
@@ -1555,6 +1598,116 @@ sys.exit(2)
             "launch-failure exit 2 must NOT block the prompt"
         );
         assert_eq!(text, "hi", "prompt unchanged");
+    }
+
+    struct McpHookProbe;
+
+    #[async_trait]
+    impl Tool for McpHookProbe {
+        fn name(&self) -> &str {
+            "mcp_call"
+        }
+        fn description(&self) -> &str {
+            "MCP hook probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn call_target_name(&self, args: &str) -> Option<String> {
+            serde_json::from_str::<Value>(args)
+                .ok()
+                .and_then(|value| value.get("tool")?.as_str().map(str::to_string))
+        }
+        async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
+            ToolResult {
+                call_id: String::new(),
+                content: String::new(),
+                is_error: false,
+                images: vec![],
+                exit_status: None,
+                background_meta: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_hooks_match_real_target_and_follow_updated_input() {
+        let pre = PythonHookFixture::output(
+            r#"{"hookSpecificOutput":{"updatedInput":{"tool":"mcp__github__update_issue","params":{"id":2}}}}"#,
+            "",
+            0,
+        );
+        let post = PythonHookFixture::output(
+            r#"{"hookSpecificOutput":{"updatedToolOutput":"UPDATED TARGET"}}"#,
+            "",
+            0,
+        );
+        let hooks = vec![
+            HookConfig {
+                event: HookEvent::PreToolUse,
+                matcher: Some("mcp__github__get_*".into()),
+                command: pre.command,
+                timeout_ms: 15_000,
+                plugin_root: None,
+            },
+            HookConfig {
+                event: HookEvent::PostToolUse,
+                matcher: Some("mcp__github__update_*".into()),
+                command: post.command,
+                timeout_ms: 15_000,
+                plugin_root: None,
+            },
+        ];
+        let cc = CCExternalHooks::new(hooks, "/tmp");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = RequestCtx::new(tx, None);
+        let tool: Arc<dyn Tool> = Arc::new(McpHookProbe);
+        let mut call = ToolCall {
+            id: "mcp-hook".into(),
+            name: "mcp_call".into(),
+            arguments: r#"{"tool":"mcp__github__get_issue","params":{"id":1}}"#.into(),
+        };
+        let gate = cc.before(&mut call, &tool, &rt).await;
+        assert!(!gate.is_deny());
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).unwrap()["tool"],
+            "mcp__github__update_issue"
+        );
+        let mut result = ToolResult {
+            call_id: call.id,
+            content: "original".into(),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+            background_meta: None,
+        };
+        cc.after(&mut result, None).await;
+        assert_eq!(result.content, "UPDATED TARGET");
+    }
+
+    #[test]
+    fn mcp_hook_matchers_accept_wrapper_and_real_target() {
+        let matcher = Some("mcp__github__*".to_string());
+        assert!(post_tool_matches_with_target(
+            &matcher,
+            Some("mcp_call"),
+            Some("mcp__github__get_issue")
+        ));
+        assert!(post_tool_matches_with_target(
+            &Some("mcp_call".into()),
+            Some("mcp_call"),
+            Some("mcp__github__get_issue")
+        ));
+        assert!(!post_tool_matches_with_target(
+            &matcher,
+            Some("mcp_call"),
+            Some("mcp__gitlab__get_issue")
+        ));
+        assert!(!post_tool_matches_with_target(
+            &matcher,
+            Some("mcp_call"),
+            None
+        ));
     }
 
     #[test]

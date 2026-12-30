@@ -49,7 +49,8 @@ jeikcode mcp logout github
       "headers": {
         "Authorization": "Bearer secret-token"
       },
-      "trust": true
+      "trust": true,
+      "description": "Remote API integration"
     },
     "filesystem": {
       "command": "npx",
@@ -73,11 +74,27 @@ jeikcode mcp logout github
 
 ### 1.4 Common Fields
 
+- `description`: Optional. Summarize the MCP server's overall purpose in one short, concise sentence so the agent can understand and configure it correctly; describe only its purpose, not internal implementation details. When omitted, only the server name is shown, followed by all discovered tool names.
 - `scope`: Process sharing scope. `"global"` shares across all projects; `"project"` is the default and shares within a project; `"session"` spawns one process per session with `JEIKCODE_SESSION_ID` injected and idle cleanup controlled by `[mcp.session] idle_ttl_secs`.
 - `maxConcurrentCalls`: Concurrency cap per server, range `1 ~ 64`, default `8`; set `1` for stateful or single-threaded servers.
 - `disabled`: Set `true` to disable a server without deleting it.
 
-### 1.5 Status, Trust & Reload
+### 1.5 Custom Thesaurus
+
+MCP tool discovery reuses the code graph's thesaurus configuration. Add `.txt`, `.dict`, or `.md` files to either directory:
+
+1. `~/.jeikcode/thesaurus/` (user-level)
+2. `<workspace>/.jeikcode/thesaurus/` (project-level; loaded later overrides user terms)
+
+Each line uses `Chinese term 1, Chinese term 2 = english_term1, english_term2`, for example:
+
+```text
+压力验证, 压测 = stresscheck, loadcheck
+```
+
+Run `/mcp reload` after editing.
+
+### 1.6 Status, Trust & Reload
 
 | Action | Trigger | Effect |
 | :--- | :--- | :--- |

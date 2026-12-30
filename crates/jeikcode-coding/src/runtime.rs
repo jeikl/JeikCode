@@ -854,6 +854,15 @@ struct GenerationTaggedRuntimeEvent {
     event: CodingRuntimeEvent,
 }
 
+fn unwrap_runtime_event_for_display(event: CodingRuntimeEvent) -> CodingRuntimeEvent {
+    match event {
+        CodingRuntimeEvent::Agent(event) => CodingRuntimeEvent::Agent(
+            jeikcode_capabilities::mcp::unwrap_mcp_call_event_for_display(event),
+        ),
+        other => other,
+    }
+}
+
 struct RuntimeEventEmitter {
     raw: mpsc::UnboundedSender<CodingRuntimeEvent>,
     tagged: Option<mpsc::UnboundedSender<GenerationTaggedRuntimeEvent>>,
@@ -2532,7 +2541,7 @@ impl CodingRuntime {
                             let envelope = SequencedRuntimeEvent {
                                 generation: tagged.generation,
                                 sequence,
-                                event: tagged.event,
+                                event: unwrap_runtime_event_for_display(tagged.event),
                             };
                             sequence = sequence.wrapping_add(1);
                             if event_tx.send(envelope).is_err() {

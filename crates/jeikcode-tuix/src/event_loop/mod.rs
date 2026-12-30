@@ -16529,6 +16529,25 @@ mod bypass_approval_tests {
     }
 
     #[test]
+    fn approval_panel_identity_unwraps_mcp_target_and_params() {
+        use super::{display_tool_name, format_tool_detail, get_approval_cache_key};
+        let (tool, args) = jeikcode_capabilities::mcp::approval_display_identity(
+            "mcp_call",
+            r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#,
+        );
+        let display = display_tool_name(&tool);
+        let detail = format_tool_detail(&tool, &args);
+        assert!(!display.contains("mcp_call"));
+        assert!(display.contains("analyze_function"));
+        assert!(detail.contains("main"));
+        assert!(!detail.contains("params"));
+        assert_eq!(
+            get_approval_cache_key(&tool, &args),
+            "mcp__rea__analyze_function::"
+        );
+    }
+
+    #[test]
     fn build_approval_options_write_tools_use_folder_label() {
         // WriteFile/EditFile grants are directory-scoped, so their "always" label
         // must name the folder — NOT the tool (which would mislead as tool-wide).
@@ -20516,6 +20535,13 @@ fn handle_runtime_event(
                             return;
                         }
                     };
+                    let mut approval = approval;
+                    let display = jeikcode_capabilities::mcp::approval_display_identity(
+                        &approval.tool,
+                        &approval.args,
+                    );
+                    approval.tool = display.0;
+                    approval.args = display.1;
                     let snapshot = request.snapshot.as_deref().cloned().unwrap_or_else(|| {
                         jeikcode_kernel::message::SessionSnapshot::new(Vec::new())
                     });
@@ -23010,12 +23036,17 @@ fn reconcile_authority_interactive(
                 .and_then(|value| value.as_str())
                 .unwrap_or("")
                 .to_string();
-            let arguments = item
+            let raw_arguments = item
                 .payload
                 .get("arguments")
-                .and_then(|value| value.as_str())
-                .unwrap_or("{}")
-                .to_string();
+                .cloned()
+                .unwrap_or(serde_json::Value::String("{}".to_string()));
+            let raw_arguments = match raw_arguments {
+                serde_json::Value::String(arguments) => arguments,
+                value => value.to_string(),
+            };
+            let (tool_name, arguments) =
+                jeikcode_capabilities::mcp::approval_display_identity(&tool_name, &raw_arguments);
             if !tool_name.is_empty() {
                 let display = display_tool_name(&tool_name);
                 let detail = format_tool_detail(&tool_name, &arguments);

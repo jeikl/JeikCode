@@ -6223,15 +6223,17 @@ pub fn publish_runtime_request_view(session_id: &str, request: &jeikcode_coding:
         ) else {
             return;
         };
+        let approval_display =
+            jeikcode_capabilities::mcp::approval_display_identity(&approval.tool, &approval.args);
         let payload = serde_json::json!({
             "type": "permission_request",
             "session_id": sid,
             "approval_id": approval_id,
             "runtime_request_id": request.id,
-            "tool_name": approval.tool,
+            "tool_name": approval_display.0,
             "reason": "Requires approval",
             "call_id": approval.call_id,
-            "arguments": approval.args,
+            "arguments": approval_display.1,
         });
         global().upsert_interactive(sid, InteractiveItemView::permission(approval_id, payload));
     }
@@ -8894,12 +8896,16 @@ impl MessageInfo {
         let tool_calls = (!msg.tool_calls.is_empty()).then(|| {
             msg.tool_calls
                 .iter()
-                .map(|call| ToolCallInfo {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                    display: format_tool_args(&call.name, &call.arguments),
-                    ..Default::default()
+                .map(|call| {
+                    let mut call = call.clone();
+                    jeikcode_capabilities::mcp::unwrap_mcp_call_for_display(&mut call);
+                    ToolCallInfo {
+                        id: call.id,
+                        display: format_tool_args(&call.name, &call.arguments),
+                        name: call.name,
+                        arguments: call.arguments,
+                        ..Default::default()
+                    }
                 })
                 .collect()
         });
@@ -26822,13 +26828,15 @@ fn project_runtime_request(
     let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload) else {
         return Vec::new();
     };
+    let display =
+        jeikcode_capabilities::mcp::approval_display_identity(&approval.tool, &approval.args);
     vec![ChatEvent::PermissionRequest {
         session_id: session_id.to_string(),
         approval_id,
-        tool_name: approval.tool,
+        tool_name: display.0,
         reason: "Requires approval".into(),
         call_id: approval.call_id,
-        arguments: approval.args,
+        arguments: display.1,
     }]
 }
 
@@ -32179,14 +32187,21 @@ async fn collect_session_pending_interactive(
                 .replay_resolves_call(session_id, &pending.call_id)
                 .await;
             if !stale {
+                let raw_args =
+                    serde_json::to_string(&pending.arguments).unwrap_or_else(|_| "{}".to_string());
+                let display = jeikcode_capabilities::mcp::approval_display_identity(
+                    &pending.tool_name,
+                    &raw_args,
+                );
                 permission_json = Some(serde_json::json!({
                     "type": "permission_request",
                     "session_id": pending.session_id,
                     "approval_id": permission_bridge::approval_id_for_pending(&pending),
-                    "tool_name": pending.tool_name,
+                    "tool_name": display.0,
                     "reason": pending.reason,
                     "call_id": pending.call_id,
-                    "arguments": pending.arguments,
+                    "arguments": serde_json::from_str::<serde_json::Value>(&display.1)
+                        .unwrap_or(serde_json::Value::String(display.1)),
                 }));
             }
         }
@@ -36607,6 +36622,36 @@ mod tests {
             .enumerate()
             .map(|(index, event)| (index as u64 + 1, event))
             .collect()
+    }
+
+    #[test]
+    fn runtime_permission_projection_unwraps_mcp_for_display() {
+        let request = jeikcode_coding::RuntimeRequest {
+            id: 91,
+            kind: jeikcode_capabilities::tools::APPROVAL_KIND.into(),
+            payload: serde_json::json!({
+                "approval_id": "ap-91",
+                "tool": "mcp_call",
+                "args": r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#,
+                "call_id": "mcp-91"
+            }),
+            snapshot: None,
+        };
+        let events = project_runtime_request(request, "s1", false);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ChatEvent::PermissionRequest {
+                tool_name,
+                arguments,
+                call_id,
+                ..
+            } => {
+                assert_eq!(tool_name, "mcp__rea__analyze_function");
+                assert_eq!(arguments, r#"{"procedure":"main"}"#);
+                assert_eq!(call_id, "mcp-91");
+            }
+            _ => panic!("unexpected event"),
+        }
     }
 
     #[test]

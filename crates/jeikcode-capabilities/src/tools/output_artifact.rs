@@ -2,6 +2,7 @@
 //! sha256 hash, one directory per session. Conversation carries only previews;
 //! full outputs live on disk, deduplicated by content.
 
+use super::call_target::CallTargetTracker;
 use crate::tools::artifact_watchdog::{ArtifactWatchdog, GLOBAL_MAX_CAPACITY};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -420,7 +421,6 @@ pub const THRESHOLD_BYTES: usize = 40 * 1024;
 /// 终端工具默认折叠门槛（未知窗口按 256K 锚点：40 KiB）。
 pub const TERMINAL_THRESHOLD_BYTES: usize = 40 * 1024;
 /// MCP 工具默认折叠门槛（与通用工具自适应锚点对齐）。
-pub const MCP_THRESHOLD_BYTES: usize = 40 * 1024;
 /// Stable marker substring embedded in a conversation-visible result when the complete
 /// tool output was replaced by an artifact-backed preview.
 pub const ARTIFACT_TRUNCATION_MARKER_PREFIX: &str = "section of output folded";
@@ -471,19 +471,18 @@ pub struct ArtifactMiddleware {
     /// (terminal tools then follow `threshold_bytes`). Defaults to
     /// [`TERMINAL_THRESHOLD_BYTES`] unless overridden by env.
     terminal_threshold_bytes: usize,
-    /// Threshold for MCP tool outputs. Defaults to [`MCP_THRESHOLD_BYTES`].
-    mcp_threshold_bytes: usize,
     /// 可选共享模型上下文窗口句柄；运行中热切换模型时实时生效（未设置显式覆盖的维度）。
     shared_context_window: Option<Arc<AtomicU32>>,
     /// 显式阈值覆盖（env / 测试注入），一旦设置优先于 `shared_context_window`。
     threshold_override: Option<usize>,
     terminal_threshold_override: Option<usize>,
-    mcp_threshold_override: Option<usize>,
+
     /// Tool names whose output must reach the model verbatim (never
     /// compressed), configured via `[tools.tool_output] no_fold_tools`.
     /// Batch-friendly: every listed tool name opts out of compression, on top
     /// of the intrinsic `Tool::never_truncate_result()` contract.
     no_fold_tools: std::collections::HashSet<String>,
+    tracker: CallTargetTracker,
 }
 
 impl ArtifactMiddleware {
@@ -494,12 +493,11 @@ impl ArtifactMiddleware {
             budgets,
             threshold_bytes: THRESHOLD_BYTES,
             terminal_threshold_bytes: TERMINAL_THRESHOLD_BYTES,
-            mcp_threshold_bytes: MCP_THRESHOLD_BYTES,
             shared_context_window: None,
             threshold_override: None,
             terminal_threshold_override: None,
-            mcp_threshold_override: None,
             no_fold_tools: std::collections::HashSet::new(),
+            tracker: CallTargetTracker::default(),
         }
     }
 
@@ -509,7 +507,6 @@ impl ArtifactMiddleware {
         self.budgets = budgets;
         self.threshold_bytes = budgets.general_fold_bytes;
         self.terminal_threshold_bytes = budgets.terminal_fold_bytes;
-        self.mcp_threshold_bytes = budgets.general_fold_bytes;
         self
     }
 
@@ -543,15 +540,7 @@ impl ArtifactMiddleware {
         self
     }
 
-    /// Override the MCP tool threshold for this instance (bytes). `0` drops
-    /// the early line — MCP tools then follow the general threshold.
-    pub fn with_mcp_threshold_bytes(mut self, bytes: usize) -> Self {
-        self.mcp_threshold_bytes = bytes;
-        self.mcp_threshold_override = Some(bytes);
-        self
-    }
-
-    fn effective_thresholds(&self) -> (usize, usize, usize) {
+    fn effective_thresholds(&self) -> (usize, usize) {
         if let Some(shared) = &self.shared_context_window {
             let budgets = self.current_budgets();
             (
@@ -559,16 +548,15 @@ impl ArtifactMiddleware {
                     .unwrap_or(budgets.general_fold_bytes),
                 self.terminal_threshold_override
                     .unwrap_or(budgets.terminal_fold_bytes),
-                self.mcp_threshold_override
-                    .unwrap_or(budgets.general_fold_bytes),
             )
         } else {
-            (
-                self.threshold_bytes,
-                self.terminal_threshold_bytes,
-                self.mcp_threshold_bytes,
-            )
+            (self.threshold_bytes, self.terminal_threshold_bytes)
         }
+    }
+
+    pub fn with_target_tracker(mut self, tracker: CallTargetTracker) -> Self {
+        self.tracker = tracker;
+        self
     }
 
     /// Batch-register tool names that are exempt from folding (config-driven
@@ -690,13 +678,19 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
         tool: Option<&dyn jeikcode_kernel::tool::Tool>,
     ) -> jeikcode_kernel::middleware::AfterOutcome {
         let total = result.content.len();
-        let (general_threshold, terminal_threshold, mcp_threshold) = self.effective_thresholds();
+        let (general_threshold, terminal_threshold) = self.effective_thresholds();
+        let target = self.tracker.take(&result.call_id);
         // Exempt from compression entirely:
         // 1. the tool declares its result must reach the model verbatim
         //    (intrinsic contract, e.g. code_explore / read_file), OR
         // 2. the tool is in the config-driven whitelist (`no_fold_tools`), OR
         // 3. general_threshold == 0 (compression disabled for this instance).
-        let in_whitelist = tool.is_some_and(|t| self.no_fold_tools.contains(t.name()));
+        let in_whitelist = tool.is_some_and(|t| {
+            self.no_fold_tools.contains(t.name())
+                || target
+                    .as_deref()
+                    .is_some_and(|target| self.no_fold_tools.contains(target))
+        });
         if tool.is_some_and(|t| t.never_truncate_result()) || in_whitelist || general_threshold == 0
         {
             crate::call_signals::record_result_size(&result.call_id, total, false);
@@ -712,9 +706,6 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
         let threshold = match tool.map(|t| t.name()) {
             Some(name) if crate::is_shell_tool_name(name) && terminal_threshold > 0 => {
                 general_threshold.min(terminal_threshold)
-            }
-            Some(name) if name.starts_with("mcp__") && mcp_threshold > 0 => {
-                general_threshold.min(mcp_threshold)
             }
             _ => general_threshold,
         };
@@ -773,6 +764,9 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use jeikcode_kernel::request::RequestCtx;
+    use jeikcode_kernel::tool::Tool;
     #[test]
     fn id_is_16_hex_and_deterministic() {
         let a = super::artifact_id(b"hello world");
@@ -1111,6 +1105,46 @@ mod tests {
         }
     }
 
+    /// Generic dispatcher probe carrying a real MCP target in its arguments.
+    struct McpTargetProbe;
+
+    #[async_trait::async_trait]
+    impl jeikcode_kernel::tool::Tool for McpTargetProbe {
+        fn name(&self) -> &str {
+            "mcp_call"
+        }
+        fn description(&self) -> &str {
+            "MCP wrapper probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn call_target_name(&self, args: &str) -> Option<String> {
+            serde_json::from_str::<serde_json::Value>(args)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("tool")
+                        .and_then(|tool| tool.as_str())
+                        .map(str::to_string)
+                })
+        }
+        async fn execute(
+            &self,
+            _args: &str,
+            _ctx: &jeikcode_kernel::tool::ToolContext,
+        ) -> jeikcode_kernel::tool::ToolResult {
+            jeikcode_kernel::tool::ToolResult {
+                call_id: String::new(),
+                content: String::new(),
+                is_error: false,
+                images: vec![],
+                exit_status: None,
+                background_meta: None,
+            }
+        }
+    }
+
     /// Terminal tools (both `run_command` and its `bash` alias) compress at
     /// `min(configured, 40 KiB)` — 42 KiB folds even with 64 KiB configured,
     /// and the emitted handle resolves to the full text in the store.
@@ -1268,38 +1302,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn target_tracker_overwrites_and_cleans_call_identity() {
+        use jeikcode_kernel::tool::ToolCall;
+        let tracker = super::CallTargetTracker::default();
+        let tool = McpTargetProbe;
+        let mut call = ToolCall {
+            id: "same-id".into(),
+            name: "mcp_call".into(),
+            arguments: r#"{"tool":"mcp__one__read"}"#.into(),
+        };
+        tracker.capture(&call, &tool);
+        call.arguments = r#"{"tool":"mcp__two__write"}"#.into();
+        tracker.capture(&call, &tool);
+        assert_eq!(
+            tracker
+                .get("same-id")
+                .and_then(|metadata| metadata.name)
+                .as_deref(),
+            Some("mcp__two__write")
+        );
+        assert_eq!(tracker.take("same-id").as_deref(), Some("mcp__two__write"));
+        assert_eq!(tracker.get("same-id"), None);
+        call.arguments = "{}".into();
+        tracker.capture(&call, &tool);
+        assert_eq!(tracker.get("same-id"), None);
+    }
+
     #[tokio::test]
-    async fn mcp_tools_are_truncated_with_artifact_id_at_mcp_threshold() {
+    async fn mcp_wrapper_uses_general_budget_and_real_target_no_fold_policy() {
         use jeikcode_kernel::middleware::ToolMiddleware;
-        use jeikcode_kernel::tool::ToolResult;
+        use jeikcode_kernel::tool::{ToolCall, ToolResult};
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(super::ArtifactStore::new(dir.path()));
-        let big = "x".repeat(35 * 1024); // 35 KB exceeds 32 KB threshold
-
+        let tracker = crate::tools::CallTargetTracker::default();
         let mw = super::ArtifactMiddleware::new(store.clone())
             .with_threshold_bytes(64 * 1024)
-            .with_mcp_threshold_bytes(32 * 1024);
-
-        let mut r = ToolResult {
-            call_id: "mcp-call".into(),
-            content: big.clone(),
+            .with_no_fold_tools(["mcp__brave_search__web_search".to_string()])
+            .with_target_tracker(tracker.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = RequestCtx::new(tx, None);
+        let probe: Arc<dyn Tool> = Arc::new(McpTargetProbe);
+        let args = r#"{"tool":"mcp__brave_search__web_search","params":{}}"#;
+        let mut call = ToolCall {
+            id: "mcp-fold".into(),
+            name: "mcp_call".into(),
+            arguments: args.into(),
+        };
+        mw.before(&mut call, &probe, &rt).await;
+        tracker.capture(&call, probe.as_ref());
+        let mid = "x".repeat(42 * 1024);
+        let mut result = ToolResult {
+            call_id: call.id.clone(),
+            content: mid.clone(),
             is_error: false,
             images: vec![],
             exit_status: None,
             background_meta: None,
         };
+        // 42 KiB fits the general 64 KiB line: MCP has no separate early threshold.
+        mw.after(&mut result, Some(probe.as_ref())).await;
+        assert_eq!(result.content, mid);
 
-        mw.after(&mut r, Some(&NamedProbe("mcp__brave_search__web_search")))
-            .await;
-
-        assert!(
-            r.content.contains(super::ARTIFACT_TRUNCATION_MARKER_PREFIX),
-            "MCP tool output exceeding 32 KB must generate standard artifact truncation marker"
-        );
-        assert!(
-            r.content.contains("read(path=\"artifact://"),
-            "MCP truncation must instruct LLM to use read with the generated artifact ID"
-        );
+        let mut exempt = ToolResult {
+            call_id: call.id.clone(),
+            content: "y".repeat(100 * 1024),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+            background_meta: None,
+        };
+        mw.before(&mut call, &probe, &rt).await;
+        tracker.capture(&call, probe.as_ref());
+        mw.after(&mut exempt, Some(probe.as_ref())).await;
+        assert_eq!(exempt.content.len(), 100 * 1024);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -2303,7 +2303,13 @@ async fn drive_prepared_chat_turn(
                     continue;
                 }
                 if persist_requested {
-                    persist_after_start.insert(approval.call_id.clone(), approval.tool.clone());
+                    let target = jeikcode_capabilities::mcp::approval_persist_target(
+                        &approval.tool,
+                        &approval.args,
+                    );
+                    if let Some(target) = target {
+                        persist_after_start.insert(approval.call_id.clone(), target);
+                    }
                 }
                 let response = match decision {
                     PermissionDecision::AllowOnce => ApprovalResponse::allow(),
@@ -3340,14 +3346,18 @@ impl NativeLiveWireProjector {
             crate::live_hub::LiveViewEvent::Runtime(Runtime::Request(request)) => {
                 if request.kind == APPROVAL_KIND {
                     let approval: ApprovalRequest = serde_json::from_value(request.payload).ok()?;
+                    let display = jeikcode_capabilities::mcp::approval_display_identity(
+                        &approval.tool,
+                        &approval.args,
+                    );
                     LiveWireEvent::PermissionRequest {
                         runtime_instance_id: runtime_instance_id?.to_string(),
                         generation,
                         request_id: request.id,
-                        tool_name: approval.tool,
+                        tool_name: display.0,
                         reason: "Requires approval".into(),
                         call_id: approval.call_id,
-                        arguments: approval.args,
+                        arguments: display.1,
                     }
                 } else if request.kind == REQUEST_USER_INPUT_KIND {
                     LiveWireEvent::UserInputRequest {
@@ -5855,6 +5865,7 @@ mod tests {
         let project_cfg = McpServerConfig {
             name: "untrusted-server".to_string(),
             disabled: false,
+            description: String::new(),
             config: McpTransportConfig::Stdio {
                 command: "true".to_string(),
                 args: vec![],
@@ -6894,6 +6905,55 @@ model = "m-b"
     }
 
     #[test]
+    fn native_live_projector_unwraps_mcp_call_start_and_failure() {
+        let mut projector = NativeLiveWireProjector::default();
+        let start = jeikcode_capabilities::mcp::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolStarted {
+                call: jeikcode_kernel::tool::ToolCall {
+                    id: "mcp-1".into(),
+                    name: "mcp_call".into(),
+                    arguments:
+                        r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#
+                            .into(),
+                },
+            },
+        );
+        let wire = projector
+            .project(crate::live_hub::LiveViewEvent::Runtime(
+                CodingRuntimeEvent::Agent(start),
+            ))
+            .unwrap();
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["type"], "tool_start");
+        assert_eq!(json["name"], "mcp__rea__analyze_function");
+        assert_eq!(json["arguments"], r#"{"procedure":"main"}"#);
+
+        let failed = jeikcode_capabilities::mcp::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolResult {
+                result: jeikcode_kernel::tool::ToolResult {
+                    call_id: "mcp-1".into(),
+                    content: "MCP server failed".into(),
+                    is_error: true,
+                    images: vec![],
+                    exit_status: None,
+                    background_meta: None,
+                },
+                call: None,
+            },
+        );
+        let wire = projector
+            .project(crate::live_hub::LiveViewEvent::Runtime(
+                CodingRuntimeEvent::Agent(failed),
+            ))
+            .unwrap();
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["type"], "tool_result");
+        assert_eq!(json["name"], "mcp__rea__analyze_function");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["output"], "MCP server failed");
+    }
+
+    #[test]
     fn native_live_projector_preserves_rate_limit_fields() {
         let mut projector = NativeLiveWireProjector::default();
         let wire = projector
@@ -7137,6 +7197,34 @@ model = "m-b"
                 kind: "unknown_future_kind".into(),
             })
             .is_none());
+    }
+
+    #[test]
+    fn native_live_permission_unwraps_mcp_call_for_display_only() {
+        use jeikcode_capabilities::tools::{ApprovalRequest, APPROVAL_KIND};
+        let request = jeikcode_coding::RuntimeRequest {
+            id: 2,
+            kind: APPROVAL_KIND.into(),
+            payload: serde_json::to_value(ApprovalRequest {
+                call_id: "mcp-1".into(),
+                tool: "mcp_call".into(),
+                args: r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#
+                    .into(),
+            })
+            .unwrap(),
+            snapshot: None,
+        };
+        let wire = NativeLiveWireProjector::default()
+            .project_at_generation(
+                Some("runtime-1"),
+                1,
+                crate::live_hub::LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)),
+            )
+            .expect("approval reaches live wire");
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["tool_name"], "mcp__rea__analyze_function");
+        assert_eq!(json["arguments"], r#"{"procedure":"main"}"#);
+        assert_eq!(json["call_id"], "mcp-1");
     }
 
     #[test]

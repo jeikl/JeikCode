@@ -51,6 +51,8 @@ pub struct McpOAuthConfig {
 pub struct McpServerConfig {
     pub name: String,
     pub disabled: bool,
+    /// Human-readable summary supplied by the user or plugin.
+    pub description: String,
     pub config: McpTransportConfig,
     /// Where this server config was loaded from (user-level or project-level).
     pub source: McpConfigSource,
@@ -146,6 +148,9 @@ struct McpConfigFile {
 
 #[derive(Debug, Deserialize)]
 struct McpServerEntry {
+    /// Optional human-readable server summary for the model-visible MCP catalog.
+    #[serde(default)]
+    description: Option<String>,
     /// Ignored for transport selection (stdio vs HTTP is inferred from `command` vs `url`).
     /// Accepted so configs copied from Claude / Cursor validate.
     #[serde(default, rename = "type")]
@@ -447,6 +452,7 @@ fn server_entry_to_config(name: &str, entry: McpServerEntry) -> Result<McpServer
     Ok(McpServerConfig {
         name: name.to_string(),
         disabled,
+        description: entry.description.unwrap_or_default(),
         config: transport,
         source: McpConfigSource::Project, // default; overwritten by load_config_file
         trust,
@@ -509,6 +515,20 @@ pub fn collect_merged_mcp_server_maps(root: &Map<String, Value>) -> Map<String, 
     out
 }
 
+fn preserve_server_description(
+    servers: &Map<String, Value>,
+    server: &str,
+    entry: &mut Map<String, Value>,
+) {
+    if let Some(description) = servers
+        .get(server)
+        .and_then(|existing| existing.get("description"))
+        .filter(|value| !value.is_null())
+    {
+        entry.insert("description".to_string(), description.clone());
+    }
+}
+
 /// Add or replace a **stdio** MCP server entry in a JSON config file (`.mcp.json` or `$JEIKCODE_HOME/mcp.json`).
 ///
 /// Merges existing `servers` and `mcpServers` maps, then writes a single `mcpServers` object (drops the legacy
@@ -555,6 +575,7 @@ pub fn merge_stdio_mcp_server_with_options_into_json_file(
 
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     let mut entry_map = Map::new();
+    preserve_server_description(&servers, server_key, &mut entry_map);
     entry_map.insert("command".to_string(), Value::String(program.to_string()));
     entry_map.insert(
         "args".to_string(),
@@ -642,6 +663,7 @@ pub fn merge_http_mcp_server_with_options_into_json_file(
 
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     let mut entry_map = Map::new();
+    preserve_server_description(&servers, server_key, &mut entry_map);
     entry_map.insert("url".to_string(), Value::String(url.to_string()));
     if let Some(hdrs) = headers {
         if !hdrs.is_empty() {
@@ -1314,6 +1336,56 @@ mod tests {
     fn test_expand_tilde_does_not_expand_other_forms() {
         assert_eq!(expand_tilde("~someone/x"), "~someone/x");
         assert_eq!(expand_tilde("/abs/path"), "/abs/path");
+    }
+
+    #[test]
+    fn server_description_is_optional_and_loaded_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mcp.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "mcpServers": {
+                    "described": {
+                        "command": "example",
+                        "description": "Reverse engineering"
+                    },
+                    "plain": { "command": "example" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let configs = load_global_mcp_config().unwrap();
+        assert_eq!(configs[0].description, "Reverse engineering");
+        assert_eq!(configs[1].description, "");
+    }
+
+    #[test]
+    fn cli_updates_preserve_server_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "mcpServers": {
+                    "docs": { "command": "old", "description": "Documentation" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        merge_stdio_mcp_server_into_json_file(&path, "docs", "new", &[]).unwrap();
+        let raw = read_raw_servers(&path);
+        assert_eq!(raw["docs"]["command"], "new");
+        assert_eq!(raw["docs"]["description"], "Documentation");
+
+        merge_http_mcp_server_into_json_file(&path, "docs", "https://example.test/mcp", None)
+            .unwrap();
+        let raw = read_raw_servers(&path);
+        assert_eq!(raw["docs"]["url"], "https://example.test/mcp");
+        assert_eq!(raw["docs"]["description"], "Documentation");
     }
 
     #[test]

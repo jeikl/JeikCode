@@ -42,6 +42,7 @@ fn test_server_config_with_env_and_timeout(
         name: name.to_string(),
         source: McpConfigSource::Project,
         disabled: false,
+        description: String::new(),
         config: McpTransportConfig::Stdio {
             command: env!("CARGO_BIN_EXE_mcp-test-server").to_string(),
             args: vec![],

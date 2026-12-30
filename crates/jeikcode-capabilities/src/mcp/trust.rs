@@ -183,6 +183,7 @@ mod tests {
         McpServerConfig {
             name: name.to_string(),
             disabled: false,
+            description: String::new(),
             config: McpTransportConfig::Stdio {
                 command: "true".to_string(),
                 args: vec![],

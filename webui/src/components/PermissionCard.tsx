@@ -4,6 +4,7 @@ import { useState } from 'preact/hooks';
 import { respondPermission } from '../api';
 import { useT } from '../settings';
 import { formatToolPayload } from '../lib/toolDisplay';
+import { unwrapMcpToolCall } from '../lib/mcpDisplay';
 import {
   PermissionRetiredError,
   permissionRetiredInfo,
@@ -108,7 +109,11 @@ export function PermissionCard({
     }
   }
 
-  const argsDisplay = formatArgs(req.arguments);
+  const rawArgs = typeof req.arguments === 'string'
+    ? req.arguments
+    : JSON.stringify(req.arguments ?? {});
+  const display = unwrapMcpToolCall(req.tool_name, rawArgs);
+  const argsDisplay = formatArgs(display.args);
 
   const centerTransform =
     center && dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0)
@@ -158,7 +163,7 @@ export function PermissionCard({
             </svg>
           </span>
           <h3 class="permission-title">{t('perm.title')}</h3>
-          <span class="modal-tag permission-tag notranslate" translate={false}>{req.tool_name}</span>
+          <span class="modal-tag permission-tag notranslate" translate={false}>{display.name}</span>
         </div>
 
         <div class="modal-body">

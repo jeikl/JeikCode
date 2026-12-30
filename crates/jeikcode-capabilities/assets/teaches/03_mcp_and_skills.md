@@ -49,7 +49,8 @@ jeikcode mcp logout github
       "headers": {
         "Authorization": "Bearer secret-token"
       },
-      "trust": true
+      "trust": true,
+      "description": "Remote API integration"
     },
     "filesystem": {
       "command": "npx",
@@ -73,11 +74,27 @@ jeikcode mcp logout github
 
 ### 1.4 常用字段
 
+- `description`：可选。用一句简短、精炼的话概括这个 MCP 的整体用途，让 Agent 更容易理解服务用途并正确配置；只写用途，不堆砌内部实现细节。省略时只显示服务名，服务下会列出全部已发现的工具名。
 - `scope`：进程共享范围。`"global"` 跨项目共用；`"project"` 为默认值，同项目共用；`"session"` 每会话独立进程并注入 `JEIKCODE_SESSION_ID`，闲置回收由 `[mcp.session] idle_ttl_secs` 控制。
 - `maxConcurrentCalls`：单服务并发上限，范围 `1 ~ 64`，默认 `8`；有状态或单线程服务设为 `1`。
 - `disabled`：设为 `true` 临时停用该服务。
 
-### 1.5 查看、授权与重载
+### 1.5 自定义词表
+
+MCP 工具发现复用代码图谱的词表配置。可在以下目录添加 `.txt`、`.dict` 或 `.md` 文件：
+
+1. `~/.jeikcode/thesaurus/`（用户级）
+2. `<workspace>/.jeikcode/thesaurus/`（项目级，后加载并覆盖用户级）
+
+每行格式为 `中文词1, 中文词2 = english_term1, english_term2`，例如：
+
+```text
+压力验证, 压测 = stresscheck, loadcheck
+```
+
+修改后执行 `/mcp reload` 生效。
+
+### 1.6 查看、授权与重载
 
 | 操作 | 方式 | 作用 |
 | :--- | :--- | :--- |

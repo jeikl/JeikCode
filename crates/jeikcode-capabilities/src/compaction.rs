@@ -310,6 +310,7 @@ struct ToolCallMeta {
     name: String,
     path: Option<String>,
     offset: Option<usize>,
+    mcp_tool: Option<String>,
 }
 
 fn is_file_edit_tool(name: &str) -> bool {
@@ -367,12 +368,22 @@ fn collect_tool_call_meta(msgs: &[Message]) -> HashMap<String, ToolCallMeta> {
                 .as_ref()
                 .and_then(|v| v.get("offset").and_then(|n| n.as_u64()))
                 .map(|n| n as usize);
+            let mcp_tool = (tc.name == "mcp_call")
+                .then(|| {
+                    parsed
+                        .as_ref()
+                        .and_then(|v| v.get("tool"))
+                        .and_then(|s| s.as_str())
+                })
+                .flatten()
+                .map(str::to_string);
             map.insert(
                 tc.id.clone(),
                 ToolCallMeta {
                     name: tc.name.clone(),
                     path,
                     offset,
+                    mcp_tool,
                 },
             );
         }
@@ -557,6 +568,11 @@ fn build_tier_rewrites(
         }
         let meta = m.tool_call_id.as_deref().and_then(|id| meta_map.get(id));
         let tool = meta.map(|mt| mt.name.as_str()).unwrap_or("tool");
+        // 只扩展结果存根的标签；assistant 中的 mcp_call 名称和 {tool, params} 参数保持不变。
+        let mcp_stub_tool = meta
+            .and_then(|mt| mt.mcp_tool.as_ref())
+            .map(|target| format!("{tool}({target})"));
+        let stub_tool = mcp_stub_tool.as_deref().unwrap_or(tool);
         let is_read = is_file_read_tool(tool);
         let read_path = meta.and_then(|mt| mt.path.as_deref());
         let is_artifact_read = is_read
@@ -603,7 +619,7 @@ fn build_tier_rewrites(
                 }
             };
             build_compact_stub_with_artifact(
-                tool,
+                stub_tool,
                 &m.text,
                 !m.is_error,
                 resolved_id.as_deref(),
@@ -1195,6 +1211,12 @@ impl OverflowCompaction {
         }
     }
 
+    /// Capability reloads invalidate both in-flight and saved precompute summaries so
+    /// a summary produced under an older MCP mount state is never swapped in.
+    pub fn cancel_precompute_for_capability_reload(&self) {
+        self.rt().cancel_and_purge_all();
+    }
+
     /// 检查目标窗口是否足以容纳摘要与基础系统/工具开销；无解时落库 SQLite 并按需记录粘性 `Size` 抑制。
     fn reject_if_target_window_infeasible(
         &self,
@@ -1210,6 +1232,7 @@ impl OverflowCompaction {
             view.tools,
             None,
             None,
+            compaction_summary::compaction_has_mcp_tools(view.tools),
         ) else {
             return None;
         };
@@ -1644,6 +1667,7 @@ impl OverflowCompaction {
                 rt_cfg,
                 view.ctx_window,
                 is_cold,
+                compaction_summary::compaction_has_mcp_tools(view.tools),
             ) {
                 compaction_precompute::SidecarCompatibility::Compatible => None,
                 compaction_precompute::SidecarCompatibility::Discard { reason } => {
@@ -3199,6 +3223,19 @@ Output strictly in the following Markdown section order and structure; keep ever
 ## 3. Notes & User Preferences
 - [Summarize recurring focus areas, output styles, formatting rules, or technical preferences distilled from the user's corrections; do NOT repeat permanent baseline rules already present in system instructions or project instructions (`AGENTS.md`), or `(none)`.]";
 
+/// Appended to the summary template only when the live mounted toolset contains MCP wrappers.
+pub(super) const MCP_SUMMARY_SECTION: &str = "\
+## 4. MCP 工具
+
+仅记录实际使用过或下一步很可能使用、且与当前任务相关的 MCP 工具。检索到但相关度不高的工具不记录。
+
+每个工具记录：
+- 完整工具名
+- 用途
+- 当前结论：用该工具分析、执行过什么，得出了什么结果
+- 后续用法（如需要）
+- 完整 inputSchema：取历史对话或当前工具上下文中已出现的完整版本";
+
 /// Build the USER-message text for the summary call. With a `previous_anchor` it instructs
 /// an UPDATE and embeds the prior anchor as a `<previous-summary>` block; otherwise a fresh
 /// CREATE. `focus` appends a steer. The new `transcript` (events to fold in) is appended last.
@@ -3207,6 +3244,32 @@ fn build_summary_prompt(
     transcript: &str,
     focus: Option<&str>,
 ) -> String {
+    build_summary_prompt_with_mcp(previous_anchor, transcript, focus, false)
+}
+
+pub(super) fn strip_previous_mcp_summary_section(anchor: &str) -> String {
+    let Some(start) = anchor.find("## 4. MCP 工具") else {
+        return anchor.to_string();
+    };
+    let content_start = start + "## 4. MCP 工具".len();
+    let section_end = anchor[content_start..]
+        .find("\n## ")
+        .map(|offset| content_start + offset + 1)
+        .unwrap_or(anchor.len());
+    let mut out = String::with_capacity(anchor.len());
+    out.push_str(&anchor[..start]);
+    out.push_str(&anchor[section_end..]);
+    out.trim_end().to_string()
+}
+
+fn build_summary_prompt_with_mcp(
+    previous_anchor: Option<&str>,
+    transcript: &str,
+    focus: Option<&str>,
+    mcp_enabled: bool,
+) -> String {
+    let previous_anchor = previous_anchor.map(strip_previous_mcp_summary_section);
+    let previous_anchor = previous_anchor.as_deref();
     let mut p = String::new();
     match previous_anchor {
         Some(anchor) => {
@@ -3226,6 +3289,10 @@ fn build_summary_prompt(
         ),
     }
     p.push_str(SUMMARY_TEMPLATE);
+    if mcp_enabled {
+        p.push_str("\n\n");
+        p.push_str(MCP_SUMMARY_SECTION);
+    }
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         p.push_str(&format!(
             "\n\nPay special attention to anything related to: {f}."
@@ -3301,6 +3368,7 @@ impl CompactionStrategy for OverflowCompaction {
                 view.tools,
                 None,
                 None,
+                compaction_summary::compaction_has_mcp_tools(view.tools),
             )
             .is_err()
         {
@@ -3724,6 +3792,7 @@ impl CompactionStrategy for OverflowCompaction {
                         summary_ms: succ.summary_ms,
                         nudged: succ.nudged,
                         created_ms: now_ms,
+                        mcp_enabled: compaction_summary::compaction_has_mcp_tools(&owned_tools),
                     };
 
                     if let Some(ref p) = path_bg {
@@ -4112,6 +4181,7 @@ impl CompactionStrategy for OverflowCompaction {
                         &rt_cfg,
                         new_ctx_window,
                         true,
+                        sc.mcp_enabled,
                     ),
                     compaction_precompute::SidecarCompatibility::Compatible
                 ) {
@@ -5470,6 +5540,45 @@ Dependencies verified.
         assert!(
             conv.messages[8].text.len() > MIN_COLLAPSE_SIZE,
             "active-turn grep → still full"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_stub_preserves_wrapper_call_and_parameters() {
+        let arguments = r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#;
+        let call = Message::assistant(
+            "",
+            vec![ToolCall {
+                id: "m1".into(),
+                name: "mcp_call".into(),
+                arguments: arguments.into(),
+            }],
+        );
+        let msgs = vec![
+            Message::system("persona"),
+            Message::user("first"),
+            call,
+            Message::tool_result("m1", &big("mcp output"), false),
+            Message::user("second"),
+            asst_call("g1", "grep"),
+            Message::tool_result("g1", "done", false),
+        ];
+        let mut conv = Conversation::new();
+        conv.messages = msgs;
+        let floor = conv.sacred_floor();
+        let plan = StubCompaction::new(1, true)
+            .plan(&view(&conv.messages, floor))
+            .await;
+        let report = conv.apply_plan(plan, floor);
+        assert!(report.committed, "MCP history should be compacted");
+        assert_eq!(conv.messages[2].tool_calls[0].name, "mcp_call");
+        assert_eq!(conv.messages[2].tool_calls[0].arguments, arguments);
+        assert!(
+            conv.messages[3]
+                .text
+                .starts_with("[mcp_call(mcp__rea__analyze_function) ok:"),
+            "stub should retain the real target only as result context: {:?}",
+            conv.messages[3].text
         );
     }
 
@@ -6908,6 +7017,31 @@ Dependencies verified.
     }
 
     #[test]
+    fn mcp_summary_section_tracks_live_wrapper_mounts() {
+        let without_mcp = build_summary_prompt_with_mcp(None, "USER: hi", None, false);
+        assert!(!without_mcp.contains("## 4. MCP 工具"));
+        let with_mcp = build_summary_prompt_with_mcp(None, "USER: hi", None, true);
+        assert!(with_mcp.contains("## 4. MCP 工具"));
+        assert!(
+            with_mcp.find("## 4. MCP 工具").unwrap()
+                > with_mcp.find("## 3. Notes & User Preferences").unwrap()
+        );
+        assert!(with_mcp.contains("检索到但相关度不高的工具不记录"));
+    }
+
+    #[test]
+    fn mcp_summary_update_replaces_previous_section_from_live_state() {
+        let anchor =
+            "## 3. Notes & User Preferences\n- keep\n\n## 4. MCP 工具\nold\n\n## 5. Later\nend";
+        let disabled = build_summary_prompt_with_mcp(Some(anchor), "USER: new", None, false);
+        assert!(!disabled.contains("## 4. MCP 工具"));
+        assert!(disabled.contains("## 5. Later\nend"));
+        let enabled = build_summary_prompt_with_mcp(Some(anchor), "USER: new", None, true);
+        assert_eq!(enabled.matches("## 4. MCP 工具").count(), 1);
+        assert!(enabled.contains("## 5. Later\nend"));
+    }
+
+    #[test]
     fn build_summary_prompt_update_vs_create_and_focus() {
         // UPDATE path: prior anchor present → instruct update + embed <previous-summary>.
         let p = build_summary_prompt(Some("## Goal\n- old goal"), "USER: hi", Some("auth"));
@@ -8141,6 +8275,7 @@ Dependencies verified.
             summary_ms: 10,
             nudged: false,
             created_ms: 100,
+            mcp_enabled: false,
         };
         compaction_precompute::save_sidecar_atomic(&sidecar_path, &sc).unwrap();
         msgs[5].text.push_str(" edited");
@@ -8152,6 +8287,109 @@ Dependencies verified.
             )
         );
         assert!(!sidecar_path.exists());
+    }
+
+    #[tokio::test]
+    async fn summary_prompt_mcp_section_follows_live_toolset() {
+        let msgs = vec![
+            Message::user("analyze this binary"),
+            Message::assistant("done", vec![]),
+        ];
+        for (mcp_enabled, expected) in [(true, true), (false, false)] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let provider = Arc::new(ScriptedStructuredProvider {
+                responses: Arc::new(std::sync::Mutex::new(Vec::new())),
+                seen_calls: seen.clone(),
+                ctx_window: 262_000,
+                gate: None,
+            });
+            let tools = if mcp_enabled {
+                vec![jeikcode_kernel::tool::ToolDef {
+                    name: "mcp_call".into(),
+                    description: "call".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }]
+            } else {
+                Vec::new()
+            };
+            let view = CompactionView {
+                messages: &msgs,
+                ctx_window: 236_000,
+                used_tokens: 1_000,
+                utilization: 0.01,
+                raw_ctx_window: 262_000,
+                tools: &tools,
+                ..CompactionView::default()
+            };
+            compaction_summary::execute_unified_summary(
+                provider.as_ref(),
+                None,
+                &view,
+                &msgs,
+                None,
+                None,
+                None,
+                262_000,
+                None,
+                (None, None),
+            )
+            .await
+            .expect("summary succeeds");
+            let calls = seen.lock().unwrap();
+            let prompt = calls
+                .iter()
+                .flat_map(|(messages, _, _)| messages)
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                prompt.contains("## 4. MCP 工具"),
+                expected,
+                "MCP section must follow the live toolset"
+            );
+        }
+    }
+
+    #[test]
+    fn precompute_sidecar_rejects_changed_mcp_mount_state() {
+        let msgs = build_large_multi_turn_history(4, 1_000);
+        let summarized_end = msgs.len();
+        let sidecar = compaction_precompute::PrecomputedSidecar {
+            schema_version: compaction_precompute::PRECOMPACT_SCHEMA_VERSION,
+            drain_to: 5,
+            summarized_end,
+            semantic_fingerprint: compaction_precompute::compute_semantic_fingerprint(
+                &msgs,
+                summarized_end,
+            ),
+            summary: "summary".into(),
+            artifact_id: None,
+            preserved_turn_prompt: None,
+            preserved_steers: Vec::new(),
+            intra_turn_rewrites: Vec::new(),
+            giant_turn_split: false,
+            usage: Default::default(),
+            summary_mode: "warm_full_prefix".into(),
+            summary_ms: 1,
+            nudged: false,
+            created_ms: 1,
+            mcp_enabled: true,
+        };
+        let rt = ContextCompactionRuntimeConfig::default();
+        assert_eq!(
+            compaction_precompute::evaluate_sidecar_compatibility(
+                &sidecar, &msgs, 10_000, &rt, 262_000, false, true,
+            ),
+            compaction_precompute::SidecarCompatibility::Compatible
+        );
+        assert_eq!(
+            compaction_precompute::evaluate_sidecar_compatibility(
+                &sidecar, &msgs, 10_000, &rt, 262_000, false, false,
+            ),
+            compaction_precompute::SidecarCompatibility::Discard {
+                reason: "mcp_mount_changed"
+            }
+        );
     }
 
     #[tokio::test]
@@ -9608,6 +9846,7 @@ Dependencies verified.
             summary_ms: 123,
             nudged: false,
             created_ms: 1_999_000,
+            mcp_enabled: false,
         };
         {
             let mut g = strat.rt().slot.lock().unwrap();

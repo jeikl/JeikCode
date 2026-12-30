@@ -119,6 +119,7 @@ import { anchorForSteer, decideSteerPaint } from '../lib/steerAnchor';
 import { imagesToPending, pendingImageData, sameImageSet } from '../lib/imageIdentity';
 import { collectImageSrcs } from '../lib/imageGallery';
 import { formatArgs } from '../lib/toolArgs';
+import { unwrapMcpDisplayEvent, unwrapMcpHistoryMessage } from '../lib/mcpDisplay';
 import { detachUnfinishedTodoFromLatestAssistant, freezeTodosIntoLastAssistant } from '../lib/todoMessages';
 import {
   cacheMissingSettledAssistant,
@@ -8287,7 +8288,8 @@ export function Chat({
       }
     };
     const pinned = typeof pinnedUserIndex === 'number';
-    for (const [rawIndex, msg] of msgs.entries()) {
+    for (const [rawIndex, rawMsg] of msgs.entries()) {
+      const msg = unwrapMcpHistoryMessage(rawMsg);
       const sourceIndex = pinned && rawIndex === 0
         ? pinnedUserIndex
         : sourceOffset + (pinned ? rawIndex - 1 : rawIndex);
@@ -11584,6 +11586,7 @@ export function Chat({
    * 彻底实现：后台任务完成后切回会话，最后一条正文与工具结果 0ms 纯内存即现，无需刷新，绝不丢失！
    */
   function applyEventToSessionCache(targetSid: string, event: SSEEvent) {
+    event = unwrapMcpDisplayEvent(event);
     if (event.type === 'steered') {
       foldSteeredInputs(
         event.inputs ?? [],
@@ -12272,6 +12275,7 @@ export function Chat({
       insertBeforeMessageId?: string;
     },
   ) {
+    event = unwrapMcpDisplayEvent(event);
     const eventSessionId =
       opts?.targetSid ??
       ('session_id' in event ? event.session_id : undefined) ??

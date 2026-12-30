@@ -26,7 +26,9 @@ pub mod global_pool;
 pub mod oauth;
 pub mod pool;
 pub mod registry;
+pub mod retrieval;
 pub mod schema_cache;
+pub mod search_tool;
 pub mod session_pool;
 pub mod tool;
 pub mod transport_http;
@@ -56,6 +58,10 @@ pub use schema_cache::{
     cached_global_session_mcp_schema, cached_session_mcp_schema, ensure_global_session_mcp_schema,
     ensure_session_mcp_schema, invalidate_global_session_mcp_schema,
     refresh_global_session_mcp_schema, refresh_session_mcp_schema, SessionMcpSchemaSnapshot,
+};
+pub use search_tool::{
+    approval_display_identity, approval_persist_target, unwrap_mcp_call_event_for_display,
+    unwrap_mcp_call_for_display, McpToolCall, McpToolSearch,
 };
 pub use session_pool::{SessionMcpLease, SessionMcpPool};
 pub use tool::{mcp_tool_full_name, sanitize_name_segment, McpToolAdapter};

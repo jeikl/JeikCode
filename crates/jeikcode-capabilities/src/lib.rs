@@ -43,6 +43,9 @@ pub mod hooks;
 /// Dependency-free, so it is always available regardless of capability features.
 pub mod reminder;
 
+/// Lightweight bilingual tokenization and thesaurus shared by code and MCP retrieval.
+pub mod bilingual_nlp;
+
 /// Cross-platform effective host/container memory detection shared by SQLite and codeintel.
 pub(crate) mod sys_mem;
 

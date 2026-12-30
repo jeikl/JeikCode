@@ -2,7 +2,7 @@
 //!
 //! A short-lived probe process runs `initialize` + `tools/list`, publishes the
 //! snapshot, then shuts down. Every session reads that snapshot so WebUI/TUI
-//! can show Connected and the agent can mount tools without spawning a
+//! can show Connected and the agent can discover tools without spawning a
 //! per-session process until the first `call_tool`.
 
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ use super::CONNECT_TIMEOUT;
 pub struct SessionMcpSchemaSnapshot {
     pub tools: Vec<McpToolInfo>,
     pub instructions: std::collections::BTreeMap<String, String>,
+    pub descriptions: std::collections::BTreeMap<String, String>,
     pub statuses: Vec<(String, ServerStatus)>,
     /// Allowed `scope=session` configs captured with this probe. Live
     /// registries diff against this to recycle only servers whose transport
@@ -89,10 +90,12 @@ async fn probe_session_registry(
     let tools = probe.list_all_tools_cached().await;
     let statuses = probe.server_statuses().await;
     let instructions = probe.server_instructions_snapshot();
+    let descriptions = probe.server_descriptions_snapshot();
     probe.shutdown().await;
     SessionMcpSchemaSnapshot {
         tools,
         instructions,
+        descriptions,
         statuses,
         configs,
     }

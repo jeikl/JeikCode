@@ -233,6 +233,7 @@ mod tests {
             max_concurrent_calls: 4,
             scope: McpScope::Global,
             disabled: false,
+            description: String::new(),
             auto_approve: Vec::new(),
             source: McpConfigSource::User,
             trust: false,

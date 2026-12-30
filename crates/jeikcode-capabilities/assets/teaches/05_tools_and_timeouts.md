@@ -34,6 +34,8 @@ provider = "exa"                  # "exa" 或 "duckduckgo"
 
 环境变量覆盖：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES`、`JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。
 
+MCP 输出使用通用工具预算，不单独设置阈值。`no_fold_tools` 可填写 `mcp_call` 豁免全部 MCP 输出，也可填写真实工具名（如 `mcp__rea__analyze_function`）只豁免指定工具。
+
 ## 流式超时与自动压缩
 
 ```toml
