@@ -2409,7 +2409,7 @@ pub struct DesktopSettingsPayload {
     /// 保留当前上下文；关闭时沿用“下一轮生效/延后”的旧行为。
     #[serde(default)]
     pub runtime_model_switch: bool,
-    /// 聊天输入栏的模型标签是否显示提供商账号（默认关闭）
+    /// 聊天输入栏与顶部模型按钮右侧是否显示提供商标签（默认关闭）
     #[serde(default)]
     pub show_provider_in_model_label: bool,
     /// 开机自启（静默到托盘，不闪窗口）。

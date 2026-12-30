@@ -15,7 +15,7 @@ import {
 } from '../api';
 import { useT } from '../settings';
 import { MsgKey } from '../i18n';
-import { modelAliasLabel, modelSelectionLabel } from '../lib/modelLabel';
+import { modelAliasLabel } from '../lib/modelLabel';
 import { resolveModelSelection } from '../lib/modelSelection';
 import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
@@ -1136,14 +1136,14 @@ export function ModelSelector({
     </div>
   );
 
-  const qualifyModelLabel = isComposer && showProviderInModelLabel;
-  const currentModelLabel = current ? modelSelectionLabel(current, qualifyModelLabel) : '';
+  const showProviderBadge = isComposer && showProviderInModelLabel;
   const modelTriggerBlock = (
     <div class={`model-selector ${direction === 'down' ? 'model-selector-down' : 'model-selector-up'}`} ref={ref}>
       <button
         class={
           'model-selector-trigger model-capsule-trigger' +
           (open ? ' is-active' : '') +
+          (showProviderBadge ? ' is-show-provider' : '') +
           (missingModelName ? ' is-missing' : '')
         }
         onClick={() => {
@@ -1153,7 +1153,7 @@ export function ModelSelector({
         type="button"
         title={
           current
-            ? (qualifyModelLabel ? currentModelLabel : `${currentModelLabel} (${getProviderGroup(current)})`)
+            ? `${modelAliasLabel(current)} (${getProviderGroup(current)})`
             : missingModelName
             ? `${missingModelName} — ${t('model.unavailable')}`
             : loadingModelName || t('model.label')
@@ -1166,7 +1166,7 @@ export function ModelSelector({
         </span>
         {current ? (
           <div class="model-capsule-content">
-            <span class="model-capsule-name">{currentModelLabel}</span>
+            <span class="model-capsule-name">{modelAliasLabel(current)}</span>
             <span class="model-capsule-provider-badge">{getProviderGroup(current)}</span>
           </div>
         ) : missingModelName ? (
