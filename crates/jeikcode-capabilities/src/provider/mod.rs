@@ -392,6 +392,25 @@ pub(crate) fn push_system_coalesced(out: &mut Vec<Value>, text: &str) {
 /// - Model context layer receives only the concise success acknowledgement, preventing
 ///   diff-marker context degradation, token bloating, and prompt-cache invalidation.
 pub(crate) fn strip_tool_result_diff_for_model(text: &str) -> std::borrow::Cow<'_, str> {
+    // Partial edit results contain failure diagnostics before the presentation
+    // diff; only split on unambiguous git/unified file headers so diagnostic
+    // lines (like `---` or `@@ -` quotes) can never be truncated.
+    if text.starts_with("Partially applied:") {
+        let mut cut_idx = None;
+        for marker in ["\n--- a/", "\ndiff --git "] {
+            if let Some(idx) = text.find(marker) {
+                cut_idx = Some(cut_idx.map_or(idx, |cur: usize| cur.min(idx)));
+            }
+        }
+        if let Some(idx) = cut_idx {
+            let concise = text[..idx].trim_end();
+            if !concise.is_empty() {
+                return std::borrow::Cow::Owned(concise.to_string());
+            }
+        }
+        return std::borrow::Cow::Borrowed(text);
+    }
+
     // Locate the diff section FIRST. Success/failure is decided from the PREAMBLE
     // only: a created/edited file may legitimately contain `failed` / `error:` in
     // its own content (inside the diff), which must not be mistaken for a failed
@@ -2261,6 +2280,14 @@ mod wire_dump_tests {
         assert_eq!(
             strip_tool_result_diff_for_model(created_with_failure_words),
             "Created src/x.rs (42 bytes, 2 lines)"
+        );
+
+        // 6. Partial edit result: strip trailing presentation diff while keeping
+        //    the summary and [Failure k] diagnostics intact.
+        let partial_edit = "Partially applied: 9/10 hunks succeeded. The file WAS modified.\nApplied: edits[0, 1, 2, 4, 5, 6, 7, 8, 9]\nFailed: edits[3]\n\n[Failure 1] edits[3]:\nCould not find old_string in src/main.rs.\n--- separator inside diagnostic\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old\n+new";
+        assert_eq!(
+            strip_tool_result_diff_for_model(partial_edit),
+            "Partially applied: 9/10 hunks succeeded. The file WAS modified.\nApplied: edits[0, 1, 2, 4, 5, 6, 7, 8, 9]\nFailed: edits[3]\n\n[Failure 1] edits[3]:\nCould not find old_string in src/main.rs.\n--- separator inside diagnostic"
         );
     }
 }

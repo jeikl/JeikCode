@@ -1899,7 +1899,6 @@ fn is_canonical_edit_args(obj: &serde_json::Map<String, serde_json::Value>) -> b
     if arr.is_empty() {
         return false;
     }
-    let mut seen: Vec<(&str, &str)> = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(h) = item.as_object() else {
             return false;
@@ -1927,10 +1926,6 @@ fn is_canonical_edit_args(obj: &serde_json::Map<String, serde_json::Value>) -> b
         if h.get("occurrence").is_some_and(|v| !v.is_u64()) {
             return false;
         }
-        if seen.contains(&(old, new)) {
-            return false;
-        }
-        seen.push((old, new));
     }
     true
 }
@@ -2038,13 +2033,13 @@ fn collect_hunks_from_edits_value(edits: &serde_json::Value, hunks: &mut Vec<ser
         serde_json::Value::Array(arr) => {
             for item in arr {
                 if let Some(h) = coerce_edit_hunk(item) {
-                    push_unique_hunk(hunks, h);
+                    hunks.push(h);
                 }
             }
         }
         serde_json::Value::Object(_) => {
             if let Some(h) = coerce_edit_hunk(edits) {
-                push_unique_hunk(hunks, h);
+                hunks.push(h);
                 return;
             }
             if let Some(map) = edits.as_object() {
@@ -3923,6 +3918,32 @@ mod hardening_tests {
     fn normalize_edit_file_args_preserves_canonical_input_byte_for_byte() {
         let canonical = r#"{"path":"a.rs","edits":[{"old_string":"foo","new_string":"bar"}]}"#;
         assert_eq!(normalize_edit_file_args(canonical), canonical);
+    }
+
+    #[test]
+    fn normalize_edit_file_args_preserves_duplicate_hunks_in_canonical_edits() {
+        let canonical = r#"{"path":"a.rs","edits":[{"old_string":"dup","new_string":"x"},{"old_string":"dup","new_string":"x"},{"old_string":"dup","new_string":"x"}]}"#;
+        assert_eq!(normalize_edit_file_args(canonical), canonical);
+    }
+
+    #[test]
+    fn normalize_edit_file_args_preserves_duplicate_hunks_when_coercing_aliases() {
+        let input = r#"{"path":"a.rs","edits":[{"old_str":"dup","new_str":"x"},{"old_str":"dup","new_str":"x"}]}"#;
+        let out: serde_json::Value =
+            serde_json::from_str(&normalize_edit_file_args(input)).unwrap();
+        let edits = out["edits"].as_array().unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0]["old_string"], "dup");
+        assert_eq!(edits[1]["old_string"], "dup");
+    }
+
+    #[test]
+    fn normalize_edit_file_args_still_dedups_top_level_echo_of_edits_hunk() {
+        let input = r#"{"path":"a.rs","old_string":"dup","new_string":"x","edits":[{"old_string":"dup","new_string":"x"}]}"#;
+        let out: serde_json::Value =
+            serde_json::from_str(&normalize_edit_file_args(input)).unwrap();
+        let edits = out["edits"].as_array().unwrap();
+        assert_eq!(edits.len(), 1);
     }
 
     #[test]
