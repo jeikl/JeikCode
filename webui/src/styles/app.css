@@ -18181,6 +18181,79 @@ html[data-keyboard-open] .chat-landing {
     min-height: 34px !important;
   }
 
+  /* 移动端闲置收起态：复用同一份 DOM，以单行胶囊展示「附件 + 输入框 + 上下文绿圈 + 发送/停止」 */
+  .input-box.is-mobile-compact {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 5px 6px;
+    border-radius: 9999px;
+  }
+  .input-box.is-mobile-compact .input-footer,
+  .input-box.is-mobile-compact .input-footer-primary,
+  .input-box.is-mobile-compact .input-footer-actions,
+  .input-box.is-mobile-compact .composer-meta-group {
+    display: contents !important;
+  }
+  .input-box.is-mobile-compact .btn-native-upload {
+    order: 1;
+    width: 34px !important;
+    height: 34px !important;
+    border-radius: 9999px !important;
+  }
+  .input-box.is-mobile-compact .message-input {
+    order: 2;
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    width: auto !important;
+    min-height: 34px !important;
+    height: 34px !important;
+    max-height: 34px !important;
+    padding: 7px 4px !important;
+    line-height: 20px !important;
+    overflow: hidden !important;
+    white-space: nowrap !important;
+    text-overflow: ellipsis !important;
+  }
+  .input-box.is-mobile-compact .composer-tokens-anchor {
+    order: 3;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+  }
+  .input-box.is-mobile-compact .composer-tokens-anchor.is-empty {
+    display: none !important;
+  }
+  .input-box.is-mobile-compact .composer-compact-tokens {
+    width: 32px !important;
+    min-width: 32px !important;
+    height: 32px !important;
+    min-height: 32px !important;
+    max-height: 32px !important;
+    padding: 0 !important;
+    gap: 0 !important;
+    border: none !important;
+    background: transparent !important;
+    border-radius: 9999px !important;
+    justify-content: center !important;
+  }
+  .input-box.is-mobile-compact .composer-compact-tokens .token-pill.token-total {
+    display: none !important;
+  }
+  .input-box.is-mobile-compact .input-turn-controls {
+    order: 4;
+    flex: 0 0 auto;
+  }
+  .input-box.is-mobile-compact .input-turn-controls > .btn-send,
+  .input-box.is-mobile-compact .input-turn-controls > .btn-stop {
+    border-radius: 9999px !important;
+  }
+  .input-box.is-mobile-compact .input-footer-primary .composer-model-controls,
+  .input-box.is-mobile-compact .input-footer-actions > .mode-selector {
+    display: none !important;
+  }
+
   /* Universal Modal → Native-like Bottom Sheet (Covers ALL Modals Automatically) */
   .modal-overlay {
     align-items: flex-end;

@@ -1852,6 +1852,7 @@ export function Chat({
   const tokensAuthoritativeRef = useRef(false);
   const lastUserTokensRef = useRef(0);
   const [showTokenDetails, setShowTokenDetails] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
   const tokenPopoverRef = useRef<HTMLDivElement>(null);
   const tokenTriggerRef = useRef<HTMLButtonElement>(null);
   const [tokenPopoverPos, setTokenPopoverPos] = useState<Record<string, string> | null>(null);
@@ -14672,9 +14673,8 @@ export function Chat({
         collapseComposer(textareaRef.current);
         setSlashOpen(false);
         setHistoryHint(null);
-        // 命令执行后仍然回到主输入框，保证连续输入不中断；
-        // 若命令本身打开了弹窗，弹窗的 focus 会在这之后接管。
-        focusComposerSoon();
+        // 命令执行后桌面端回到主输入框保持连打；移动端收起软键盘，避免先落再弹。
+        settleComposerFocusAfterSend(true);
         try {
           const result = await dispatchSlashCommand(text, slashCommandMap, slashHandlers);
           if (result.handled) recordAcceptedInput();
@@ -14707,8 +14707,8 @@ export function Chat({
       setPendingAttach([]);
       clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
       collapseComposer(textareaRef.current);
-      // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
-      if (!busy && !isCompacting) focusComposerSoon();
+      // 桌面端立即发送（非排队）时把焦点还给输入框；移动端发送后稳稳收起软键盘。
+      settleComposerFocusAfterSend(!busy && !isCompacting);
       setUploading(true);
       try {
         const paths = await uploadSessionFiles(
@@ -14748,8 +14748,8 @@ export function Chat({
       setPendingAttach([]);
       clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
       collapseComposer(textareaRef.current);
-      // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
-      if (!busy && !isCompacting) focusComposerSoon();
+      // 桌面端立即发送（非排队）时把焦点还给输入框；移动端发送后稳稳收起软键盘。
+      settleComposerFocusAfterSend(!busy && !isCompacting);
     }
     if (files.length === 0) setHashReferences([]);
     setHistoryHint(null);
@@ -16563,16 +16563,32 @@ export function Chat({
   }
 
   /**
-   * 发送后把键盘焦点还给主输入框，保证可以连续输入。
+   * 桌面端发送后把键盘焦点还给主输入框，保证可以连续输入；
+   * 移动端主动跳过抢焦点，避免软键盘在失焦/切页后先落下去又被顶上来。
    * 弹窗/确认框已打开时不抢焦点；排队/转向卡片的聚焦逻辑完全不受影响。
    */
   function focusComposerSoon() {
+    if (isMobileComposer()) return;
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (!ta) return;
       if (document.querySelector('.modal-overlay, .confirm-modal-overlay')) return;
       ta.focus({ preventScroll: true });
     });
+  }
+
+  /**
+   * 发送后的输入框焦点收尾：移动端主动 blur 一次性稳稳收起软键盘，
+   * 桌面端按需把焦点还给主输入框。
+   */
+  function settleComposerFocusAfterSend(keepFocusOnDesktop: boolean) {
+    if (isMobileComposer()) {
+      setComposerFocused(false);
+      const ta = textareaRef.current;
+      if (ta && document.activeElement === ta) ta.blur();
+      return;
+    }
+    if (keepFocusOnDesktop) focusComposerSoon();
   }
 
   /**
@@ -17607,9 +17623,35 @@ export function Chat({
   // 输入框只渲染一份，按落地/常规两处择一挂载（避免两个 textarea 抢同一 ref）。
   // 用函数返回新 VNode：两个分支切换时绝不能复用同一个 VNode 实例，
   // 否则 Preact 可能把旧 DOM 节点搬到新父节点，造成输入区透明/内容重叠。
+  const isMobileComposerCompact =
+    !composerFocused &&
+    !input &&
+    pendingAttach.length === 0 &&
+    !uploading &&
+    !dragOver &&
+    !attachError &&
+    !slashOpen &&
+    !atOpen &&
+    !hashOpen;
+
   const renderInputBox = () => (
     <div
-      class={'input-box' + (dragOver ? ' drag-over' : '')}
+      class={'input-box' + (dragOver ? ' drag-over' : '') + (isMobileComposerCompact ? ' is-mobile-compact' : '')}
+      onFocusCapture={(e) => {
+        const target = e.target;
+        if (
+          target instanceof Element &&
+          target.closest('.btn-native-upload, .btn-stop, .btn-send, .composer-compact-tokens')
+        ) {
+          return;
+        }
+        setComposerFocused(true);
+      }}
+      onBlurCapture={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (next && e.currentTarget.contains(next)) return;
+        setComposerFocused(false);
+      }}
       onDragEnter={handleDragOver}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -17858,7 +17900,7 @@ export function Chat({
                 tooltipLines.push(`${t('tokens.billableTokens')}: ${billableStr}`);
 
                 return (
-                  <div class="composer-tokens-anchor">
+                  <div class={'composer-tokens-anchor' + (hasData ? '' : ' is-empty')}>
                     <button
                       ref={tokenTriggerRef}
                       type="button"
