@@ -24,6 +24,7 @@ use tauri_plugin_updater::UpdaterExt;
 mod windows_autostart;
 
 static DESKTOP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
 static MIGRATION_QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// 与 `jeikcode_updater::RESTART_REQUESTED_EXIT_CODE` 对齐的显式重启退出码。
@@ -534,7 +535,7 @@ fn confirm_quit_during_migration(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (MIGRATION_QUIT_PROMPT_OPEN, restart);
+        let _ = restart;
         let target = window.cloned().or_else(|| app.get_webview_window("main"));
         if let Some(win) = target {
             show_main_window(&win);
