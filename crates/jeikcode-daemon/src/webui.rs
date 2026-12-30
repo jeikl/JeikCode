@@ -67,7 +67,10 @@ pub async fn serve_webui(uri: Uri) -> Response {
         Some(content) => (
             [
                 (header::CONTENT_TYPE, webui_content_type(lookup)),
-                (header::CACHE_CONTROL, webui_cache_control(lookup).to_string()),
+                (
+                    header::CACHE_CONTROL,
+                    webui_cache_control(lookup).to_string(),
+                ),
             ],
             content.data,
         )
