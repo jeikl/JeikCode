@@ -8,7 +8,7 @@ JeikCode 是一个基于 Rust 构建的极简、高缓存、高自由度的极�
 
 ## 跨平台、极致内存优化
 
-支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，在无任务MCP的挂载情况下，后端冷启动最低仅需20MB内存，支持桌面端、TUI、网页端。你甚至可以在普通的 256MB 内存的路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。
+支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，在无任何 MCP 挂载的情况下，后端冷启动最低仅需20MB内存，支持桌面端、TUI、网页端。你甚至可以在普通的 256MB 内存的路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。
 
 <ProductFigure
   src="/images/product/desktop-workspace.png?v=2"

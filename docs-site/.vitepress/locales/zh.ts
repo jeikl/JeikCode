@@ -97,7 +97,7 @@ const locale: DocsLocalePack = {
     "navControl": "自由度",
     "navInteraction": "交互友好",
     "hCrossPlatform": "跨平台、极致内存优化",
-    "pCrossPlatform": "支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，在无任务MCP的挂载情况下，后端冷启动最低仅需20MB内存，支持桌面端、TUI、网页端。你甚至可以在普通的 256MB 内存的路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。",
+    "pCrossPlatform": "支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，在无任何 MCP 挂载的情况下，后端冷启动最低仅需20MB内存，支持桌面端、TUI、网页端。你甚至可以在普通的 256MB 内存的路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。",
     "hMinimal": "适度精简",
     "pMinimal": "一个 AI 智能体，不是越简洁越好。如果你深度做过 Agent 开发，就会知道 Agent 的开发核心是：尽量减少 AI 造轮子、对任务无效的推理轨迹，以及减少我们代码能解决的工具报错、格式报错、语法兼容等问题，让 AI 尽量聚焦于问题本身，而不是造轮子，因为它是最耗时的部分。",
     "minimalCodeLabel": "交给代码",
