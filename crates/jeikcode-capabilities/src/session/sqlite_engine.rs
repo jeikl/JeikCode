@@ -2062,6 +2062,28 @@ impl ShardedSqliteEngine {
         self.catalog.shutdown();
     }
 
+    /// Reclaim up to `max_pages` freed pages on `catalog.db` and currently open
+    /// shards only, without waking cold shard handles during startup.
+    pub fn incremental_vacuum_open(&self, max_pages: u32) -> io::Result<()> {
+        let pages = max_pages.max(1);
+        for slot in &self.shards {
+            let open_handle = match slot.state.try_lock() {
+                Ok(guard) => guard.as_ref().map(|open| Arc::clone(&open.handle)),
+                Err(_) => None,
+            };
+            if let Some(shard) = open_handle {
+                shard.write_immediate(move |tx| {
+                    tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+                        .map_err(io_err)
+                })?;
+            }
+        }
+        self.catalog.write_immediate(move |tx| {
+            tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+                .map_err(io_err)
+        })
+    }
+
     /// Reclaim up to `max_pages` freed pages per database using `PRAGMA incremental_vacuum`.
     pub fn incremental_vacuum_all(&self, max_pages: u32) -> io::Result<()> {
         let pages = max_pages.max(1);
@@ -2517,6 +2539,12 @@ mod tests {
             engine.open_shard_count(),
             0,
             "opening engine must not eagerly open shard databases"
+        );
+        engine.incremental_vacuum_open(50).unwrap();
+        assert_eq!(
+            engine.open_shard_count(),
+            0,
+            "startup incremental vacuum must not wake cold shard databases"
         );
 
         let shard = engine.shard("session-alpha").unwrap();

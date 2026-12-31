@@ -35376,7 +35376,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                                     "SQLite WAL file exceeded warning threshold"
                                 );
                             }
-                            let _ = engine.incremental_vacuum_all(500);
+                            let _ = engine.incremental_vacuum_open(500);
                         }
                         jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
                             .ok()
