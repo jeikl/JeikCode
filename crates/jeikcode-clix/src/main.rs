@@ -142,9 +142,9 @@ struct ReviewArgs {
     /// tools are unaffected. Default: web_search stays available.
     #[arg(long)]
     no_web: bool,
-    /// Mount the code-graph tools (repo_map/code_explore) only when the repo has AT
-    /// MOST this many git-tracked indexable source files; above it they're dropped (grep-only),
-    /// since their O(repo) tree-sitter graph build blows the wall-clock budget on huge repos for
+    /// Mount the code-graph tool (code_explore) only when the repo has AT
+    /// MOST this many git-tracked indexable source files; above it it's dropped (grep-only),
+    /// since its O(repo) tree-sitter graph build blows the wall-clock budget on huge repos for
     /// no measured quality gain. Omit ⇒ UNLIMITED (always mount — bare-CLI default). Engineering
     /// callers reviewing huge repos (e.g. a kernel on NFS) set e.g. `--graph-max-files 8000`.
     /// Pass `0` to never mount the graph (force grep-only).

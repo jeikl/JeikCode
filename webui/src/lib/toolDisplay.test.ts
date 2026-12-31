@@ -1014,10 +1014,14 @@ test('compactToolDisplay uses progressive verbs while running and preserves form
     [{ text: 'Edit', tone: 'name' }],
   );
 
-  // `Searching` / `Exploring` 宽度为 9，超过 8 单元阈值，但仍需继承正式别名 `Grep` / `Explore` 的 short 优先级。
+  // `grep` / `glob` 分别使用 `Grepping` / `Finding`；宽度为 9 的 `Exploring` / `Searching` 仍需继承正式别名 `Explore` / `Search` 的 short 优先级。
   const grepRunning = compactToolDisplay('grep', JSON.stringify({ pattern: 'TODO' }), { running: true });
-  assert.deepEqual(grepRunning.description, [{ text: 'Searching', tone: 'name' }]);
+  assert.deepEqual(grepRunning.description, [{ text: 'Grepping', tone: 'name' }]);
   assert.equal(grepRunning.isShort, true);
+
+  const globRunning = compactToolDisplay('glob', JSON.stringify({ pattern: '**/*.ts' }), { running: true });
+  assert.deepEqual(globRunning.description, [{ text: 'Finding', tone: 'name' }]);
+  assert.equal(globRunning.isShort, true);
 
   const exploreRunning = compactToolDisplay('code_explore', JSON.stringify({ query: 'auth' }), { running: true });
   assert.deepEqual(exploreRunning.description, [{ text: 'Exploring', tone: 'name' }]);
@@ -1025,9 +1029,13 @@ test('compactToolDisplay uses progressive verbs while running and preserves form
 
   const webSearchRunning = compactToolDisplay('web_search', JSON.stringify({ query: 'rust' }), { running: true });
   assert.deepEqual(webSearchRunning.description, [{ text: 'Searching', tone: 'name' }]);
+  assert.equal(webSearchRunning.isShort, true);
 
   const webFetchRunning = compactToolDisplay('web_fetch', JSON.stringify({ url: 'https://example.com' }), { running: true });
   assert.deepEqual(webFetchRunning.description, [{ text: 'Fetching', tone: 'name' }]);
+
+  const retiredRepoMap = compactToolDisplay('repo_map', '{}', { running: true });
+  assert.deepEqual(retiredRepoMap.description, [{ text: 'RepoMap', tone: 'name' }]);
 
   // `Task` 在运行期使用短动词 `Running`，避免窄屏移动端被 `Coordinating` 挤占。
   const taskRunning = compactToolDisplay('task', JSON.stringify({ tasks: [{ description: 'Scan' }] }), { running: true });

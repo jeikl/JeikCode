@@ -6977,18 +6977,21 @@ mod tool_format_tests {
             display_batch_child_running_name("global_search_replace"),
             "Editing"
         );
+        assert_eq!(
+            display_batch_child_running_name("parallel_edit_files"),
+            "Editing"
+        );
         assert_eq!(display_batch_child_running_name("write"), "Writing");
         assert_eq!(display_batch_child_running_name("write_file"), "Writing");
         assert_eq!(display_batch_child_running_name("create_file"), "Writing");
         assert_eq!(display_batch_child_running_name("read_file"), "Reading");
         assert_eq!(display_batch_child_running_name("read"), "Reading");
-        assert_eq!(display_batch_child_running_name("grep"), "Searching");
-        assert_eq!(display_batch_child_running_name("glob"), "Searching");
+        assert_eq!(display_batch_child_running_name("grep"), "Grepping");
+        assert_eq!(display_batch_child_running_name("glob"), "Finding");
         assert_eq!(
             display_batch_child_running_name("code_explore"),
-            "Searching"
+            "Exploring"
         );
-        assert_eq!(display_batch_child_running_name("repo_map"), "Searching");
         assert_eq!(display_batch_child_running_name("bash"), "Running");
         assert_eq!(display_batch_child_running_name("run_command"), "Running");
         assert_eq!(display_batch_child_running_name("shell"), "Running");
@@ -7273,13 +7276,6 @@ mod tool_format_tests {
         let args = r#"{"query":"BaseTotalAmount"}"#;
         let out = format_tool_detail("code_explore", args);
         assert_eq!(out, "BaseTotalAmount");
-    }
-
-    #[test]
-    fn format_tool_detail_repo_map_with_focus() {
-        let args = r#"{"path":"src","focus":"auth"}"#;
-        let out = format_tool_detail("repo_map", args);
-        assert_eq!(out, "src (focus: auth)");
     }
 
     #[test]
@@ -19790,6 +19786,42 @@ mod tui_semantic_display_tests {
             tool_batch_label(&[call("1", "read", true), call("2", "bash", false)], false),
             "Running 2 tools"
         );
+        assert_eq!(
+            tool_batch_label(&[call("1", "grep", true), call("2", "grep", true)], true),
+            "Grepping 2 patterns in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "glob", true), call("2", "glob", true)], true),
+            "Finding 2 patterns in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[
+                    call("1", "code_explore", true),
+                    call("2", "code_explore", true)
+                ],
+                true
+            ),
+            "Exploring 2 queries in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "web_search", true)], false),
+            "Searching 1 query"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[call("1", "web_search", true), call("2", "web_search", true)],
+                true
+            ),
+            "Searching 2 queries in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[call("1", "web_fetch", true), call("2", "web_fetch", true)],
+                true
+            ),
+            "Fetching 2 pages in parallel"
+        );
     }
 
     fn sample_task(id: &str, exit_code: Option<i32>, duration_secs: u64) -> SystemEventTaskRef {
@@ -27320,9 +27352,9 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
             | "search_replace"
             | "global_search_replace"
             | "parallel_edit_files" => ("Editing", "file".to_string(), "files".to_string()),
-            "grep" | "glob" | "code_explore" | "repo_map" => {
-                ("Searching", "pattern".to_string(), "patterns".to_string())
-            }
+            "grep" => ("Grepping", "pattern".to_string(), "patterns".to_string()),
+            "glob" => ("Finding", "pattern".to_string(), "patterns".to_string()),
+            "code_explore" => ("Exploring", "query".to_string(), "queries".to_string()),
             "bash" | "run_command" => ("Running", "command".to_string(), "commands".to_string()),
             "request_user_input" => ("Asking", "question".to_string(), "questions".to_string()),
             "jeikcode_config" | "jeikcode_config_guide" | "jeikcode_config_reload" => {
@@ -27343,7 +27375,8 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
             "todo_write" | "todowrite" | "todo" => {
                 ("Updating", "plan".to_string(), "plans".to_string())
             }
-            "web_search" | "web_fetch" => ("Fetching", "page".to_string(), "pages".to_string()),
+            "web_search" => ("Searching", "query".to_string(), "queries".to_string()),
+            "web_fetch" => ("Fetching", "page".to_string(), "pages".to_string()),
             _ => ("Running", format!("{raw} call"), format!("{raw} calls")),
         };
         let noun = if count == 1 { singular } else { plural };
@@ -27375,16 +27408,22 @@ pub(crate) fn is_batch_diff_tool(name: &str) -> bool {
 }
 
 /// 批量调用运行中的子行标签：所有已知工具家族先展示进行时（如 `Editing` / `Writing` /
-/// `Reading` / `Searching` / `Running`），完成后由结果更新切回正式工具名；未知或 MCP 工具保持原短名。
+/// `Reading` / `Grepping` / `Finding` / `Exploring` / `Searching` / `Running`），完成后由结果更新切回正式工具名；未知或 MCP 工具保持原短名。
 pub(crate) fn display_batch_child_running_name(name: &str) -> String {
     match name.trim().to_ascii_lowercase().as_str() {
         "read" | "read_file" | "jeikcode_config" | "jeikcode_config_guide" => "Reading".to_string(),
         "jeikcode_config_reload" => "Reloading".to_string(),
-        "edit" | "edit_file" | "apply_patch" | "search_replace" | "global_search_replace" => {
-            "Editing".to_string()
-        }
+        "edit"
+        | "edit_file"
+        | "apply_patch"
+        | "search_replace"
+        | "global_search_replace"
+        | "parallel_edit_files" => "Editing".to_string(),
         "write" | "write_file" | "create_file" => "Writing".to_string(),
-        "grep" | "glob" | "code_explore" | "repo_map" | "web_search" => "Searching".to_string(),
+        "grep" => "Grepping".to_string(),
+        "glob" => "Finding".to_string(),
+        "code_explore" => "Exploring".to_string(),
+        "web_search" => "Searching".to_string(),
         "web_fetch" => "Fetching".to_string(),
         "bash" | "run_command" | "shell" | "task_ctl" | "taskctl" => "Running".to_string(),
         "request_user_input" => "Asking".to_string(),
@@ -27654,23 +27693,6 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
             } else {
                 let detail = format!("{q} in {p}");
                 crate::width::truncate_with_ellipsis(&detail, 150)
-            }
-        }
-        "repo_map" => {
-            let p = get_str("path").unwrap_or_default();
-            let focus = get_str("focus").unwrap_or_default();
-            if focus.is_empty() {
-                if p.is_empty() {
-                    ".".to_string()
-                } else {
-                    crate::width::truncate_with_ellipsis(&p, 100)
-                }
-            } else if p.is_empty() || p == "." {
-                let detail = format!("focus: {focus}");
-                crate::width::truncate_with_ellipsis(&detail, 100)
-            } else {
-                let detail = format!("{p} (focus: {focus})");
-                crate::width::truncate_with_ellipsis(&detail, 120)
             }
         }
         "glob" => {
