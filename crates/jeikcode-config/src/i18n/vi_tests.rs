@@ -949,6 +949,8 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::CliAboutMcpLogin,
         Msg::CliAboutMcpLogout,
         Msg::CliHelpContinue,
+        Msg::CliHelpResume,
+        Msg::CliHelpInitialPrompt,
         Msg::CliHelpProvider,
         Msg::CliHelpModel,
         Msg::CliHelpLang,

@@ -2621,6 +2621,156 @@ fn resolve_upstream_request_with_config(
     })
 }
 
+fn is_redirect_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http redirect (")
+        || message
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|w| {
+                matches!(w[0], "300" | "301" | "302" | "303" | "304" | "307" | "308")
+                    && w[1].eq_ignore_ascii_case("redirect")
+            })
+}
+
+fn upstream_models_error_response(
+    status: StatusCode,
+    endpoint: Option<&str>,
+    error: impl Into<String>,
+) -> axum::response::Response {
+    let message = error.into();
+    let lower = message.to_ascii_lowercase();
+    let code = if is_redirect_error_message(&message) {
+        Some("redirect_blocked")
+    } else if lower.contains("ssrf") {
+        Some("ssrf_blocked")
+    } else {
+        None
+    };
+    let mut body = serde_json::json!({ "error": message });
+    if let Some(code) = code {
+        body["code"] = serde_json::json!(code);
+    }
+    if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        body["endpoint"] = serde_json::json!(ep);
+    }
+    (status, Json(body)).into_response()
+}
+
+fn with_endpoint_context(endpoint: &str, error: String) -> String {
+    let ep = endpoint.trim();
+    let ep_match = ep.trim_end_matches('/');
+    if ep.is_empty() || error.contains(ep) || (!ep_match.is_empty() && error.contains(ep_match)) {
+        error
+    } else {
+        format!("{ep} {error}")
+    }
+}
+
+const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 2048;
+const MAX_UPSTREAM_ERROR_CHARS: usize = 240;
+
+fn format_dns_resolution(dns_pin: Option<&(String, Vec<std::net::SocketAddr>)>) -> Option<String> {
+    let (_, addrs) = dns_pin?;
+    if addrs.is_empty() {
+        return None;
+    }
+    let mut ips: Vec<String> = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip().to_string();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    if ips.is_empty() {
+        return None;
+    }
+    let shown = if ips.len() > 4 {
+        format!("{}, …(+{})", ips[..4].join(", "), ips.len() - 4)
+    } else {
+        ips.join(", ")
+    };
+    Some(format!("dns: {shown}"))
+}
+
+fn extract_upstream_error_detail(raw_bytes: &[u8], api_key: &str) -> Option<String> {
+    if raw_bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(raw_bytes);
+    let extracted = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| e.as_str())
+                })
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .or_else(|| v.get("detail").and_then(|m| m.as_str()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.into_owned());
+    let mut cleaned: String = extracted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !api_key.is_empty() && api_key.len() >= 4 {
+        cleaned = cleaned.replace(api_key, "***");
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() > MAX_UPSTREAM_ERROR_CHARS {
+        let head: String = cleaned.chars().take(MAX_UPSTREAM_ERROR_CHARS).collect();
+        Some(format!("{head}…"))
+    } else {
+        Some(cleaned)
+    }
+}
+
+async fn read_capped_error_body(mut resp: reqwest::Response) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_UPSTREAM_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_UPSTREAM_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    buf
+}
+
+fn format_upstream_redirect_error(
+    status: StatusCode,
+    base_url: &reqwest::Url,
+    location_header: Option<&reqwest::header::HeaderValue>,
+    dns_info: Option<&str>,
+) -> String {
+    let code = status.as_u16();
+    let dns_suffix = dns_info.map(|d| format!(" [{d}]")).unwrap_or_default();
+    let Some(raw_loc) = location_header.and_then(|v| v.to_str().ok()) else {
+        return format!("{base_url} {code} redirect{dns_suffix}");
+    };
+    let sanitized: String = raw_loc
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    if sanitized.is_empty() {
+        return format!("{base_url} {code} redirect{dns_suffix}");
+    }
+    format!("{base_url} {code} redirect -> {sanitized}{dns_suffix}")
+}
+
 pub(crate) async fn list_upstream_models(
     Json(req): Json<UpstreamModelsRequest>,
 ) -> impl IntoResponse {
@@ -2634,7 +2784,13 @@ pub(crate) async fn list_upstream_models(
     let parsed_base =
         match jeikcode_capabilities::security::network::validate_url(&resolved.base_url, &policy) {
             Ok(url) => url,
-            Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+            Err(error) => {
+                return upstream_models_error_response(
+                    StatusCode::BAD_REQUEST,
+                    Some(&resolved.base_url),
+                    with_endpoint_context(&resolved.base_url, error),
+                );
+            }
         };
     let target = match jeikcode_capabilities::security::network::validate_and_pin_target(
         &parsed_base,
@@ -2643,7 +2799,13 @@ pub(crate) async fn list_upstream_models(
     .await
     {
         Ok(target) => target,
-        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        Err(error) => {
+            return upstream_models_error_response(
+                StatusCode::BAD_REQUEST,
+                Some(&resolved.base_url),
+                with_endpoint_context(&resolved.base_url, error),
+            );
+        }
     };
     let effective_skip_tls = resolved.skip_tls_verify || target.allow_self_signed_tls;
     // 探活分支：走与真实对话相同的 provider 链路，只发一条「Hi」（无工具/无系统提示词），
@@ -2719,7 +2881,11 @@ pub(crate) async fn list_upstream_models(
             remember_upstream_models(upstream_cache_key(&req, &resolved), models.clone());
             Json(serde_json::json!({ "models": ids, "entries": models })).into_response()
         }
-        Err(error) => json_error(StatusCode::BAD_GATEWAY, error).into_response(),
+        Err(error) => upstream_models_error_response(
+            StatusCode::BAD_GATEWAY,
+            Some(&resolved.base_url),
+            with_endpoint_context(&resolved.base_url, error),
+        ),
     }
 }
 
@@ -3053,9 +3219,11 @@ async fn fetch_upstream_models_with_policy(
         return Err("base_url is required".into());
     }
 
+    let dns_info = format_dns_resolution(dns_pin.as_ref());
+    let dns_info_for_timeout = dns_info.clone();
     let spec = jeikcode_capabilities::http_pool::HttpClientSpec {
-        connect_timeout: std::time::Duration::from_secs(4),
-        request_timeout: Some(std::time::Duration::from_secs(5)),
+        connect_timeout: std::time::Duration::from_secs(6),
+        request_timeout: Some(std::time::Duration::from_secs(10)),
         pool_idle_timeout: Some(std::time::Duration::from_secs(15)),
         skip_tls_verify,
         force_tls12: false,
@@ -3094,7 +3262,16 @@ async fn fetch_upstream_models_with_policy(
                             unreachable_authorities.push(authority.to_string());
                         }
                         if transport_err.is_none() {
-                            transport_err = Some(e.to_string());
+                            let err_text = e.to_string();
+                            let msg = match dns_info.as_deref() {
+                                Some(dns) => format!("{err_text} [{dns}]"),
+                                None => err_text,
+                            };
+                            transport_err = Some(if msg.contains(url) {
+                                msg
+                            } else {
+                                format!("{url} {msg}")
+                            });
                         }
                         break;
                     }
@@ -3102,9 +3279,11 @@ async fn fetch_upstream_models_with_policy(
 
                 let status = resp.status();
                 if status.is_redirection() {
-                    return Err(format!(
-                        "HTTP redirect ({}) blocked by SSRF policy",
-                        status.as_u16()
+                    return Err(format_upstream_redirect_error(
+                        status,
+                        &cand_parsed,
+                        resp.headers().get(reqwest::header::LOCATION),
+                        dns_info.as_deref(),
                     ));
                 }
                 if status.is_success() {
@@ -3156,7 +3335,16 @@ async fn fetch_upstream_models_with_policy(
                 }
 
                 let code = status.as_u16();
-                let msg = format!("HTTP {code}");
+                let mut msg = format!("{url} {code}");
+                if status.is_client_error() || status.is_server_error() {
+                    let err_body = read_capped_error_body(resp).await;
+                    if let Some(detail) = extract_upstream_error_detail(&err_body, api_key) {
+                        msg = format!("{msg} {detail}");
+                    }
+                    if let Some(dns) = dns_info.as_deref() {
+                        msg = format!("{msg} [{dns}]");
+                    }
+                }
                 if matches!(code, 401 | 403) {
                     if auth_err.is_none() {
                         auth_err = Some(msg);
@@ -3185,9 +3373,15 @@ async fn fetch_upstream_models_with_policy(
             .unwrap_or_else(|| "no models returned".into()))
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(16), probe_future)
+    tokio::time::timeout(std::time::Duration::from_secs(24), probe_future)
         .await
-        .unwrap_or_else(|_| Err("upstream models probe timed out".into()))
+        .unwrap_or_else(|_| {
+            let msg = match dns_info_for_timeout.as_deref() {
+                Some(dns) => format!("{base_url} timed out [{dns}]"),
+                None => format!("{base_url} timed out"),
+            };
+            Err(msg)
+        })
 }
 
 /// Backwards-compatible id-only model listing.
@@ -3660,6 +3854,62 @@ mod upstream_tests {
     }
 
     #[test]
+    fn upstream_error_detail_extracts_message_redacts_key_and_formats_dns() {
+        let json_body = br#"{"error":{"message":"Invalid key sk-secret-123456"}}"#;
+        let detail = super::extract_upstream_error_detail(json_body, "sk-secret-123456").unwrap();
+        assert_eq!(detail, "Invalid key ***");
+
+        let plain = b"forbidden by gateway\ncheck quota";
+        assert_eq!(
+            super::extract_upstream_error_detail(plain, "").as_deref(),
+            Some("forbidden by gateway check quota")
+        );
+
+        let url = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        let pin = (
+            "api.example.com".to_string(),
+            vec![
+                "1.2.3.4:443".parse().unwrap(),
+                "5.6.7.8:443".parse().unwrap(),
+            ],
+        );
+        assert_eq!(
+            super::format_dns_resolution(Some(&pin)).as_deref(),
+            Some("dns: 1.2.3.4, 5.6.7.8")
+        );
+        assert_eq!(super::format_dns_resolution(None), None);
+
+        let loc =
+            reqwest::header::HeaderValue::from_static("https://api.example.com/api/v2/models");
+        let redirect = super::format_upstream_redirect_error(
+            super::StatusCode::PERMANENT_REDIRECT,
+            &url,
+            Some(&loc),
+            Some("dns: 1.2.3.4"),
+        );
+        assert_eq!(
+            redirect,
+            "https://api.example.com/v1 308 redirect -> https://api.example.com/api/v2/models [dns: 1.2.3.4]"
+        );
+        assert!(super::is_redirect_error_message(&redirect));
+
+        let no_loc = super::format_upstream_redirect_error(
+            super::StatusCode::FOUND,
+            &url,
+            None,
+            Some("dns: 1.2.3.4"),
+        );
+        assert_eq!(
+            no_loc,
+            "https://api.example.com/v1 302 redirect [dns: 1.2.3.4]"
+        );
+        assert!(super::is_redirect_error_message(&no_loc));
+        assert!(!super::is_redirect_error_message(
+            "https://api.example.com/v1 401 please redirect your key"
+        ));
+    }
+
+    #[test]
     fn cached_vendor_models_feed_capability_resolver() {
         let key = format!("test:{}", uuid::Uuid::new_v4());
         super::remember_upstream_models(
@@ -3710,7 +3960,10 @@ mod upstream_tests {
         .await
         .expect_err("should fail with HTTP 401");
 
-        assert_eq!(err, "HTTP 401");
+        assert!(err.starts_with("http://"), "{err}");
+        assert!(err.contains("/models 401 invalid api key"), "{err}");
+        assert!(!err.contains("[dns:"), "{err}");
+        assert!(!err.contains("host 127.0.0.1"), "{err}");
     }
 }
 

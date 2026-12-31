@@ -515,6 +515,7 @@ async fn run_task(id: &str) -> Result<i32> {
         ProviderBootstrap::Required,
         false,
         false,
+        false,
     )
     .await?;
 

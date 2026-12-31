@@ -171,9 +171,7 @@ pub(crate) fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
 ///
 /// `TimedOut` (Linux `ETIMEDOUT` / `os error 110`, Windows `10060`) is included:
 /// the kernel gave up on a dead/stalled TCP connection while reading the streamed
-/// body. It's a transport drop just like a reset — re-opening is safe, and it
-/// earns the plain-language notice from [`stream_read_error_message`] instead of
-/// the opaque raw chain.
+/// body. It's a transport drop just like a reset — re-opening is safe.
 pub(crate) fn chain_has_transient_io(err: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind::*;
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
@@ -310,57 +308,14 @@ pub(crate) fn err_chain(err: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
-/// Human-readable message for a mid-stream response-body read failure.
-///
-/// The raw reqwest chain for a dropped connection ("error decoding response
-/// body: … 远程主机强迫关闭了一个现有的连接。 (os error 10054)") is opaque to
-/// users. For the transient transport class (connection reset/abort/EOF — a
-/// gateway dropping the connection under load) we LEAD with a Chinese
-/// explanation and append the full cause chain for diagnosis. Logical failures
-/// (e.g. a malformed body) keep the verbatim `stream read error: <chain>` form.
+/// Verbatim diagnostic message for a mid-stream response-body read failure.
+/// Keeps the pure `stream read error: <chain>` form without guidance prose so
+/// CLI, TUI, and WebUI surface the exact underlying cause.
 pub(crate) fn stream_read_error_message(
     err: &(dyn std::error::Error + 'static),
-    recovery: StreamReadRecovery,
+    _recovery: StreamReadRecovery,
 ) -> String {
-    // `IncompleteMessage` (connection closed before message completed) belongs to the
-    // same transport class: it is a dropped connection, not a malformed body.
-    if chain_has_transient_io(err) || chain_has_incomplete_message(err) {
-        // Each recovery mode owns its full lead sentence — the PartialResponse
-        // case is NOT a bare connection drop (we kept output), so it must not be
-        // wrapped in the "网络连接中断" framing that fits RetryExhausted.
-        let lead = match recovery {
-            StreamReadRecovery::RetryExhausted { attempts } => {
-                jeikcode_config::i18n::format_stream_read_retry_exhausted(attempts)
-            }
-            StreamReadRecovery::PartialResponse => {
-                jeikcode_config::i18n::format_stream_read_partial_response()
-            }
-            StreamReadRecovery::Interrupted => {
-                jeikcode_config::i18n::format_stream_read_interrupted()
-            }
-        };
-        let hint = connection_reset_hint(err);
-        let details_prefix = jeikcode_config::i18n::format_stream_read_details_prefix();
-        format!("{lead}{hint}{details_prefix}{}", err_chain(err))
-    } else {
-        format!("stream read error: {}", err_chain(err))
-    }
-}
-
-/// Windows WSAECONNRESET (`os error 10054`) — a *forced* connection reset — is
-/// most often a corporate proxy/VPN/firewall killing the outbound stream, not a
-/// server fault, so point the user at the actionable cause. Empty for other
-/// transport drops (macOS `os error 54` / Linux `104`), where a proxy hint would
-/// misdirect. Matches on the numeric code so it is locale-independent.
-fn connection_reset_hint(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if e.to_string().contains("os error 10054") {
-            return jeikcode_config::i18n::format_stream_read_reset_hint();
-        }
-        cur = e.source();
-    }
-    String::new()
+    format!("stream read error: {}", err_chain(err))
 }
 
 /// Parse `Retry-After` (RFC 7231 §7.1.3) into a wait duration. Handles BOTH forms:
@@ -707,11 +662,10 @@ mod tests {
             chain_has_transient_io(&e),
             "ETIMEDOUT buried in the chain is a transport drop"
         );
-        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::ZhCn);
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 2 });
         assert!(
-            msg.contains("网络连接中断"),
-            "leads with a plain-language notice: {msg}"
+            msg.starts_with("stream read error:"),
+            "keeps pure stream read error form: {msg}"
         );
         assert!(
             msg.contains("os error 110"),
@@ -841,81 +795,44 @@ mod tests {
     }
 
     #[test]
-    fn stream_read_error_message_explains_a_connection_reset_in_plain_language() {
+    fn stream_read_error_message_keeps_pure_cause_chain_without_guidance() {
         use std::io::{Error, ErrorKind};
-        // The reported Windows case: a gateway forcibly closing the connection
-        // mid-body surfaces as the opaque "os error 10054 / 远程主机强迫关闭了一个
-        // 现有的连接". Lead with a human-readable Chinese explanation, but still
-        // append the raw cause chain so the failure stays diagnosable.
         let e = Wrap(Error::new(
             ErrorKind::ConnectionReset,
             "远程主机强迫关闭了一个现有的连接。 (os error 10054)",
         ));
-        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::ZhCn);
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 2 });
         assert!(
-            msg.contains("网络连接中断"),
-            "leads with a plain-language notice: {msg}"
+            msg.starts_with("stream read error:"),
+            "must stay pure without prose framing: {msg}"
         );
         assert!(
             msg.contains("os error 10054"),
             "still appends the raw cause for diagnosis: {msg}"
         );
-        assert!(msg.contains("自动重连 2 次后仍失败"));
-        // os error 10054 (Windows WSAECONNRESET) appends the corporate-network hint.
-        assert!(
-            msg.contains("公司网络或代理环境"),
-            "10054 leads the user to the proxy/VPN cause: {msg}"
-        );
+        assert!(!msg.contains("网络连接中断"));
+        assert!(!msg.contains("公司网络或代理环境"));
+        assert!(!msg.contains("corporate network or proxy"));
 
         let partial = stream_read_error_message(&e, StreamReadRecovery::PartialResponse);
-        assert!(partial.contains("已保留可安全保存的部分回复"));
-        assert!(!partial.contains("自动重连仍失败"));
-        // The PartialResponse lead is self-contained — no "网络连接中断" double-中断.
-        assert!(!partial.contains("网络连接中断"));
-        // The 10054 hint is cause-scoped, so it rides both recovery modes.
-        assert!(partial.contains("公司网络或代理环境"));
-
-        // Validate English locale outputs
-        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::En);
-        let partial_en = stream_read_error_message(&e, StreamReadRecovery::PartialResponse);
-        assert!(
-            partial_en.contains("Response interrupted"),
-            "english partial response lead: {partial_en}"
-        );
-        assert!(
-            partial_en.contains("safe partial response was preserved"),
-            "english partial response reason: {partial_en}"
-        );
-        assert!(
-            partial_en.contains("Details: "),
-            "english details prefix: {partial_en}"
-        );
-        assert!(
-            partial_en.contains("corporate network or proxy"),
-            "english reset hint: {partial_en}"
-        );
+        assert_eq!(partial, msg);
     }
 
     #[test]
-    fn non_10054_transport_drop_omits_the_corporate_network_hint() {
+    fn non_10054_transport_drop_keeps_pure_cause_chain() {
         use std::io::{Error, ErrorKind};
-        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::ZhCn);
-        // macOS ECONNRESET (os error 54) is a generic transport drop — the
-        // proxy/VPN hint would misdirect, so it must NOT appear.
         let e = Wrap(Error::new(
             ErrorKind::ConnectionReset,
             "Connection reset by peer (os error 54)",
         ));
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 1 });
         assert!(
-            msg.contains("网络连接中断"),
-            "still a plain-language notice: {msg}"
+            msg.starts_with("stream read error:"),
+            "must stay pure without prose framing: {msg}"
         );
-        assert!(
-            !msg.contains("公司网络或代理环境"),
-            "generic reset must not claim a proxy cause: {msg}"
-        );
+        assert!(msg.contains("os error 54"));
+        assert!(!msg.contains("网络连接中断"));
+        assert!(!msg.contains("公司网络或代理环境"));
     }
 
     #[test]

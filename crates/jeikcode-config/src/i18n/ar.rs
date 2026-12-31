@@ -464,6 +464,8 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
                 .into(),
         Msg::CtxLabelSkillsPrompt => "موجه المهارات".into(),
         Msg::CtxLabelMcpPrompt => "موجه MCP".into(),
+        Msg::CliHelpResume => "استئناف جلسة محددة حسب المعرّف (أو \"latest\")".into(),
+        Msg::CliHelpInitialPrompt => "تشغيل الواجهة التفاعلية وإرسال رسالة ابتدائية فورًا".into(),
         _ => super::en::en(msg),
     }
 }

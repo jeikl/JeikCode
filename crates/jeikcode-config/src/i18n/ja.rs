@@ -465,6 +465,8 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
                 .into(),
         Msg::CtxLabelSkillsPrompt => "スキルプロンプト".into(),
         Msg::CtxLabelMcpPrompt => "MCP プロンプト".into(),
+        Msg::CliHelpResume => "ID を指定してセッションを再開（または \"latest\"）".into(),
+        Msg::CliHelpInitialPrompt => "対話型画面を起動して初期プロンプトを送信".into(),
         _ => super::en::en(msg),
     }
 }

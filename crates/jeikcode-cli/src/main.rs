@@ -278,8 +278,7 @@ fn headless_completion_exit_code(
         jeikcode_coding::TurnCompletion::SnapshotUnavailable { .. } => current.max(1),
         jeikcode_coding::TurnCompletion::Completed { reason, .. } => match reason {
             jeikcode_kernel::event::StopReason::Cancelled => 130,
-            jeikcode_kernel::event::StopReason::Stopped
-            | jeikcode_kernel::event::StopReason::RateLimited => current,
+            jeikcode_kernel::event::StopReason::Stopped => current,
             _ => current.max(1),
         },
     }
@@ -1036,6 +1035,7 @@ fn build_i18n_command() -> clap::Command {
         .mut_arg("continue_last", |a| {
             a.help(t(Msg::CliHelpContinue).into_owned())
         })
+        .mut_arg("resume", |a| a.help(t(Msg::CliHelpResume).into_owned()))
         .mut_arg("provider", |a| a.help(t(Msg::CliHelpProvider).into_owned()))
         .mut_arg("model", |a| a.help(t(Msg::CliHelpModel).into_owned()))
         .mut_arg("lang", |a| a.help(t(Msg::CliHelpLang).into_owned()))
@@ -1044,6 +1044,9 @@ fn build_i18n_command() -> clap::Command {
         .mut_arg("prompt", |a| a.help(t(Msg::CliHelpPrompt).into_owned()))
         .mut_arg("prompt_file", |a| {
             a.help(t(Msg::CliHelpPromptFile).into_owned())
+        })
+        .mut_arg("initial_prompt", |a| {
+            a.help(t(Msg::CliHelpInitialPrompt).into_owned())
         })
         .mut_arg("verbose", |a| a.help(t(Msg::CliHelpVerbose).into_owned()))
         .mut_arg("dev", |a| a.help(t(Msg::CliHelpDev).into_owned()))
@@ -1139,7 +1142,9 @@ async fn run_prepare_upgrade_worker() -> i32 {
 /// the cancel-on-exit problem we're trying to solve). If spawning fails we
 /// just drop the error; auto-upgrade is best-effort.
 fn spawn_detached_upgrade_prep() {
-    if jeikcode_config::config::runtime_state::is_dead() {
+    if jeikcode_config::config::runtime_state::is_dead()
+        || jeikcode_capabilities::provider::offline_mode_enabled()
+    {
         return;
     }
     let exe = match std::env::current_exe() {
@@ -1215,6 +1220,15 @@ struct Cli {
     #[arg(short = 'c', long = "continue")]
     continue_last: bool,
 
+    /// Resume a specific session by ID (or "latest") instead of starting a new one
+    #[arg(
+        short = 'r',
+        long = "resume",
+        value_name = "ID",
+        conflicts_with = "continue_last"
+    )]
+    resume: Option<String>,
+
     /// Provider to use (overrides config default)
     #[arg(long)]
     provider: Option<String>,
@@ -1259,6 +1273,15 @@ struct Cli {
         value_hint = clap::ValueHint::FilePath
     )]
     prompt_file: Option<std::path::PathBuf>,
+
+    /// Launch the interactive TUI and submit an initial prompt.
+    #[arg(
+        short = 'i',
+        long = "initial-prompt",
+        value_name = "PROMPT",
+        conflicts_with_all = ["prompt", "prompt_file"]
+    )]
+    initial_prompt: Option<String>,
 
     /// Show tool calls, token usage, and turn summary on stderr (headless mode only).
     /// Without this flag, headless output is the assistant reply only — Claude Code -p style.
@@ -1626,8 +1649,9 @@ fn is_completion_invocation(args: impl IntoIterator<Item = std::ffi::OsString>) 
             | "-y"
             | "--dangerously-skip-permissions" => {}
             // Root options that consume the following argv item.
-            "--provider" | "--model" | "--lang" | "--config" | "--seed-config" | "-C" | "--dir"
-            | "-p" | "--prompt" | "--prompt-file" => {
+            "-r" | "--resume" | "--provider" | "--model" | "--lang" | "--config"
+            | "--seed-config" | "-C" | "--dir" | "-p" | "--prompt" | "--prompt-file" | "-i"
+            | "--initial-prompt" => {
                 if args.next().is_none() {
                     return false;
                 }
@@ -1635,6 +1659,7 @@ fn is_completion_invocation(args: impl IntoIterator<Item = std::ffi::OsString>) 
             // Long options may carry their value after `=`.
             value
                 if [
+                    "--resume=",
                     "--provider=",
                     "--model=",
                     "--lang=",
@@ -1643,6 +1668,7 @@ fn is_completion_invocation(args: impl IntoIterator<Item = std::ffi::OsString>) 
                     "--dir=",
                     "--prompt=",
                     "--prompt-file=",
+                    "--initial-prompt=",
                 ]
                 .iter()
                 .any(|prefix| value.starts_with(prefix)) => {}
@@ -2529,6 +2555,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 } else {
                     Config::default()
                 };
+                config.apply_env_provider_fallback(cli.provider.as_deref());
                 apply_cli_runtime_overrides(
                     &mut config,
                     cli.provider.as_deref(),
@@ -2717,6 +2744,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     let locale = jeikcode_tuix::i18n::resolve_initial_locale(cli.lang.as_deref(), config.language);
     jeikcode_tuix::i18n::set_locale(locale);
 
+    config.apply_env_provider_fallback(cli.provider.as_deref());
     apply_cli_runtime_overrides(&mut config, cli.provider.as_deref(), cli.model.as_deref());
 
     let working_dir = resolve_working_dir(cli.dir.clone());
@@ -2730,14 +2758,8 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     // session — no auto-resume, no scrollback replay. Users who want to
     // pick a specific older session can still use `/resume` inside the
     // TUI.
-    let resume_session_id = if cli.continue_last {
-        jeikcode_daemon::legacy_convert::catalog_for_project(&working_dir)?
-            .into_iter()
-            .find(|entry| entry.message_count > 0)
-            .map(|entry| entry.id)
-    } else {
-        None
-    };
+    let resume_session_id =
+        resolve_resume_session_id(&working_dir, cli.continue_last, cli.resume.as_deref())?;
 
     // The native runtime builds its own provider + tools from
     // config, so the `tool_registry`/`tool_context` assembled above are no longer
@@ -2775,6 +2797,8 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         !is_headless,
         // TUI-only: the interactive checkpoint replaces the hard round-cap
         // error. Headless (`-p`) keeps the fail-closed hard error (no picker).
+        !is_headless,
+        // Headless (`-p`) cannot answer interactive `request_user_input` cards.
         !is_headless,
     )
     .await?;
@@ -2913,6 +2937,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         // upgrades, so skip spawning the detached prep process entirely —
         // `prepare_deferred_upgrade` would no-op anyway.
         if config.auto_update
+            && !jeikcode_capabilities::provider::offline_mode_enabled()
             && !jeikcode_config::config::runtime_state::is_dead()
             && !is_running_as_backup()
             && !cli.dev
@@ -2980,6 +3005,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             startup_notice,
             cli.dangerously_skip_permissions,
             is_admin,
+            cli.initial_prompt,
         )
         .await
         {
@@ -3228,6 +3254,50 @@ fn interactive_provider_bootstrap(
     }
 }
 
+fn resolve_resume_session_id(
+    working_dir: &Path,
+    continue_last: bool,
+    resume: Option<&str>,
+) -> Result<Option<String>> {
+    if continue_last {
+        return Ok(
+            jeikcode_daemon::legacy_convert::catalog_for_project(working_dir)?
+                .into_iter()
+                .find(|entry| entry.message_count > 0)
+                .map(|entry| entry.id),
+        );
+    }
+    let Some(raw) = resume else {
+        return Ok(None);
+    };
+    let target = raw.trim();
+    if target.is_empty() {
+        anyhow::bail!("--resume requires a non-empty session ID");
+    }
+    let entries = jeikcode_daemon::legacy_convert::catalog_for_project(working_dir)?;
+    if target.eq_ignore_ascii_case("latest") {
+        return entries
+            .into_iter()
+            .find(|entry| entry.message_count > 0)
+            .map(|entry| Some(entry.id))
+            .ok_or_else(|| {
+                anyhow::anyhow!("no previous session found in {}", working_dir.display())
+            });
+    }
+    if let Some(exact) = entries.iter().find(|entry| entry.id == target) {
+        return Ok(Some(exact.id.clone()));
+    }
+    let matches: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| entry.id.starts_with(target))
+        .collect();
+    match matches.len() {
+        1 => Ok(Some(matches[0].id.clone())),
+        0 => anyhow::bail!("session `{target}` not found in {}", working_dir.display()),
+        n => anyhow::bail!("session prefix `{target}` is ambiguous ({n} matches)"),
+    }
+}
+
 pub(crate) async fn spawn_native_cli_runtime(
     cfg: &jeikcode_coding::CodingRuntimeConfig,
     resume_session_id: Option<String>,
@@ -3238,6 +3308,10 @@ pub(crate) async fn spawn_native_cli_runtime(
     // event loop, so headless (`-p`) callers pass `false` — otherwise the
     // kernel would emit a checkpoint Request with no requester and fail-closed.
     round_cap_checkpoint: bool,
+    // Interactive callers mount `request_user_input`; headless callers (`-p`,
+    // scheduled runs) disable it so the model never calls a tool that can only
+    // return `Null`.
+    allow_request_user_input: bool,
 ) -> anyhow::Result<(
     jeikcode_coding::CodingRuntime,
     jeikcode_coding::CodingAgentConfig,
@@ -3283,7 +3357,7 @@ pub(crate) async fn spawn_native_cli_runtime(
         None => (jeikcode_coding::SessionMode::Fresh, None, None),
     };
     // 与进程内 `/webui` server 及恢复路径共用统一 PrepareOptions 构造逻辑（含同一 daemon_boot_id）。
-    let prepare = jeikcode_daemon::native_prepare_options(
+    let mut prepare = jeikcode_daemon::native_prepare_options(
         session,
         &cfg.working_dir,
         cfg.mcp,
@@ -3291,6 +3365,9 @@ pub(crate) async fn spawn_native_cli_runtime(
         None,
         false,
     );
+    if !allow_request_user_input {
+        prepare.request_user_input = false;
+    }
     let start = jeikcode_coding::CodingRuntimeStart {
         agent: agent.clone(),
         prepare,
@@ -3388,6 +3465,11 @@ pub(crate) async fn run_native_headless(
         );
     }
 
+    if verbose {
+        if let Some(ref s) = runtime.session {
+            eprintln!("[session] {}", s.id);
+        }
+    }
     let jeikcode_coding::CodingRuntime {
         handle,
         mut events,
@@ -3422,7 +3504,68 @@ pub(crate) async fn run_native_headless(
         }
     }
 
-    while let Some(envelope) = events.recv().await {
+    async fn wait_headless_shutdown_signal() -> i32 {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => 143,
+                _ = async {
+                    if let Some(ref mut s) = sigint {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => 130,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            130
+        }
+    }
+
+    let mut signal_exit_code: Option<i32> = None;
+    let mut cancel_flush_deadline: Option<tokio::time::Instant> = None;
+    let shutdown_fut = wait_headless_shutdown_signal();
+    tokio::pin!(shutdown_fut);
+
+    loop {
+        let envelope = tokio::select! {
+            biased;
+            code = &mut shutdown_fut, if signal_exit_code.is_none() => {
+                signal_exit_code = Some(code);
+                close_native_thinking(&mut thinking_line_open);
+                eprintln!("[signal] received shutdown signal (exit {code}), cancelling turn...");
+                cancel_flush_deadline = Some(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(4),
+                );
+                let _ = handle.cancel().await;
+                continue;
+            }
+            _ = async {
+                match cancel_flush_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if cancel_flush_deadline.is_some() => {
+                eprintln!("[signal] flush timeout reached, exiting");
+                break;
+            }
+            maybe_env = events.recv() => match maybe_env {
+                Some(env) => env,
+                None => break,
+            },
+        };
         match envelope.event {
             CodingRuntimeEvent::Agent(KernelEvent::TextDelta(text)) => {
                 close_native_thinking(&mut thinking_line_open);
@@ -3667,10 +3810,16 @@ pub(crate) async fn run_native_headless(
     if !saw_turn_terminal {
         exit_code = exit_code.max(1);
     }
-    let _ = handle.shutdown().await;
-    let _ = task.await;
-    if exit_code == 0 && had_denial {
-        exit_code = 2;
+    if signal_exit_code.is_some() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.shutdown()).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+        exit_code = signal_exit_code.unwrap_or(143);
+    } else {
+        let _ = handle.shutdown().await;
+        let _ = task.await;
+        if exit_code == 0 && had_denial {
+            exit_code = 2;
+        }
     }
     Ok((exit_code, captured))
 }
@@ -5608,6 +5757,46 @@ mod tests {
             headless_completion_notify_reason(&completion),
             jeikcode_capabilities::notify::NotifyStopReason::Error
         );
+    }
+
+    #[test]
+    fn rate_limited_is_nonzero_headless_exit_code() {
+        let completion = jeikcode_coding::TurnCompletion::Completed {
+            turn_id: 1,
+            reason: jeikcode_kernel::event::StopReason::RateLimited,
+            snapshot: std::sync::Arc::new(jeikcode_kernel::message::SessionSnapshot::new(
+                Vec::new(),
+            )),
+            stats: Default::default(),
+        };
+        assert_eq!(headless_completion_exit_code(&completion, 0), 1);
+    }
+
+    #[test]
+    fn cli_parses_resume_flag_and_completion_detector_skips_its_value() {
+        let cli = Cli::try_parse_from(["jeikcode", "--resume", "abc-123", "-p", "hi"]).unwrap();
+        assert_eq!(cli.resume.as_deref(), Some("abc-123"));
+        assert!(!cli.continue_last);
+        assert!(Cli::try_parse_from(["jeikcode", "-c", "--resume", "abc-123"]).is_err());
+        assert!(!is_completion_invocation(
+            ["--resume", "completion"].into_iter().map(Into::into)
+        ));
+        assert!(is_completion_invocation(
+            ["--resume=abc-123", "completion"]
+                .into_iter()
+                .map(Into::into)
+        ));
+        let tui_cli = Cli::try_parse_from(["jeikcode", "-i", "hello world"]).unwrap();
+        assert_eq!(tui_cli.initial_prompt.as_deref(), Some("hello world"));
+        assert!(Cli::try_parse_from(["jeikcode", "-i", "hello", "-p", "hi"]).is_err());
+        assert!(!is_completion_invocation(
+            ["-i", "completion"].into_iter().map(Into::into)
+        ));
+        assert!(is_completion_invocation(
+            ["--initial-prompt=hi", "completion"]
+                .into_iter()
+                .map(Into::into)
+        ));
     }
 
     #[test]

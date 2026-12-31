@@ -475,6 +475,8 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
                 .into(),
         Msg::CtxLabelSkillsPrompt => "技能提示詞".into(),
         Msg::CtxLabelMcpPrompt => "MCP 提示詞".into(),
+        Msg::CliHelpResume => "依 ID 恢復指定會話（或使用 \"latest\"）".into(),
+        Msg::CliHelpInitialPrompt => "啟動互動式終端介面並立即提交初始提示詞".into(),
         _ => super::zh_cn::zh_cn(msg),
 
     }
