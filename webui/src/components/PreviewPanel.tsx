@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'preact/hooks';
-import { Eye, ScrollText } from 'lucide-react';
+import { Eye, FileDiff, Pencil, ScrollText } from 'lucide-react';
 import { useT } from '../settings';
 import { modalConfirm } from './ConfirmDialog';
 import { FileTypeIcon } from './FileIcons';
@@ -724,9 +724,7 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
               title={activeViewMode === 'diff' ? t('editor.switchToPreview') : t('preview.viewDiff')}
               aria-label={t('preview.viewDiff')}
             >
-              <span style={{ fontFamily: 'ui-monospace, monospace', fontSize: '10px', letterSpacing: 0 }}>
-                D
-              </span>
+              <FileDiff size={14} strokeWidth={1.7} aria-hidden="true" />
             </button>
           )}
 
@@ -744,9 +742,11 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
               }
               aria-label={t('preview.toggleMode')}
             >
-              <span style={{ fontFamily: 'ui-monospace, monospace', fontSize: '10px', letterSpacing: 0 }}>
-                {activeViewMode === 'edit' ? 'P' : 'E'}
-              </span>
+              {activeViewMode === 'edit' ? (
+                <Eye size={14} strokeWidth={1.7} aria-hidden="true" />
+              ) : (
+                <Pencil size={14} strokeWidth={1.7} aria-hidden="true" />
+              )}
             </button>
           )}
 
