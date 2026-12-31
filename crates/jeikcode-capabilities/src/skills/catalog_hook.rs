@@ -67,6 +67,15 @@ impl SkillCatalogHook {
 #[async_trait]
 impl LifecycleHooks for SkillCatalogHook {
     async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+        // ReassembleProvider 会丢弃未落盘的旧内存对话并复用同一个 Arc<SkillCatalogHook>；
+        // 先清空 memo 确保重新加载的快照一定会重新对账（块未变时底层仍保持字节级无操作）。
+        {
+            let mut last = self
+                .last_block
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *last = None;
+        }
         self.refresh_in_place(convo);
     }
 
@@ -204,5 +213,29 @@ mod tests {
         hook.turn_start(&mut c).await;
         let after: Vec<String> = c.messages.iter().map(|m| m.text.clone()).collect();
         assert_eq!(snapshot, after, "unchanged catalog leaves bytes identical");
+    }
+
+    #[tokio::test]
+    async fn session_start_resets_memo_after_reassemble_reloads_stale_snapshot() {
+        let hook = SkillCatalogHook::new(Some(format!(
+            "{CATALOG_HEADER}\n- a: 1\n</available_skills>"
+        )));
+        let mut first_convo = convo_with_persona();
+        hook.session_start(&mut first_convo, true).await;
+        assert!(first_convo
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with(CATALOG_HEADER)));
+
+        // 模拟 ReassembleProvider 重新加载不含 Skills 目录的磁盘快照并复用同一个 Hook。
+        let mut reloaded_convo = convo_with_persona();
+        hook.session_start(&mut reloaded_convo, true).await;
+        assert!(
+            reloaded_convo
+                .messages
+                .iter()
+                .any(|m| m.text.starts_with(CATALOG_HEADER)),
+            "session_start must re-inject skills catalog when reusing hook after ReassembleProvider"
+        );
     }
 }

@@ -195,6 +195,17 @@ fn catalog_text(value: &str, max_chars: usize) -> String {
 #[async_trait]
 impl LifecycleHooks for McpInstructionsHook {
     async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+        // ReassembleProvider 会丢弃未落盘的旧 session_loop 内存对话、重载磁盘快照并复用同一个 Arc<McpInstructionsHook>；
+        // 重置缓存状态确保新的 session_loop 必然重新对账 convo（若块已存在且字节一致，reconcile_frozen_user_block 为无操作）。
+        {
+            let mut last = self
+                .last_block
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *last = None;
+        }
+        self.frozen.store(false, Ordering::Release);
+        self.last_request_at_ms.store(0, Ordering::Release);
         self.refresh_in_place(convo).await;
     }
 
@@ -347,5 +358,49 @@ mod tests {
             .messages
             .iter()
             .all(|message| !message.text.starts_with(MCP_INSTRUCTIONS_HEADER)));
+    }
+
+    #[tokio::test]
+    async fn session_start_resets_memo_after_reassemble_reloads_stale_snapshot() {
+        let registry = Arc::new(McpRegistry::new());
+        registry
+            .add_server(jeikcode_capabilities::mcp::McpServerConfig {
+                name: "rea".to_string(),
+                disabled: false,
+                description: "Reverse engineering".to_string(),
+                config: jeikcode_capabilities::mcp::McpTransportConfig::Stdio {
+                    command: "jeikcode-nonexistent-mcp-test-binary".to_string(),
+                    args: vec![],
+                    env: Default::default(),
+                    timeout_ms: Some(50),
+                },
+                source: jeikcode_capabilities::mcp::config::McpConfigSource::User,
+                trust: false,
+                auto_approve: vec![],
+                max_concurrent_calls: 1,
+                scope: jeikcode_capabilities::mcp::McpScope::Project,
+            })
+            .await
+            .ok();
+        let hook = McpInstructionsHook::new(vec![Arc::clone(&registry)]);
+        let mut first_convo = convo_with_persona();
+        hook.session_start(&mut first_convo, true).await;
+        hook.on_request(&[], &[], &ChatOptions::default(), &TurnCtx::default())
+            .await;
+        assert!(first_convo
+            .messages
+            .iter()
+            .any(|message| message.text.starts_with(MCP_INSTRUCTIONS_HEADER)));
+
+        // 模拟 ReassembleProvider 丢弃未落盘的旧内存对话、重新加载不含 MCP 目录的磁盘快照并复用同一个 Hook。
+        let mut reloaded_convo = convo_with_persona();
+        hook.session_start(&mut reloaded_convo, true).await;
+        assert!(
+            reloaded_convo
+                .messages
+                .iter()
+                .any(|message| message.text.starts_with(MCP_INSTRUCTIONS_HEADER)),
+            "session_start must re-inject MCP catalog when reusing hook after ReassembleProvider"
+        );
     }
 }
