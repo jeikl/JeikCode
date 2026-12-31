@@ -118,6 +118,17 @@ pub async fn invalidate_global_session_mcp_schema() {
     cache().by_identity.write().await.clear();
 }
 
+/// Drop cached probe metadata only for `server_name`, keeping every other
+/// healthy server's `by_identity` snapshot intact.
+pub async fn invalidate_server_probe_cache(server_name: &str) {
+    *cache().global_session.write().await = None;
+    cache()
+        .by_identity
+        .write()
+        .await
+        .retain(|(name, _), _| name != server_name);
+}
+
 async fn identity_probe_lock(name: &str, spawn_identity: &str) -> Arc<Mutex<()>> {
     let key = (name.to_string(), spawn_identity.to_string());
     let mut locks = cache().identity_locks.lock().await;
@@ -275,12 +286,22 @@ pub async fn refresh_session_mcp_schema(project_dir: &Path) -> SessionMcpSchemaS
     let key = project_key(project_dir);
     let lock = probe_lock(project_dir).await;
     let _guard = lock.lock().await;
-    refresh_session_mcp_schema_locked(project_dir, &key).await
+    refresh_session_mcp_schema_locked(project_dir, &key, true).await
+}
+
+/// Reconcile a project's `scope=session` schema snapshot against disk while
+/// reusing `by_identity` for unchanged healthy servers (0ms hit, no re-probe).
+pub async fn reconcile_session_mcp_schema(project_dir: &Path) -> SessionMcpSchemaSnapshot {
+    let key = project_key(project_dir);
+    let lock = probe_lock(project_dir).await;
+    let _guard = lock.lock().await;
+    refresh_session_mcp_schema_locked(project_dir, &key, false).await
 }
 
 async fn refresh_session_mcp_schema_locked(
     project_dir: &Path,
     key: &Path,
+    force_refresh: bool,
 ) -> SessionMcpSchemaSnapshot {
     let configs = match load_mcp_config(project_dir) {
         Ok(_) => allowed_session_configs(project_dir),
@@ -292,7 +313,7 @@ async fn refresh_session_mcp_schema_locked(
             .map(|previous| previous.configs.clone())
             .unwrap_or_default(),
     };
-    let snapshot = probe_or_reuse_session_configs(configs, true).await;
+    let snapshot = probe_or_reuse_session_configs(configs, force_refresh).await;
     cache()
         .by_project
         .write()
@@ -308,10 +329,17 @@ async fn refresh_session_mcp_schema_locked(
 /// 不受任何工作区 `.mcp.json` 覆盖或信任门控影响。
 pub async fn refresh_global_session_mcp_schema() -> SessionMcpSchemaSnapshot {
     let _guard = cache().global_probe_lock.lock().await;
-    refresh_global_session_mcp_schema_locked().await
+    refresh_global_session_mcp_schema_locked(true).await
 }
 
-async fn refresh_global_session_mcp_schema_locked() -> SessionMcpSchemaSnapshot {
+/// Reconcile the pure-global `scope=session` schema snapshot while reusing
+/// `by_identity` for unchanged servers.
+pub async fn reconcile_global_session_mcp_schema() -> SessionMcpSchemaSnapshot {
+    let _guard = cache().global_probe_lock.lock().await;
+    refresh_global_session_mcp_schema_locked(false).await
+}
+
+async fn refresh_global_session_mcp_schema_locked(force_refresh: bool) -> SessionMcpSchemaSnapshot {
     let configs = match load_global_mcp_config() {
         Ok(configs) => configs
             .into_iter()
@@ -325,7 +353,7 @@ async fn refresh_global_session_mcp_schema_locked() -> SessionMcpSchemaSnapshot 
             .map(|previous| previous.configs.clone())
             .unwrap_or_default(),
     };
-    let snapshot = probe_or_reuse_session_configs(configs, true).await;
+    let snapshot = probe_or_reuse_session_configs(configs, force_refresh).await;
     *cache().global_session.write().await = Some(snapshot.clone());
     snapshot
 }

@@ -32610,8 +32610,7 @@ async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&s
     }
     let daemon_dir = { state.project.read().await.working_dir.clone() };
     let target_dir = project_dir.unwrap_or(daemon_dir.as_path());
-    let _ = state.mcp_pool.evict_global().await;
-    let registry = state.mcp_pool.reload_all(target_dir).await;
+    let registry = state.mcp_pool.reconcile_all(target_dir, None).await;
     if target_dir == daemon_dir.as_path() {
         *state.mcp_registry.write().await = registry;
     }
@@ -32926,6 +32925,33 @@ pub(crate) async fn reload_skills_and_live_runtime(state: &AppState) -> bool {
         .0
 }
 
+pub(crate) async fn reconcile_mcp_change(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+    invalidate_server: Option<&str>,
+) -> bool {
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
+    let project_dir = target
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| daemon_dir.clone());
+    let registry = if all_projects {
+        state
+            .mcp_pool
+            .reconcile_all(&project_dir, invalidate_server)
+            .await
+    } else {
+        state
+            .mcp_pool
+            .reconcile_project(&project_dir, invalidate_server)
+            .await
+    };
+    if project_dir == daemon_dir {
+        *state.mcp_registry.write().await = registry;
+    }
+    true
+}
+
 pub(crate) async fn reload_mcp_and_live_runtime(
     state: &AppState,
     all_projects: bool,
@@ -33087,7 +33113,8 @@ async fn mcp_add(
     }
 
     let reload_project = (!is_global).then(|| project_dir.clone());
-    let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, reload_project).await;
+    let runtime_reloaded =
+        reconcile_mcp_change(&state, is_global, reload_project, Some(&name)).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: (!is_global)
             .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
@@ -33198,7 +33225,8 @@ async fn mcp_remove_internal(
     }
 
     let reload_project = (!touched_global).then(|| project_dir.clone());
-    let runtime_reloaded = reload_mcp_and_live_runtime(state, true, reload_project).await;
+    let runtime_reloaded =
+        reconcile_mcp_change(state, touched_global, reload_project, Some(name)).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: (!touched_global)
             .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
@@ -33243,6 +33271,7 @@ struct CapItemResponse {
     description: String,
     global_disabled: bool,
     project_disabled: bool,
+    project_override: Option<bool>,
     effective_disabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
@@ -33313,6 +33342,7 @@ async fn capabilities(
             description: item.description,
             global_disabled: item.global_disabled,
             project_disabled: item.project_disabled,
+            project_override: item.project_override,
             effective_disabled: item.effective_disabled,
             status: row.map(|r| r.status.clone()),
             tool_count: row.and_then(|r| r.tool_count),
@@ -33322,17 +33352,21 @@ async fn capabilities(
         });
     }
 
-    // Skills: disable state from skills.json (global + project).
+    // Skills: disable state from skills/disabled.json (global + project, local overrides global).
     let mut registry = jeikcode_capabilities::skills::SkillRegistry::new();
     jeikcode_capabilities::plugin::loader::reload_skill_registry(&mut registry, &working_dir);
-    let global = jeikcode_capabilities::skills::controls::load_global();
-    let project = jeikcode_capabilities::skills::controls::load_project(&working_dir);
+    let global = jeikcode_capabilities::skills::controls::load_global_state();
+    let project = jeikcode_capabilities::skills::controls::load_project_state(&working_dir);
     let project_scope_shared = skills_project_scope_shared(&working_dir);
     for skill in registry.user_invocable() {
-        let global_disabled =
-            jeikcode_capabilities::skills::controls::is_skill_disabled(&global, &skill.name);
-        let project_disabled =
-            jeikcode_capabilities::skills::controls::is_skill_disabled(&project, &skill.name);
+        let global_disabled = jeikcode_capabilities::skills::controls::is_skill_disabled(
+            &global.disabled,
+            &skill.name,
+        );
+        let project_override =
+            jeikcode_capabilities::skills::controls::skill_project_override(&project, &skill.name);
+        let project_disabled = project_override.unwrap_or(false);
+        let effective_disabled = project_override.unwrap_or(global_disabled);
         items.push(CapItemResponse {
             kind: "skill",
             id: skill.name.clone(),
@@ -33340,7 +33374,8 @@ async fn capabilities(
             description: skill.description.clone(),
             global_disabled,
             project_disabled,
-            effective_disabled: global_disabled || project_disabled,
+            project_override,
+            effective_disabled,
             status: None,
             tool_count: None,
             error: None,
@@ -33385,15 +33420,23 @@ async fn capabilities_toggle(
         )
             .into_response();
     }
-    let is_mcp = matches!(req.kind, jeikcode_capabilities::control::CapKind::Mcp);
-    let runtime_reloaded = reload_capabilities_and_live_runtime_status(
-        &state,
-        is_mcp,
-        is_mcp,
-        Some(working_dir.clone()),
-    )
-    .await
-    .0;
+    let runtime_reloaded = match req.kind {
+        jeikcode_capabilities::control::CapKind::Mcp => {
+            let all_projects =
+                matches!(req.scope, jeikcode_capabilities::control::CapScope::Global);
+            reconcile_mcp_change(&state, all_projects, Some(working_dir.clone()), None).await
+        }
+        jeikcode_capabilities::control::CapKind::Skill => {
+            reload_capabilities_and_live_runtime_status(
+                &state,
+                false,
+                false,
+                Some(working_dir.clone()),
+            )
+            .await
+            .0
+        }
+    };
     // 能力开关是持久化设置：全局开关向全端广播，项目开关按工作区广播。
     let event_wd = matches!(req.scope, jeikcode_capabilities::control::CapScope::Project)
         .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));

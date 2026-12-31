@@ -46,6 +46,7 @@ import {
 import { mcpAutoTrustSignature, mcpEnableNeedsTrust } from '../lib/mcpTrust';
 import {
   capabilityPendingKey,
+  effectiveProjectDisabled,
   isCapabilityRefreshCurrent,
   normalizeCapabilityDir,
   withPendingCapabilityOverrides,
@@ -534,7 +535,7 @@ function CapScopeToggles({
           and the global one are the SAME file — two toggles would fight over
           one state (clicking one appeared to flip the other). Show only global. */}
       {!item.project_scope_shared &&
-        toggleBtn('project', t('cap.project'), item.project_disabled, t('cap.toggleProject'))}
+        toggleBtn('project', t('cap.project'), effectiveProjectDisabled(item), t('cap.toggleProject'))}
     </div>
   );
 }
@@ -2741,7 +2742,8 @@ export function Sidebar({
     capsBusyRef.current.add(key);
     setCapsError(null);
     setCapsBusy((s) => new Set(s).add(key));
-    const wasDisabled = scope === 'global' ? item.global_disabled : item.project_disabled;
+    const wasDisabled =
+      scope === 'global' ? item.global_disabled : effectiveProjectDisabled(item);
     const nextDisabled = !wasDisabled;
     capPendingRef.current.set(key, {
       kind: item.kind,
@@ -2751,19 +2753,21 @@ export function Sidebar({
     });
     setCapabilities((cur) =>
       cur
-        ? cur.map((c) =>
-            c.kind === item.kind && c.id === item.id
-              ? {
-                  ...c,
-                  global_disabled: scope === 'global' ? !wasDisabled : c.global_disabled,
-                  project_disabled: scope === 'project' ? !wasDisabled : c.project_disabled,
-                  effective_disabled:
-                    scope === 'global'
-                      ? !wasDisabled || c.project_disabled
-                      : c.global_disabled || !wasDisabled,
-                }
-              : c,
-          )
+        ? cur.map((c) => {
+            if (c.kind !== item.kind || c.id !== item.id) return c;
+            const nextGlobal = scope === 'global' ? nextDisabled : c.global_disabled;
+            const nextProjectOverride =
+              scope === 'project'
+                ? nextDisabled
+                : (c.project_override ?? (c.project_disabled ? true : null));
+            return {
+              ...c,
+              global_disabled: nextGlobal,
+              project_disabled: nextProjectOverride === true,
+              project_override: nextProjectOverride,
+              effective_disabled: nextProjectOverride ?? nextGlobal,
+            };
+          })
         : cur,
     );
     try {

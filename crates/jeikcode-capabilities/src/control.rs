@@ -47,6 +47,9 @@ pub struct CapItem {
     pub global_disabled: bool,
     /// Disabled via the PROJECT scope file.
     pub project_disabled: bool,
+    /// Explicit project-level override (`Some(true)` = disabled, `Some(false)` = enabled,
+    /// `None` = inherit global).
+    pub project_override: Option<bool>,
     /// The state the runtime actually applies (project overrides global when the
     /// project declares the item; otherwise the global state stands).
     pub effective_disabled: bool,
@@ -70,6 +73,7 @@ pub fn mcp_items(project_dir: &Path) -> Vec<CapItem> {
                 description: state.description,
                 global_disabled: state.global_disabled,
                 project_disabled: state.project_disabled,
+                project_override: state.project_override,
                 effective_disabled: state.effective_disabled,
                 dir: None,
             })

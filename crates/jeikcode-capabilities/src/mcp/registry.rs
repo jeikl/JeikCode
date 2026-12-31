@@ -1410,14 +1410,201 @@ impl McpRegistry {
         self.hydrate_session_schema(snapshot).await;
     }
 
+    /// Return `(name, spawn_identity)` for all currently allowed `scope=global` configs
+    /// held by this registry so `GlobalMcpPool` preserves singletons kept alive by a
+    /// project-level enable override.
+    pub(crate) fn retained_global_identities(&self) -> std::collections::HashMap<String, String> {
+        self.pending_configs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, config)| config.scope == super::config::McpScope::Global)
+            .map(|(name, config)| (name.clone(), config.spawn_identity()))
+            .collect()
+    }
+
+    /// Incrementally reconcile non-session (`project` / `global`) configs against disk.
+    /// Healthy unchanged servers keep their live transports, statuses, instructions, and
+    /// tool caches untouched. Only removed, newly blocked, or identity-changed servers are
+    /// dropped, and only added / identity-changed / unhydrated servers are returned for
+    /// background schema hydration.
+    pub(crate) async fn reconcile_non_session_configs(
+        &self,
+        configs: Vec<McpServerConfig>,
+        trust_dir: Option<&std::path::Path>,
+    ) -> (Vec<McpServerConfig>, bool) {
+        let configs: Vec<_> = configs
+            .into_iter()
+            .filter(|config| config.scope != super::config::McpScope::Session)
+            .collect();
+        let (allowed, blocked) = match trust_dir {
+            Some(project_dir) => Self::partition_by_trust(configs, project_dir),
+            None => (configs, Vec::new()),
+        };
+        let new_by_name: BTreeMap<String, McpServerConfig> = allowed
+            .into_iter()
+            .map(|config| (config.name.clone(), config))
+            .collect();
+        let old_by_name = self
+            .pending_configs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let old_identities = self
+            .configured_identities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let live: HashSet<String> = self.servers.read().await.keys().cloned().collect();
+        let cached_tools: HashSet<String> = self.tool_cache.read().await.keys().cloned().collect();
+        let overrides_snapshot = self
+            .status_overrides
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        let removed: Vec<String> = old_by_name
+            .keys()
+            .chain(old_identities.keys())
+            .filter(|name| !new_by_name.contains_key(*name))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let changed: Vec<String> = new_by_name
+            .iter()
+            .filter(|(name, new_config)| {
+                let prev_id = old_identities
+                    .get(*name)
+                    .cloned()
+                    .or_else(|| old_by_name.get(*name).map(|c| c.spawn_identity()));
+                prev_id.is_some_and(|id| id != new_config.spawn_identity())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let added: Vec<String> = new_by_name
+            .keys()
+            .filter(|name| !old_identities.contains_key(*name) && !old_by_name.contains_key(*name))
+            .cloned()
+            .collect();
+        let unhydrated: Vec<String> = new_by_name
+            .keys()
+            .filter(|name| {
+                !added.contains(*name)
+                    && !changed.contains(*name)
+                    && !live.contains(*name)
+                    && !cached_tools.contains(*name)
+                    && !matches!(
+                        overrides_snapshot.get(*name),
+                        Some(
+                            ServerStatus::Connected
+                                | ServerStatus::Failed(_)
+                                | ServerStatus::BlockedUntrusted
+                        )
+                    )
+            })
+            .cloned()
+            .collect();
+
+        let mut to_recycle: Vec<String> = removed.iter().chain(changed.iter()).cloned().collect();
+        to_recycle.sort();
+        to_recycle.dedup();
+        let mut recycle_locks = Vec::with_capacity(to_recycle.len());
+        for name in &to_recycle {
+            recycle_locks.push(self.lazy_connect_lock(name).await);
+        }
+        let mut recycle_guards = Vec::with_capacity(recycle_locks.len());
+        for lock in &recycle_locks {
+            recycle_guards.push(lock.lock().await);
+        }
+
+        let mut changed_any = !removed.is_empty() || !changed.is_empty() || !added.is_empty();
+
+        for name in &removed {
+            self.drop_server(name, false).await;
+        }
+        for name in &changed {
+            self.drop_server(name, true).await;
+        }
+        drop(recycle_guards);
+
+        {
+            let mut pending = self
+                .pending_configs
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.clear();
+            pending.extend(new_by_name.clone());
+        }
+        {
+            let mut configured = self
+                .configured_servers
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            configured.clear();
+            configured.extend(new_by_name.keys().cloned());
+        }
+        {
+            let mut identities = self
+                .configured_identities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            identities.clear();
+            for (name, config) in &new_by_name {
+                identities.insert(name.clone(), config.spawn_identity());
+            }
+        }
+        {
+            let mut overrides = self
+                .status_overrides
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let blocked_names: HashSet<&str> = blocked.iter().map(|b| b.name.as_str()).collect();
+            overrides.retain(|name, status| {
+                !matches!(status, ServerStatus::BlockedUntrusted)
+                    || blocked_names.contains(name.as_str())
+            });
+            for b in &blocked {
+                if !matches!(overrides.get(&b.name), Some(ServerStatus::BlockedUntrusted)) {
+                    changed_any = true;
+                }
+                overrides.insert(b.name.clone(), ServerStatus::BlockedUntrusted);
+            }
+        }
+        for config in new_by_name.values() {
+            self.apply_trust_from_config(config);
+            self.record_server_description(&config.name, &config.description);
+        }
+
+        let to_hydrate: Vec<McpServerConfig> = added
+            .into_iter()
+            .chain(changed.into_iter())
+            .chain(unhydrated.into_iter())
+            .filter_map(|name| new_by_name.get(&name).cloned())
+            .collect();
+
+        if !to_hydrate.is_empty() {
+            self.initial_ready.send_replace(false);
+        }
+        (to_hydrate, changed_any)
+    }
+
     async fn drop_server(&self, name: &str, keep_configured: bool) {
         let _transport_lifecycle = self.transport_lifecycle.lock().await;
+        let borrowed_global = self
+            .global_pool_servers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
         let client = {
             let mut servers = self.servers.write().await;
             servers.remove(name)
         };
         if let Some(client) = client {
-            client.shutdown().await;
+            // Borrowed `scope=global` singletons are owned by `GlobalMcpPool`.
+            if !borrowed_global {
+                client.shutdown().await;
+            }
         }
         self.tool_cache.write().await.remove(name);
         self.server_timeouts_ms.write().await.remove(name);
@@ -2775,6 +2962,127 @@ mod tests {
             .await;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("chr1"));
+    }
+
+    #[tokio::test]
+    async fn mcp_search_handles_prefixed_exact_and_fuzzy_queries() {
+        struct OtherTestClient;
+
+        #[async_trait::async_trait]
+        impl McpClient for OtherTestClient {
+            async fn initialize(&mut self) -> Result<super::super::types::InitializeResult> {
+                unreachable!()
+            }
+
+            async fn list_tools(&self) -> Result<super::super::types::ListToolsResult> {
+                Ok(super::super::types::ListToolsResult {
+                    tools: vec![super::super::types::McpToolDefinition {
+                        name: "unrelated_op".to_string(),
+                        description: "Performs a separate domain action".to_string(),
+                        input_schema: serde_json::json!({ "type": "object" }),
+                        annotations: None,
+                    }],
+                })
+            }
+
+            async fn call_tool(
+                &self,
+                _tool_name: &str,
+                _arguments: serde_json::Value,
+            ) -> Result<super::super::types::CallToolResult> {
+                unreachable!()
+            }
+
+            fn server_name(&self) -> &str {
+                "other"
+            }
+
+            fn status(&self) -> ServerStatus {
+                ServerStatus::Connected
+            }
+
+            async fn shutdown(&self) {}
+        }
+
+        let registry = Arc::new(McpRegistry::new());
+        {
+            let mut servers = registry.servers.write().await;
+            servers.insert("wrapper".to_string(), Arc::new(WrapperTestClient));
+            servers.insert("other".to_string(), Arc::new(OtherTestClient));
+        }
+        {
+            let mut configured = registry.configured_servers.write().unwrap();
+            configured.insert("wrapper".to_string());
+            configured.insert("other".to_string());
+            configured.insert("empty_srv".to_string());
+        }
+        registry.finish_initial_connections();
+        let search = crate::mcp::search_tool::McpToolSearch::new(vec![Arc::clone(&registry)]);
+        let ctx = jeikcode_kernel::tool::ToolContext {
+            working_dir: std::path::PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        use jeikcode_kernel::tool::Tool;
+
+        let half_exact = search.execute(r#"{"query":"wrapper__echo"}"#, &ctx).await;
+        assert!(!half_exact.is_error, "{}", half_exact.content);
+        let payload: serde_json::Value = serde_json::from_str(&half_exact.content).unwrap();
+        assert_eq!(payload["tools"][0]["name"], "mcp__wrapper__echo");
+        assert_eq!(payload["candidates"].as_array().unwrap().len(), 0);
+
+        let full_fuzzy = search
+            .execute(r#"{"query":"mcp__wrapper__echo_input"}"#, &ctx)
+            .await;
+        assert!(!full_fuzzy.is_error, "{}", full_fuzzy.content);
+        let payload: serde_json::Value = serde_json::from_str(&full_fuzzy.content).unwrap();
+        assert_eq!(payload["tools"][0]["name"], "mcp__wrapper__echo");
+
+        let half_fuzzy = search
+            .execute(r#"{"query":"wrapper__echo_input"}"#, &ctx)
+            .await;
+        assert!(!half_fuzzy.is_error, "{}", half_fuzzy.content);
+        let payload: serde_json::Value = serde_json::from_str(&half_fuzzy.content).unwrap();
+        assert_eq!(payload["tools"][0]["name"], "mcp__wrapper__echo");
+
+        let missing_with_server = search
+            .execute(
+                r#"{"query":"mcp__wrapper__totally_nonexistent_xyz","server":"wrapper"}"#,
+                &ctx,
+            )
+            .await;
+        assert!(missing_with_server.is_error);
+        assert!(
+            missing_with_server.content.contains("No MCP tools matched"),
+            "{}",
+            missing_with_server.content
+        );
+
+        let empty_configured = search
+            .execute(r#"{"query":"mcp__empty_srv__foo"}"#, &ctx)
+            .await;
+        assert!(empty_configured.is_error);
+        assert!(
+            empty_configured.content.contains("has no discovered tools"),
+            "{}",
+            empty_configured.content
+        );
+
+        let contradictory_server = search
+            .execute(
+                r#"{"query":"mcp__wrapper__totally_nonexistent_xyz","server":"other"}"#,
+                &ctx,
+            )
+            .await;
+        assert!(contradictory_server.is_error);
+        assert!(
+            contradictory_server
+                .content
+                .contains("No MCP tools matched"),
+            "{}",
+            contradictory_server.content
+        );
     }
 
     #[test]

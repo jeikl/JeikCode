@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   capabilityPendingKey,
+  effectiveProjectDisabled,
   hasConnectingMcpServer,
   isCapabilityRefreshCurrent,
   isSkillDisabledId,
@@ -37,11 +38,12 @@ test('project intent keeps the optimistic off state after a stale snapshot', () 
   ];
   const [row] = withPendingCapabilityOverrides([item()], pending);
   assert.equal(row.project_disabled, true);
+  assert.equal(row.project_override, true);
   assert.equal(row.global_disabled, false);
   assert.equal(row.effective_disabled, true);
 });
 
-test('global intent applies to the global scope and effective union', () => {
+test('global intent applies to the global scope when project inherits', () => {
   const pending: PendingCapabilityToggle[] = [
     { kind: 'mcp', id: 'brave-search', scope: 'global', disabled: true },
   ];
@@ -50,20 +52,38 @@ test('global intent applies to the global scope and effective union', () => {
     pending,
   );
   assert.equal(row.global_disabled, true);
+  assert.equal(row.project_override, null);
   assert.equal(row.effective_disabled, true);
+  assert.equal(effectiveProjectDisabled(row), true);
 });
 
-test('global and project intents compose for the same row', () => {
+test('project enable overrides global disable', () => {
+  const pending: PendingCapabilityToggle[] = [
+    { kind: 'mcp', id: 'chrome-devtools', scope: 'project', disabled: false },
+  ];
+  const [row] = withPendingCapabilityOverrides(
+    [item({ kind: 'mcp', id: 'chrome-devtools', global_disabled: true, effective_disabled: true })],
+    pending,
+  );
+  assert.equal(row.global_disabled, true);
+  assert.equal(row.project_disabled, false);
+  assert.equal(row.project_override, false);
+  assert.equal(row.effective_disabled, false);
+  assert.equal(effectiveProjectDisabled(row), false);
+});
+
+test('global and project intents compose with project precedence', () => {
   const pending: PendingCapabilityToggle[] = [
     { kind: 'skill', id: 'find-skills', scope: 'project', disabled: true },
     { kind: 'skill', id: 'find-skills', scope: 'global', disabled: false },
   ];
   const [row] = withPendingCapabilityOverrides(
-    [item({ global_disabled: true, project_disabled: true, effective_disabled: true })],
+    [item({ global_disabled: true, project_disabled: true, project_override: true, effective_disabled: true })],
     pending,
   );
   assert.equal(row.global_disabled, false);
   assert.equal(row.project_disabled, true);
+  assert.equal(row.project_override, true);
   assert.equal(row.effective_disabled, true);
 });
 

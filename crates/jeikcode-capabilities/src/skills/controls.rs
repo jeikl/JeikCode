@@ -4,15 +4,17 @@
 //! - **GLOBAL**: `$JEIKCODE_HOME/skills/disabled.json` (migrated automatically from `skills.json`)
 //! - **PROJECT**: `<project>/.jeikcode/skills/disabled.json` (migrated automatically from `.jeikcode/skills.json`)
 //!
-//! A skill is DISABLED when EITHER scope lists its registry name (e.g. `skills:foo`).
-//! Both files share ONE standard schema:
+//! Precedence is **project over global**: a project entry in `disabled` disables the skill,
+//! a project entry in `enabled` explicitly re-enables a globally-disabled skill, and
+//! otherwise the global `disabled` state stands. Both files share one schema:
 //!
 //! ```json
-//! { "disabled": ["skills:foo", "plugin:bar"] }
+//! { "disabled": ["skills:foo", "plugin:bar"], "enabled": ["skills:baz"] }
 //! ```
+//! (`enabled` is omitted when empty.)
 //!
 //! The store is non-destructive — it never edits a user's `SKILL.md`; disabling is a
-//! pure overlay. Removing the id (or the whole file) re-enables the skill.
+//! pure overlay. Removing the id (or the whole file) reverts to inheritance.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,10 +25,15 @@ use crate::paths::config_dir;
 
 /// The standard on-disk shape (identical for the global and project files).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StateFile {
+pub struct SkillScopeState {
     #[serde(default)]
-    disabled: BTreeSet<String>,
+    pub disabled: BTreeSet<String>,
+    /// Explicitly enabled skill ids overriding a global `disabled` entry (project scope).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub enabled: BTreeSet<String>,
 }
+
+type StateFile = SkillScopeState;
 
 /// `<home>/skills/disabled.json`
 pub fn global_state_path_in(home: &Path) -> PathBuf {
@@ -54,11 +61,14 @@ fn merge_legacy_state_file(legacy: &Path, target: &Path) {
         jeikcode_config::util::migrate_legacy_file(legacy, target);
         return;
     }
-    let mut merged = read_set(target);
-    let legacy_entries = read_set(legacy);
-    let before = merged.len();
-    merged.extend(legacy_entries);
-    if merged.len() == before || write_set(target, &merged).is_ok() {
+    let mut merged = read_state(target);
+    let legacy_entries = read_state(legacy);
+    let before = (merged.disabled.len(), merged.enabled.len());
+    merged.disabled.extend(legacy_entries.disabled);
+    merged.enabled.extend(legacy_entries.enabled);
+    if (merged.disabled.len(), merged.enabled.len()) == before
+        || write_state(target, &merged).is_ok()
+    {
         if let Err(err) = std::fs::remove_file(legacy) {
             tracing::warn!(
                 "[skills] failed to remove legacy `{}` after merging: {err}",
@@ -82,32 +92,65 @@ pub fn migrate_project_state(project_dir: &Path) {
     merge_legacy_state_file(&legacy, &target);
 }
 
-fn read_set(path: &Path) -> BTreeSet<String> {
+fn read_state(path: &Path) -> SkillScopeState {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeSet::new();
+        return SkillScopeState::default();
     };
     let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let stripped = crate::control::strip_json_comments(clean);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
-        return BTreeSet::new();
+        return SkillScopeState::default();
     }
     match serde_json::from_str::<StateFile>(trimmed) {
-        Ok(file) => file.disabled,
+        Ok(file) => file,
         Err(err) => {
             tracing::warn!(
                 "[skills] failed to parse disabled state `{}`: {err}",
                 path.display()
             );
-            BTreeSet::new()
+            SkillScopeState::default()
         }
+    }
+}
+
+/// Read persisted `enabled` override IDs without migrating or failing.
+pub fn read_enabled_ids(path: &Path) -> BTreeSet<String> {
+    read_state(path).enabled
+}
+
+/// Full persisted state (`disabled` + `enabled` overrides) in `<home>/skills/disabled.json`.
+pub fn load_global_state_in(home: &Path) -> SkillScopeState {
+    migrate_global_state_in(home);
+    read_state(&global_state_path_in(home))
+}
+
+/// Full persisted state (`disabled` + `enabled` overrides) in the GLOBAL scope file.
+pub fn load_global_state() -> SkillScopeState {
+    load_global_state_in(&config_dir())
+}
+
+/// Full persisted state (`disabled` + `enabled` overrides) in the PROJECT scope file.
+pub fn load_project_state(project_dir: &Path) -> SkillScopeState {
+    migrate_project_state(project_dir);
+    read_state(&project_state_path(project_dir))
+}
+
+/// Explicit project-level override for `skill_name` (`Some(true)` = disabled,
+/// `Some(false)` = enabled, `None` = inherit global).
+pub fn skill_project_override(project: &SkillScopeState, skill_name: &str) -> Option<bool> {
+    if is_skill_disabled(&project.disabled, skill_name) {
+        Some(true)
+    } else if is_skill_disabled(&project.enabled, skill_name) {
+        Some(false)
+    } else {
+        None
     }
 }
 
 /// Disabled skill ids recorded in `<home>/skills/disabled.json`.
 pub fn load_global_in(home: &Path) -> BTreeSet<String> {
-    migrate_global_state_in(home);
-    read_set(&global_state_path_in(home))
+    load_global_state_in(home).disabled
 }
 
 /// Disabled skill ids recorded in the GLOBAL scope file.
@@ -117,14 +160,19 @@ pub fn load_global() -> BTreeSet<String> {
 
 /// Disabled skill ids recorded in the PROJECT scope file.
 pub fn load_project(project_dir: &Path) -> BTreeSet<String> {
-    migrate_project_state(project_dir);
-    read_set(&project_state_path(project_dir))
+    load_project_state(project_dir).disabled
 }
 
-/// The union the runtime applies: a skill disabled at EITHER scope is disabled.
+/// The effective disabled set the runtime applies (project overrides global):
+/// starts from global `disabled`, removes any id explicitly listed in project `enabled`,
+/// and adds project `disabled`.
 pub fn load_disabled(project_dir: &Path) -> BTreeSet<String> {
-    let mut set = load_global();
-    set.extend(load_project(project_dir));
+    let mut set = load_global_state().disabled;
+    let project = load_project_state(project_dir);
+    if !project.enabled.is_empty() {
+        set.retain(|id| !is_skill_disabled(&project.enabled, id));
+    }
+    set.extend(project.disabled);
     set
 }
 
@@ -148,7 +196,22 @@ pub fn is_skill_disabled(disabled: &BTreeSet<String>, skill_name: &str) -> bool 
     }
 }
 
+fn remove_skill_id_and_alias(set: &mut BTreeSet<String>, skill_id: &str) {
+    set.remove(skill_id);
+    match skill_id.split_once(':') {
+        Some(("skills", bare)) => {
+            set.remove(bare);
+        }
+        None => {
+            set.remove(&format!("skills:{skill_id}"));
+        }
+        _ => {}
+    }
+}
+
 /// Set (or clear) the disabled flag for `skill_id` at the chosen scope using an explicit config root.
+/// Under project-over-global precedence, enabling a globally-disabled skill at project scope
+/// records it in `enabled` so it overrides the global disable.
 pub fn set_disabled_in(
     home: &Path,
     project_dir: &Path,
@@ -166,27 +229,31 @@ pub fn set_disabled_in(
         migrate_project_state(project_dir);
         project_state_path(project_dir)
     };
-    let mut set = read_set(&path);
-    if disabled {
-        set.insert(skill_id.to_string());
+    let mut state = read_state(&path);
+    if global {
+        if disabled {
+            state.disabled.insert(skill_id.to_string());
+            remove_skill_id_and_alias(&mut state.enabled, skill_id);
+        } else {
+            remove_skill_id_and_alias(&mut state.disabled, skill_id);
+        }
+    } else if disabled {
+        state.disabled.insert(skill_id.to_string());
+        remove_skill_id_and_alias(&mut state.enabled, skill_id);
     } else {
-        set.remove(skill_id);
-        match skill_id.split_once(':') {
-            Some(("skills", bare)) => {
-                set.remove(bare);
-            }
-            None => {
-                set.remove(&format!("skills:{skill_id}"));
-            }
-            _ => {}
+        remove_skill_id_and_alias(&mut state.disabled, skill_id);
+        let global_state = load_global_state_in(home);
+        if is_skill_disabled(&global_state.disabled, skill_id) {
+            state.enabled.insert(skill_id.to_string());
+        } else {
+            remove_skill_id_and_alias(&mut state.enabled, skill_id);
         }
     }
-    write_set(&path, &set)
+    write_state(&path, &state)
 }
 
 /// Set (or clear) the disabled flag for `skill_id` at the chosen scope. Creates the file
-/// (and its parent directory) as needed. When enabling, the id is removed; an empty file
-/// stays behind so the scope remains explicit.
+/// (and its parent directory) as needed.
 pub fn set_disabled(
     project_dir: &Path,
     skill_id: &str,
@@ -196,17 +263,14 @@ pub fn set_disabled(
     set_disabled_in(&config_dir(), project_dir, skill_id, global, disabled)
 }
 
-fn write_set(path: &Path, set: &BTreeSet<String>) -> Result<(), String> {
+fn write_state(path: &Path, state: &SkillScopeState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create {}: {error}", parent.display()))?;
         }
     }
-    let file = StateFile {
-        disabled: set.clone(),
-    };
-    let text = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
     std::fs::write(path, format!("{text}\n"))
         .map_err(|error| format!("write {}: {error}", path.display()))
 }
@@ -231,11 +295,20 @@ mod tests {
         assert!(!load_global().contains("skills:beta"));
         assert!(load_project(project.path()).contains("skills:beta"));
 
-        // Effective set is the union of both scopes.
-        let union = load_disabled(project.path());
-        assert!(union.contains("skills:alpha") && union.contains("skills:beta"));
+        // Effective set follows project-over-global precedence.
+        let effective = load_disabled(project.path());
+        assert!(effective.contains("skills:alpha") && effective.contains("skills:beta"));
 
-        // Enabling at the owning scope removes the id.
+        // Explicitly enabling a globally-disabled skill at project scope overrides global.
+        set_disabled(project.path(), "skills:alpha", false, false).unwrap();
+        assert!(load_global().contains("skills:alpha"));
+        assert!(load_project_state(project.path())
+            .enabled
+            .contains("skills:alpha"));
+        assert!(!load_disabled(project.path()).contains("skills:alpha"));
+        assert!(load_disabled(project.path()).contains("skills:beta"));
+
+        // Enabling at the owning global scope removes the id from global disabled.
         set_disabled(project.path(), "skills:alpha", true, false).unwrap();
         assert!(!load_global().contains("skills:alpha"));
         assert!(load_disabled(project.path()).contains("skills:beta"));

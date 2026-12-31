@@ -156,7 +156,7 @@ struct McpServerEntry {
     #[serde(default, rename = "type")]
     _transport_hint: Option<String>,
     #[serde(default)]
-    disabled: bool,
+    disabled: Option<bool>,
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]
@@ -236,22 +236,23 @@ pub fn resolve_project_mcp_path(project_dir: &Path) -> PathBuf {
     }
 }
 
-/// Load and merge MCP configurations from project and user levels.
-///
 /// Load all configured MCP servers from project and user levels, including disabled servers.
 ///
-/// Disabled status reflects union across scopes (disabled at either scope ⇒ `disabled: true`).
+/// Disabled status follows local-over-global precedence: a project entry (definition or
+/// `{ "disabled": true | false }` marker) overrides the global `disabled` state; otherwise
+/// the global state stands.
 pub fn load_all_mcp_configs(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
     let global_path = global_mcp_path();
     let project_path = resolve_project_mcp_path(project_dir);
-    let mut disabled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for path in [&global_path, &project_path] {
-        for (name, entry) in read_raw_servers(path) {
-            if entry_is_disabled(&entry) {
-                disabled.insert(name);
-            }
-        }
-    }
+    let global_disabled: std::collections::BTreeSet<String> = read_raw_servers(&global_path)
+        .into_iter()
+        .filter(|(_, entry)| entry_is_disabled(entry))
+        .map(|(name, _)| name)
+        .collect();
+    let project_overrides: BTreeMap<String, bool> = read_raw_servers(&project_path)
+        .into_iter()
+        .filter_map(|(name, entry)| entry_disabled_override(&entry).map(|d| (name, d)))
+        .collect();
 
     let user_config = load_config_file(&global_path, McpConfigSource::User)?;
 
@@ -270,9 +271,8 @@ pub fn load_all_mcp_configs(project_dir: &Path) -> Result<Vec<McpServerConfig>> 
     Ok(merged
         .into_values()
         .map(|mut c| {
-            if disabled.contains(&c.name) {
-                c.disabled = true;
-            }
+            let g_dis = global_disabled.contains(&c.name);
+            c.disabled = project_overrides.get(&c.name).copied().unwrap_or(g_dis);
             c
         })
         .collect())
@@ -280,11 +280,10 @@ pub fn load_all_mcp_configs(project_dir: &Path) -> Result<Vec<McpServerConfig>> 
 
 /// Load and merge MCP configurations from project and user levels, filtering out disabled servers.
 ///
-/// Project config (`.mcp.json` in project root) overrides user config
-/// (`JEIKCODE_HOME/mcp.json`) for a server's DEFINITION (command/url) when both
-/// name it. The DISABLED state is a UNION across scopes: a server is disabled when
-/// EITHER scope disables it (GLOBAL = master switch, PROJECT = per-project switch),
-/// matching the unified capability UI ([`crate::control`]).
+/// Project config (`.mcp.json` or `.jeikcode/mcp.json`) overrides user config
+/// (`JEIKCODE_HOME/mcp.json`) for both a server's DEFINITION (command/url) and its
+/// DISABLED state when the project declares the server or a `{ "disabled": true | false }`
+/// override marker; otherwise the global state stands ([`crate::control`]).
 pub fn load_mcp_config(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
     Ok(load_all_mcp_configs(project_dir)?
         .into_iter()
@@ -380,10 +379,11 @@ fn load_config_file(path: &Path, source: McpConfigSource) -> Result<Vec<McpServe
     let mut configs = Vec::new();
 
     for (name, entry) in raw.mcp_servers {
-        // A disabled-only marker (`{ "disabled": true }`) carries no transport: it
-        // exists solely to disable a server defined at the OTHER scope. Skip it here
-        // (load_mcp_config filters disabled out anyway) instead of failing the file.
-        if entry.disabled && entry.command.is_none() && entry.url.is_none() {
+        // A disabled-only or enable-override marker (`{ "disabled": true | false }`)
+        // carries no transport: it exists solely to override a server defined at the
+        // OTHER scope. Skip it here instead of failing parsing or shadowing the
+        // other scope's transport definition.
+        if entry.disabled.is_some() && entry.command.is_none() && entry.url.is_none() {
             continue;
         }
         let config = server_entry_to_config_for_source(&name, entry, source)?;
@@ -414,7 +414,7 @@ fn server_entry_to_config_for_source(
     source: McpConfigSource,
 ) -> Result<McpServerConfig> {
     let trust = entry.trust;
-    let disabled = entry.disabled;
+    let disabled = entry.disabled.unwrap_or(false);
     let transport = if let Some(command) = entry.command {
         McpTransportConfig::Stdio {
             command: expand_tilde(&expand_env_vars(&command)),
@@ -952,9 +952,10 @@ pub struct McpServerState {
     pub global_disabled: bool,
     /// `disabled: true` in the PROJECT file (`<project>/.mcp.json`).
     pub project_disabled: bool,
-    /// The state the runtime applies: disabled when EITHER scope disables it
-    /// (GLOBAL = master switch, PROJECT = per-project switch) — identical to
-    /// [`load_mcp_config`]'s union filter.
+    /// Explicit project-level override (`Some(true)` = disabled, `Some(false)` = enabled,
+    /// `None` = inherit global).
+    pub project_override: Option<bool>,
+    /// The state the runtime applies: project override wins when declared; otherwise global.
     pub effective_disabled: bool,
     /// Short transport description (command line or URL) for the UI.
     pub description: String,
@@ -984,6 +985,16 @@ fn entry_is_disabled(entry: &Value) -> bool {
         .get("disabled")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn entry_disabled_override(entry: &Value) -> Option<bool> {
+    if let Some(disabled) = entry.get("disabled").and_then(Value::as_bool) {
+        Some(disabled)
+    } else if entry_has_transport(entry) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub fn entry_has_transport(entry: &Value) -> bool {
@@ -1037,8 +1048,9 @@ pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
                 return None;
             }
             let global_disabled = g.map(entry_is_disabled).unwrap_or(false);
-            let project_disabled = p.map(entry_is_disabled).unwrap_or(false);
-            let effective_disabled = global_disabled || project_disabled;
+            let project_override = p.and_then(entry_disabled_override);
+            let project_disabled = project_override.unwrap_or(false);
+            let effective_disabled = project_override.unwrap_or(global_disabled);
             let description = p
                 .filter(|v| entry_has_transport(v))
                 .or_else(|| g.filter(|v| entry_has_transport(v)))
@@ -1048,6 +1060,7 @@ pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
                 name,
                 global_disabled,
                 project_disabled,
+                project_override,
                 effective_disabled,
                 description,
             })
@@ -1074,11 +1087,10 @@ fn read_raw_server_entry(path: &Path, server: &str) -> Result<Option<Value>> {
 }
 
 /// Persist a server's `disabled` flag at the GLOBAL (`$JEIKCODE_HOME/mcp.json`) or
-/// PROJECT (`<project>/.mcp.json`) scope. When disabling a server not declared in the
-/// target scope, its definition is copied in from the other scope (a disabled server
-/// needs no transport, but copying the full entry keeps the file self-contained and
-/// lets the user later re-enable it in place). Enabling removes the key, and a
-/// now-empty marker entry is dropped so the file does not accumulate `{}` shells.
+/// PROJECT (`<project>/.mcp.json` / `.jeikcode/mcp.json`) scope using marker-only
+/// overrides when the server is defined at the other scope so deleted definitions are
+/// never resurrected. Under local-over-global precedence, enabling a globally-disabled
+/// server at project scope persists `{ "disabled": false }`.
 pub fn set_mcp_server_disabled(
     project_dir: &Path,
     server: &str,
@@ -1105,41 +1117,43 @@ pub fn set_mcp_server_disabled(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
 
+    let other_entry = read_raw_server_entry(&other, server)?;
+    let global_is_disabled = !global && other_entry.as_ref().is_some_and(entry_is_disabled);
+
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     if !servers.contains_key(server) {
-        if read_raw_server_entry(&other, server)?.is_none() {
+        if other_entry.is_none() {
             return Err(anyhow::anyhow!("MCP server '{server}' is not configured"));
         }
-        if !disabled {
-            // Nothing to clear at this scope: the server is already enabled there
-            // (the definition lives at the other scope, and the disable state is a
-            // UNION, so a scope without an entry can never re-enable it anyway).
+        if disabled {
+            servers.insert(server.to_string(), json!({ "disabled": true }));
+        } else if global_is_disabled {
+            // Project explicitly re-enables a globally-disabled server.
+            servers.insert(server.to_string(), json!({ "disabled": false }));
+        } else {
             return Ok(());
         }
-        // Write a MARKER-ONLY entry rather than copying the definition across
-        // scopes. Copying resurrected servers the user had deliberately deleted
-        // from THIS file: the next toggle re-created the entry, so a "deleted"
-        // server reappeared after restart. A marker is all the union rule needs —
-        // `load_config_file` skips it and the raw scan still sees the disable.
-        servers.insert(server.to_string(), json!({ "disabled": true }));
-    }
-
-    let mut drop_entry = false;
-    {
-        let entry = servers
-            .get_mut(server)
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| anyhow::anyhow!("server '{server}' entry is not an object"))?;
-        if disabled {
-            entry.insert("disabled".to_string(), Value::Bool(true));
-        } else {
-            entry.remove("disabled");
-            // A pure marker we may have created is now meaningless — drop it.
-            drop_entry = entry.get("command").is_none() && entry.get("url").is_none();
+    } else {
+        let mut drop_entry = false;
+        {
+            let entry = servers
+                .get_mut(server)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| anyhow::anyhow!("server '{server}' entry is not an object"))?;
+            if disabled {
+                entry.insert("disabled".to_string(), Value::Bool(true));
+            } else if entry.get("command").is_some() || entry.get("url").is_some() {
+                entry.remove("disabled");
+            } else if global_is_disabled {
+                // Keep a pure marker with `disabled: false` so local enable overrides global disable.
+                entry.insert("disabled".to_string(), Value::Bool(false));
+            } else {
+                drop_entry = true;
+            }
         }
-    }
-    if drop_entry {
-        servers.remove(server);
+        if drop_entry {
+            servers.remove(server);
+        }
     }
 
     root_obj.insert("mcpServers".to_string(), Value::Object(servers));
@@ -1782,26 +1796,31 @@ mod capability_tests {
         // The runtime list drops every disabled server (both scopes are disabled here).
         assert!(load_mcp_config(project.path()).unwrap().is_empty());
 
-        // Enabling at PROJECT scope keeps the (non-marker) entry but clears disabled;
-        // the global scope still disables it, so effective stays disabled.
+        // Enabling at PROJECT scope while GLOBAL is still disabled writes an explicit
+        // `{ "disabled": false }` marker so project overrides global.
         set_mcp_server_disabled(project.path(), "alpha", false, false).unwrap();
         let states = list_mcp_server_states(project.path());
         assert!(!states[0].project_disabled);
-        assert!(states[0].global_disabled && states[0].effective_disabled);
+        assert_eq!(states[0].project_override, Some(false));
+        assert!(states[0].global_disabled);
+        assert!(!states[0].effective_disabled);
+        assert_eq!(load_mcp_config(project.path()).unwrap().len(), 1);
+        let proj_text = std::fs::read_to_string(project.path().join(".mcp.json")).unwrap();
+        assert!(proj_text.contains("\"disabled\": false"), "{proj_text}");
 
-        // Re-enabling globally clears the merge → the server runs again.
+        // Re-enabling globally keeps the server enabled cleanly.
         set_mcp_server_disabled(project.path(), "alpha", true, false).unwrap();
         let states = list_mcp_server_states(project.path());
         assert!(!states[0].effective_disabled);
         assert_eq!(load_mcp_config(project.path()).unwrap().len(), 1);
     }
 
-    /// Enabling at a scope that does not declare the server must be a NO-OP: it
-    /// must neither copy the definition in nor create a marker entry. (The union
-    /// rule means a scope without an entry is already "enabled".)
+    /// Enabling at a scope that matches global (both enabled) must be a NO-OP.
+    /// Enabling at project scope when global disables the server MUST write an
+    /// explicit `{ "disabled": false }` override marker.
     #[test]
     #[serial_test::serial]
-    fn enabling_at_an_undeclared_scope_writes_nothing() {
+    fn enabling_at_an_undeclared_scope_writes_only_when_overriding() {
         let config = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let _home = jeikcode_config::test_util::IsolatedHome::at(config.path());
@@ -1818,11 +1837,22 @@ mod capability_tests {
 
         assert!(
             !project.path().join(".mcp.json").exists(),
-            "no project file may be created when there was nothing to change"
+            "no project file may be created when global is already enabled"
         );
         let states = list_mcp_server_states(project.path());
         assert_eq!(states.len(), 1);
+        assert_eq!(states[0].project_override, None);
         assert!(!states[0].effective_disabled);
+
+        // Disable globally, then enable at project scope directly (no prior marker).
+        set_mcp_server_disabled(project.path(), "alpha", true, true).unwrap();
+        assert!(load_mcp_config(project.path()).unwrap().is_empty());
+        set_mcp_server_disabled(project.path(), "alpha", false, false).unwrap();
+        let states = list_mcp_server_states(project.path());
+        assert!(states[0].global_disabled);
+        assert_eq!(states[0].project_override, Some(false));
+        assert!(!states[0].effective_disabled);
+        assert_eq!(load_mcp_config(project.path()).unwrap().len(), 1);
     }
 
     /// Toggling a server that exists in NEITHER scope stays an error.
@@ -1838,19 +1868,20 @@ mod capability_tests {
         assert!(error.to_string().contains("not configured"), "{error}");
     }
 
-    /// A pure marker entry (`{ "disabled": true }`) written into a scope must not
-    /// fail parsing; it is skipped instead of aborting the whole config load.
+    /// A pure marker entry (`{ "disabled": true }` or `{ "disabled": false }`)
+    /// written into a scope must not fail parsing; it is skipped instead of aborting
+    /// the whole config load.
     #[test]
     fn disabled_only_marker_entry_does_not_break_loading() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".mcp.json"),
-            r#"{ "mcpServers": { "beta": { "disabled": true } } }"#,
+            r#"{ "mcpServers": { "beta": { "disabled": true }, "gamma": { "disabled": false } } }"#,
         )
         .unwrap();
         let configs = load_config_file(&dir.path().join(".mcp.json"), McpConfigSource::Project)
-            .expect("a disabled-only marker must not fail the file");
-        assert!(configs.is_empty(), "marker contributes no enabled server");
+            .expect("a disabled-only or enable-override marker must not fail the file");
+        assert!(configs.is_empty(), "markers contribute no transport server");
     }
 
     #[test]

@@ -221,35 +221,67 @@ impl Tool for McpToolSearch {
             }
         }
         let mut discovered = Vec::new();
+        let mut configured_servers = Vec::new();
         for registry in &self.registries {
+            configured_servers.extend(registry.configured_server_names());
             discovered.extend(registry.list_all_tools_cached().await);
         }
-        if let Some(server) = server {
-            if !discovered.iter().any(|tool| tool.server_name == server) {
-                return tool_error(format!("MCP server '{server}' has no discovered tools."));
+        let mut effective_server = server.map(str::to_string);
+        if let Some(server_name) = effective_server.as_deref() {
+            if !discovered
+                .iter()
+                .any(|tool| tool.server_name == server_name)
+            {
+                return tool_error(format!(
+                    "MCP server '{server_name}' has no discovered tools."
+                ));
             }
-            discovered.retain(|tool| tool.server_name == server);
+            discovered.retain(|tool| tool.server_name == server_name);
         }
         let exact_matches = discovered
             .iter()
-            .filter(|tool| {
-                super::tool::mcp_tool_full_name(&tool.server_name, &tool.tool_name)
-                    .eq_ignore_ascii_case(query)
-                    || tool.tool_name.eq_ignore_ascii_case(query)
-            })
+            .filter(|tool| super::retrieval::matches_exact_tool_query(tool, query))
             .count();
-        if exact_matches == 0 && server.is_none() {
-            return tool_error(
-                "Fuzzy MCP queries require server. Pass an exact tool name or specify a server."
-                    .to_string(),
-            );
-        }
         if exact_matches > 1 {
             return tool_error(format!(
                 "MCP tool name '{query}' is ambiguous across servers. Specify server."
             ));
         }
-        let (selected, candidates) = self.search(discovered, query, server);
+        let mut search_query = query;
+        if exact_matches == 0 {
+            let candidate_servers = if let Some(server_name) = effective_server.as_ref() {
+                vec![server_name.clone()]
+            } else {
+                let mut names = configured_servers;
+                names.extend(discovered.iter().map(|tool| tool.server_name.clone()));
+                names
+            };
+            if let Some((inferred_server, stripped)) =
+                extract_prefixed_query(query, &candidate_servers)
+            {
+                if effective_server.is_none() {
+                    if !discovered
+                        .iter()
+                        .any(|tool| tool.server_name == inferred_server)
+                    {
+                        return tool_error(format!(
+                            "MCP server '{inferred_server}' has no discovered tools."
+                        ));
+                    }
+                    discovered.retain(|tool| tool.server_name == inferred_server);
+                    effective_server = Some(inferred_server);
+                }
+                search_query = stripped;
+            }
+        }
+        if exact_matches == 0 && effective_server.is_none() {
+            return tool_error(
+                "Fuzzy MCP queries require server. Pass an exact tool name or specify a server."
+                    .to_string(),
+            );
+        }
+        let (selected, candidates) =
+            self.search(discovered, search_query, effective_server.as_deref());
         if selected.is_empty() {
             return tool_error(format!("No MCP tools matched '{query}'."));
         }
@@ -491,6 +523,62 @@ pub fn approval_persist_target(tool: &str, args: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(args).ok()?;
     let alias = parsed.get("tool")?.as_str()?;
     alias.starts_with("mcp__").then(|| alias.to_string())
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &input[prefix.len()..])
+}
+
+/// Infer `(server_name, remainder)` when a fuzzy/miss query still carries a
+/// `mcp__{server}__` or `{server}__` prefix (raw or sanitized).
+fn extract_prefixed_query<'a>(
+    query: &'a str,
+    known_servers: &[String],
+) -> Option<(String, &'a str)> {
+    let mut servers = known_servers.to_vec();
+    servers.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    servers.dedup();
+
+    let match_prefix = |server: &str, prefix: &str| -> Option<(String, &'a str)> {
+        let rest = strip_ascii_prefix_ignore_case(query, prefix)?.trim();
+        (!rest.is_empty()).then(|| (server.to_string(), rest))
+    };
+
+    for server in &servers {
+        let prefix = format!("mcp__{server}__");
+        if let Some(hit) = match_prefix(server, &prefix) {
+            return Some(hit);
+        }
+    }
+    for server in &servers {
+        let sanitized = super::tool::sanitize_name_segment(server);
+        if sanitized == *server {
+            continue;
+        }
+        let prefix = format!("mcp__{sanitized}__");
+        if let Some(hit) = match_prefix(server, &prefix) {
+            return Some(hit);
+        }
+    }
+    for server in &servers {
+        let prefix = format!("{server}__");
+        if let Some(hit) = match_prefix(server, &prefix) {
+            return Some(hit);
+        }
+    }
+    for server in &servers {
+        let sanitized = super::tool::sanitize_name_segment(server);
+        if sanitized == *server {
+            continue;
+        }
+        let prefix = format!("{sanitized}__");
+        if let Some(hit) = match_prefix(server, &prefix) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn tool_error(content: String) -> ToolResult {

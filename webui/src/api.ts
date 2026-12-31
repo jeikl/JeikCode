@@ -3909,7 +3909,9 @@ export interface CapabilityItem {
   description: string;
   global_disabled: boolean;
   project_disabled: boolean;
-  /** The state the runtime applies (disabled at EITHER scope). */
+  /** Explicit project override (`true` disabled, `false` enabled, `null` inherits global). */
+  project_override?: boolean | null;
+  /** The state the runtime applies (project override wins over global). */
   effective_disabled: boolean;
   /** MCP only: connection status (connected / connecting / error / disconnected). */
   status?: string;
@@ -4057,6 +4059,7 @@ export interface SkillFileInfo {
   content: string;
   global_disabled: boolean;
   project_disabled: boolean;
+  project_override?: boolean | null;
   effective_disabled: boolean;
 }
 

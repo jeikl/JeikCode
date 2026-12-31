@@ -81,7 +81,7 @@ jeikcode mcp logout github
   - `"session"`: Spawns one isolated process per session with `JEIKCODE_SESSION_ID` injected; must be set explicitly. Best for stateful tools (such as browser automation) whose state must not leak across sessions.
   - Note: All scopes support idle reclamation controlled by `[mcp.session] idle_ttl_secs` in `config.toml` (default `600` seconds; `0` disables it) and start on demand on the first tool call. Initial cold-start discovery wait is controlled by `[mcp.session] initial_connect_wait_secs` (default `20` seconds, customizable up to `300` seconds; values below `20` are enforced to `20`, also editable in WebUI runtime settings). If upgrading from earlier versions (where omitting `scope` in `~/.jeikcode/mcp.json` defaulted to `"project"`), review any workspace-dependent servers there and set `"scope": "project"` explicitly.
 - `maxConcurrentCalls`: Concurrency cap per server, range `1 ~ 64`, default `8`; set `1` for stateful or single-threaded servers.
-- `disabled`: Set `true` to disable a server without deleting it.
+- `disabled`: Set `true` to disable a server without deleting it. Enable/disable precedence is project over global: `{ "disabled": false }` at project scope overrides a global disable, `{ "disabled": true }` overrides a global enable, and omitting it inherits the global state.
 
 ### 1.5 Custom Thesaurus
 
@@ -108,7 +108,7 @@ Run `/mcp reload` after editing.
 | Status | `/mcp` | Lists connection status of MCP servers |
 | Trust | `/mcp trust` | Authorizes workspace MCP config in TUI / CLI |
 
-Skill enablement persists in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json`.
+Skill enablement persists in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json` (using the same project-over-global precedence: the project file may list globally-disabled skill IDs under `enabled` to re-enable them, or list skill IDs under `disabled` to disable them locally).
 
 ---
 

@@ -249,6 +249,164 @@ impl ProjectMcpPool {
             .unwrap_or_else(|| watch::channel(0).1)
     }
 
+    /// Incrementally reconcile one project registry against disk without tearing down
+    /// unaffected healthy transports or clearing unrelated `by_identity` probe caches.
+    pub async fn reconcile_project(
+        &self,
+        project_dir: &Path,
+        invalidate_server: Option<&str>,
+    ) -> Arc<McpRegistry> {
+        if let Some(name) = invalidate_server {
+            super::schema_cache::invalidate_server_probe_cache(name).await;
+        }
+        let project_dir = project_key(project_dir);
+        let existing = {
+            let slots = self.slots.read().await;
+            slots
+                .get(&project_dir)
+                .map(|slot| (slot.registry.clone(), slot.generation.clone()))
+        };
+        let registry = if let Some((registry, generation)) = existing {
+            let _lifecycle = self.lifecycle.lock().await;
+            let configs = super::config::load_mcp_config(&project_dir).unwrap_or_default();
+            let (to_hydrate, changed_any) = registry
+                .reconcile_non_session_configs(configs, Some(&project_dir))
+                .await;
+            if !to_hydrate.is_empty() {
+                spawn_non_session_schema_hydration_for_configs(registry.clone(), to_hydrate, false);
+            }
+            if changed_any {
+                let next = (*generation.borrow()).saturating_add(1);
+                generation.send_replace(next);
+            }
+            registry
+        } else {
+            self.get_or_init(&project_dir).await
+        };
+        super::schema_cache::reconcile_session_mcp_schema(&project_dir).await;
+        let keep_global = self.collect_retained_global_identities().await;
+        super::GlobalMcpPool::global()
+            .reconcile_from_disk_keeping(&keep_global)
+            .await;
+        registry
+    }
+
+    /// Incrementally reconcile `current`, every other cached project registry, and
+    /// `global_slot` in place so a global toggle/edit never restarts unaffected healthy
+    /// MCP servers or wipes their probe cache.
+    pub async fn reconcile_all(
+        &self,
+        current: &Path,
+        invalidate_server: Option<&str>,
+    ) -> Arc<McpRegistry> {
+        if let Some(name) = invalidate_server {
+            super::schema_cache::invalidate_server_probe_cache(name).await;
+        }
+        let current_key = project_key(current);
+        let current_registry = {
+            let existing = {
+                let slots = self.slots.read().await;
+                slots
+                    .get(&current_key)
+                    .map(|slot| (slot.registry.clone(), slot.generation.clone()))
+            };
+            if let Some((registry, generation)) = existing {
+                let _lifecycle = self.lifecycle.lock().await;
+                let configs = super::config::load_mcp_config(&current_key).unwrap_or_default();
+                let (to_hydrate, changed_any) = registry
+                    .reconcile_non_session_configs(configs, Some(&current_key))
+                    .await;
+                if !to_hydrate.is_empty() {
+                    spawn_non_session_schema_hydration_for_configs(
+                        registry.clone(),
+                        to_hydrate,
+                        false,
+                    );
+                }
+                if changed_any {
+                    let next = (*generation.borrow()).saturating_add(1);
+                    generation.send_replace(next);
+                }
+                registry
+            } else {
+                self.get_or_init(&current_key).await
+            }
+        };
+
+        let others: Vec<(PathBuf, Arc<McpRegistry>, watch::Sender<u64>)> = {
+            let slots = self.slots.read().await;
+            slots
+                .iter()
+                .filter(|(key, _)| **key != current_key)
+                .map(|(key, slot)| (key.clone(), slot.registry.clone(), slot.generation.clone()))
+                .collect()
+        };
+        for (dir, registry, generation) in &others {
+            let _lifecycle = self.lifecycle.lock().await;
+            let configs = super::config::load_mcp_config(dir).unwrap_or_default();
+            let (to_hydrate, changed_any) = registry
+                .reconcile_non_session_configs(configs, Some(dir))
+                .await;
+            if !to_hydrate.is_empty() {
+                spawn_non_session_schema_hydration_for_configs(registry.clone(), to_hydrate, false);
+            }
+            if changed_any {
+                let next = (*generation.borrow()).saturating_add(1);
+                generation.send_replace(next);
+            }
+        }
+
+        if let Some(global_reg) = self.global_slot.read().await.clone() {
+            let _global_lifecycle = self.global_lifecycle.lock().await;
+            let covered = self.collect_retained_global_identities_from_slots().await;
+            let uncovered: Vec<_> = super::config::load_global_mcp_config()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|cfg| cfg.scope != super::config::McpScope::Session)
+                .filter(|cfg| covered.get(&cfg.name) != Some(&cfg.spawn_identity()))
+                .collect();
+            let (to_hydrate, _) = global_reg
+                .reconcile_non_session_configs(uncovered, None)
+                .await;
+            if !to_hydrate.is_empty() {
+                spawn_non_session_schema_hydration_for_configs(global_reg, to_hydrate, false);
+            }
+        }
+
+        super::schema_cache::reconcile_session_mcp_schema(&current_key).await;
+        for (dir, _, _) in &others {
+            super::schema_cache::reconcile_session_mcp_schema(dir).await;
+        }
+        super::schema_cache::reconcile_global_session_mcp_schema().await;
+
+        let keep_global = self.collect_retained_global_identities().await;
+        super::GlobalMcpPool::global()
+            .reconcile_from_disk_keeping(&keep_global)
+            .await;
+        current_registry
+    }
+
+    async fn collect_retained_global_identities_from_slots(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let slots = self.slots.read().await;
+        for slot in slots.values() {
+            for (name, id) in slot.registry.retained_global_identities() {
+                out.entry(name).or_insert(id);
+            }
+        }
+        out
+    }
+
+    async fn collect_retained_global_identities(&self) -> HashMap<String, String> {
+        let mut out = self.collect_retained_global_identities_from_slots().await;
+        if let Some(global_reg) = self.global_slot.read().await.clone() {
+            for (name, id) in global_reg.retained_global_identities() {
+                out.entry(name).or_insert(id);
+            }
+        }
+        out
+    }
+
     /// Tear down the current registry for `project_dir` and build a fresh one.
     pub async fn reload_full(&self, project_dir: &Path) -> Arc<McpRegistry> {
         super::GlobalMcpPool::global().reconcile_from_disk().await;
@@ -526,6 +684,14 @@ async fn shutdown_distinct(stale: Option<ProjectMcpSlot>, current: &Arc<McpRegis
 
 fn spawn_non_session_schema_hydration(registry: Arc<McpRegistry>, force_refresh: bool) {
     let configs = registry.pending_configs_snapshot();
+    spawn_non_session_schema_hydration_for_configs(registry, configs, force_refresh);
+}
+
+fn spawn_non_session_schema_hydration_for_configs(
+    registry: Arc<McpRegistry>,
+    configs: Vec<super::config::McpServerConfig>,
+    force_refresh: bool,
+) {
     if configs.is_empty() {
         registry.mark_initial_connections_done();
         return;
@@ -700,5 +866,28 @@ mod tests {
             .find_cached_server_snapshot(Some(project.path()), "docs", "other-identity")
             .await;
         assert!(miss.is_none(), "mismatched identity must not reuse");
+    }
+
+    #[tokio::test]
+    async fn reconcile_all_preserves_existing_registries_across_projects() {
+        let pool = Arc::new(ProjectMcpPool::new());
+        let first_project = tempfile::tempdir().unwrap();
+        let second_project = tempfile::tempdir().unwrap();
+        let first_before = pool.registry(first_project.path()).await;
+        let second_before = pool.registry(second_project.path()).await;
+
+        let current = pool.reconcile_all(first_project.path(), None).await;
+        let second_after = pool
+            .cached_registry(second_project.path())
+            .await
+            .expect("other project slot must stay cached");
+        assert!(
+            Arc::ptr_eq(&first_before, &current),
+            "reconcile_all must update current registry in place"
+        );
+        assert!(
+            Arc::ptr_eq(&second_before, &second_after),
+            "reconcile_all must not evict or rebuild unrelated project registries"
+        );
     }
 }

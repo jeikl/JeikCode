@@ -81,7 +81,7 @@ jeikcode mcp logout github
   - `"session"`：每会话独立进程并注入 `JEIKCODE_SESSION_ID`，必须显式声明。适合浏览器自动化等有状态、不能跨会话串状态的 MCP 服务。
   - 提示：各作用域均支持闲置自动回收（由 `config.toml` 的 `[mcp.session] idle_ttl_secs` 统一控制，默认 `600` 秒，`0` 禁用），并在首次实际调用工具时按需启动；首次冷启动发现等待上限由 `[mcp.session] initial_connect_wait_secs` 控制（默认 `20` 秒，支持调大至 `300` 秒，低于 `20` 秒的值会被强制抬升到 `20` 秒，可在 WebUI 运行时设置中同步修改）。若从旧版升级（旧版全局配置省略 `scope` 时默认为 `"project"`），请检查 `~/.jeikcode/mcp.json` 中依赖工作目录的服务并显式补充 `"scope": "project"`。
 - `maxConcurrentCalls`：单服务并发上限，范围 `1 ~ 64`，默认 `8`；有状态或单线程服务设为 `1`。
-- `disabled`：设为 `true` 临时停用该服务。
+- `disabled`：设为 `true` 临时停用该服务。启停优先级遵循「项目级优先于全局级」：项目配置声明 `{ "disabled": false }` 可覆盖全局禁用，声明 `{ "disabled": true }` 可覆盖全局启用；项目级未声明时继承全局状态。
 
 ### 1.5 自定义词表
 
@@ -108,7 +108,7 @@ MCP 工具发现复用代码图谱的词表配置。可在以下目录添加 `.t
 | 查看 | `/mcp` | 查看各 MCP 服务连接状态 |
 | 授权 | `/mcp trust` | 在 TUI / CLI 中信任工作区 MCP 配置 |
 
-Skills 启停状态保存于 `~/.jeikcode/skills/disabled.json` 与 `.jeikcode/skills/disabled.json`。
+Skills 启停状态保存于 `~/.jeikcode/skills/disabled.json` 与 `.jeikcode/skills/disabled.json`（同样遵循项目级优先于全局级：项目文件可在 `enabled` 列表中显式开启全局禁用的技能，在 `disabled` 列表中显式禁用全局启用的技能）。
 
 ---
 

@@ -57,7 +57,8 @@ pub use registry::{project_trust_key, McpConnectEvent, McpRegistry};
 pub use schema_cache::{
     cached_global_session_mcp_schema, cached_global_session_mcp_schema_status,
     cached_session_mcp_schema, ensure_global_session_mcp_schema, ensure_non_session_mcp_schema,
-    ensure_session_mcp_schema, invalidate_global_session_mcp_schema,
+    ensure_session_mcp_schema, invalidate_global_session_mcp_schema, invalidate_server_probe_cache,
+    reconcile_global_session_mcp_schema, reconcile_session_mcp_schema,
     refresh_global_session_mcp_schema, refresh_non_session_mcp_schema, refresh_session_mcp_schema,
     SessionMcpSchemaSnapshot,
 };

@@ -40,6 +40,20 @@ pub struct ToolSearchIndex {
     thesaurus: DynamicThesaurus,
 }
 
+pub(crate) fn matches_exact_tool_query(tool: &McpToolInfo, query: &str) -> bool {
+    let normalized_query = query.trim();
+    if normalized_query.is_empty() {
+        return false;
+    }
+    let alias = mcp_tool_full_name(&tool.server_name, &tool.tool_name);
+    alias.eq_ignore_ascii_case(normalized_query)
+        || tool.tool_name.eq_ignore_ascii_case(normalized_query)
+        || format!("mcp__{}__{}", tool.server_name, tool.tool_name)
+            .eq_ignore_ascii_case(normalized_query)
+        || format!("{}__{}", tool.server_name, tool.tool_name)
+            .eq_ignore_ascii_case(normalized_query)
+}
+
 impl ToolSearchIndex {
     pub fn build(tools: Vec<McpToolInfo>) -> Self {
         Self::build_with_thesaurus(tools, default_thesaurus(None))
@@ -58,12 +72,7 @@ impl ToolSearchIndex {
             .map(|tool| {
                 let parameter_text = schema_search_text(&tool.input_schema);
                 let fields = [
-                    tokenize(&format!(
-                        "{} {} {}",
-                        mcp_tool_full_name(&tool.server_name, &tool.tool_name),
-                        tool.server_name,
-                        tool.tool_name
-                    )),
+                    tokenize(&tool.tool_name),
                     tokenize(&tool.server_name),
                     tokenize(&tool.description),
                     tokenize(&parameter_text),
@@ -112,14 +121,7 @@ impl ToolSearchIndex {
         }
         let normalized_query = query.trim();
         if let Some(exact) = self.documents.iter().find(|document| {
-            let alias = mcp_tool_full_name(&document.tool.server_name, &document.tool.tool_name);
-            alias.eq_ignore_ascii_case(normalized_query)
-                || document
-                    .tool
-                    .tool_name
-                    .eq_ignore_ascii_case(normalized_query)
-                || format!("{}__{}", document.tool.server_name, document.tool.tool_name)
-                    .eq_ignore_ascii_case(normalized_query)
+            matches_exact_tool_query(&document.tool, normalized_query)
                 || (!normalized_query.is_empty()
                     && document
                         .tool
@@ -383,6 +385,35 @@ mod tests {
         let hits = index.search("mcp__rea__analyze_function", 3);
         assert_eq!(hits[0].tool.tool_name, "analyze_function");
         assert_eq!(hits[0].score, 10_000.0);
+    }
+
+    #[test]
+    fn synthetic_mcp_prefix_does_not_match_unrelated_tools() {
+        let index = ToolSearchIndex::build(vec![
+            tool(
+                "rea",
+                "analyze_function",
+                "Analyze a native function",
+                json!({}),
+            ),
+            tool(
+                "rea",
+                "procedure_info",
+                "Inspect procedure metadata",
+                json!({}),
+            ),
+        ]);
+        assert!(index
+            .search("mcp__other__totally_nonexistent", 3)
+            .is_empty());
+
+        let full = index.search("mcp__rea__analyze_function", 3);
+        assert_eq!(full[0].tool.tool_name, "analyze_function");
+        assert_eq!(full[0].score, 10_000.0);
+
+        let half = index.search("rea__analyze_function", 3);
+        assert_eq!(half[0].tool.tool_name, "analyze_function");
+        assert_eq!(half[0].score, 10_000.0);
     }
 
     #[test]

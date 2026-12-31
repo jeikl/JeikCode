@@ -3,8 +3,8 @@
 
 use crate::{
     build_global_mcp_status, build_mcp_status_for, expand_tilde_path, publish_global,
-    reload_mcp_and_live_runtime, reload_skills_and_live_runtime, resolve_capability_project,
-    skills_project_scope_shared, AppState, GlobalWireEvent,
+    reload_skills_and_live_runtime, resolve_capability_project, skills_project_scope_shared,
+    AppState, GlobalWireEvent,
 };
 use axum::{
     extract::{Query, State},
@@ -19,8 +19,9 @@ use jeikcode_capabilities::mcp::{
 use jeikcode_capabilities::pathnorm::to_display;
 use jeikcode_capabilities::skills::controls::{
     global_state_path_in, is_skill_disabled, load_global as load_global_disabled_skills,
-    load_global_in as load_global_disabled_skills_in, load_project as load_project_disabled_skills,
-    migrate_global_state_in, migrate_project_state, project_state_path,
+    load_global_state_in as load_global_skill_state_in,
+    load_project_state as load_project_skill_state, migrate_global_state_in, migrate_project_state,
+    project_state_path, read_enabled_ids, skill_project_override, SkillScopeState,
 };
 use jeikcode_capabilities::skills::{collect_skill_md_entries, SkillRegistry};
 use jeikcode_coding::custom_prompts::{
@@ -757,7 +758,7 @@ pub(crate) async fn put_mcp_config(
         return internal_error(e).into_response();
     }
 
-    let _ = reload_mcp_and_live_runtime(&state, true, project_dir.clone()).await;
+    let _ = crate::reconcile_mcp_change(&state, scope == "global", project_dir.clone(), None).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -782,6 +783,7 @@ pub(crate) struct SkillFileInfoDto {
     content: String,
     global_disabled: bool,
     project_disabled: bool,
+    project_override: Option<bool>,
     effective_disabled: bool,
 }
 
@@ -968,10 +970,12 @@ fn build_skills_config_response(
     let exists = state_path.is_file();
     let stamp = compute_skills_stamp(scope, project_dir);
 
-    let global_disabled_set = load_global_disabled_skills_in(&home);
-    let project_disabled_set = project_dir
-        .map(load_project_disabled_skills)
+    let global_skill_state = load_global_skill_state_in(&home);
+    let project_skill_state = project_dir
+        .map(load_project_skill_state)
         .unwrap_or_default();
+    let global_disabled_set = &global_skill_state.disabled;
+    let project_disabled_set = &project_skill_state.disabled;
     let (raw_json, disabled) = if defaults {
         ("{\n  \"disabled\": []\n}\n".to_string(), Vec::new())
     } else {
@@ -983,9 +987,9 @@ fn build_skills_config_response(
             "{\n  \"disabled\": []\n}\n".to_string()
         };
         let active_set = if scope == "workspace" {
-            &project_disabled_set
+            project_disabled_set
         } else {
-            &global_disabled_set
+            global_disabled_set
         };
         (raw, active_set.iter().cloned().collect())
     };
@@ -1013,8 +1017,13 @@ fn build_skills_config_response(
                 .unwrap_or_else(|| s.name.clone());
             let raw_content =
                 std::fs::read_to_string(&s.source_path).unwrap_or_else(|_| s.content.clone());
-            let g_dis = is_skill_disabled(&global_disabled_set, &s.name);
-            let p_dis = project_dir.is_some() && is_skill_disabled(&project_disabled_set, &s.name);
+            let g_dis = is_skill_disabled(global_disabled_set, &s.name);
+            let p_override = project_dir
+                .is_some()
+                .then(|| skill_project_override(&project_skill_state, &s.name))
+                .flatten();
+            let p_dis = p_override.unwrap_or(false);
+            let eff_dis = p_override.unwrap_or(g_dis);
             SkillFileInfoDto {
                 id: s.name.clone(),
                 name: bare_name,
@@ -1026,7 +1035,8 @@ fn build_skills_config_response(
                 content: raw_content,
                 global_disabled: g_dis,
                 project_disabled: p_dis,
-                effective_disabled: g_dis || p_dis,
+                project_override: p_override,
+                effective_disabled: eff_dis,
             }
         })
         .collect();
@@ -1119,7 +1129,11 @@ pub(crate) async fn put_skills_config(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let payload = serde_json::json!({ "disabled": clean });
+        let enabled = read_enabled_ids(&state_path);
+        let payload = SkillScopeState {
+            disabled: clean,
+            enabled,
+        };
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => format!("{s}\n"),
             Err(e) => {

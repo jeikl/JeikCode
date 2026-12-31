@@ -216,13 +216,24 @@ impl GlobalMcpPool {
     /// Reconcile cached global clients against `$JEIKCODE_HOME/mcp.json`:
     /// evicts and shuts down any server whose config changed, disabled, or disappeared.
     pub async fn reconcile_from_disk(&self) {
-        let active: HashMap<String, String> = super::config::load_enabled_global_scope_configs()
-            .into_iter()
-            .map(|c| {
-                let id = c.spawn_identity();
-                (c.name, id)
-            })
-            .collect();
+        self.reconcile_from_disk_keeping(&HashMap::new()).await;
+    }
+
+    /// Reconcile cached global clients against `$JEIKCODE_HOME/mcp.json` while keeping
+    /// any `scope=global` `(name, spawn_identity)` still retained by a cached project
+    /// (for example via a project-level `{ "disabled": false }` override).
+    pub async fn reconcile_from_disk_keeping(&self, keep: &HashMap<String, String>) {
+        let mut active: HashMap<String, String> =
+            super::config::load_enabled_global_scope_configs()
+                .into_iter()
+                .map(|c| {
+                    let id = c.spawn_identity();
+                    (c.name, id)
+                })
+                .collect();
+        for (name, id) in keep {
+            active.entry(name.clone()).or_insert_with(|| id.clone());
+        }
         let _lifecycle = self.lifecycle.lock().await;
         let stale: Vec<Arc<dyn McpClient>> = {
             let mut clients = self.clients.write().await;
