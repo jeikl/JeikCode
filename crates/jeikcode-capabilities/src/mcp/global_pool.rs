@@ -250,8 +250,12 @@ impl GlobalMcpPool {
                 .filter_map(|k| clients.remove(&k).map(|e| e.client))
                 .collect()
         };
-        for client in stale {
-            client.shutdown().await;
+        if !stale.is_empty() {
+            tokio::spawn(async move {
+                for client in stale {
+                    client.shutdown().await;
+                }
+            });
         }
     }
 

@@ -1428,10 +1428,11 @@ impl McpRegistry {
     /// tool caches untouched. Only removed, newly blocked, or identity-changed servers are
     /// dropped, and only added / identity-changed / unhydrated servers are returned for
     /// background schema hydration.
-    pub(crate) async fn reconcile_non_session_configs(
+    pub(crate) async fn reconcile_non_session_configs_with_options(
         &self,
         configs: Vec<McpServerConfig>,
         trust_dir: Option<&std::path::Path>,
+        retry_failed: bool,
     ) -> (Vec<McpServerConfig>, bool) {
         let configs: Vec<_> = configs
             .into_iter()
@@ -1496,15 +1497,26 @@ impl McpRegistry {
                     && !cached_tools.contains(*name)
                     && !matches!(
                         overrides_snapshot.get(*name),
-                        Some(
-                            ServerStatus::Connected
-                                | ServerStatus::Failed(_)
-                                | ServerStatus::BlockedUntrusted
-                        )
+                        Some(ServerStatus::Connected | ServerStatus::BlockedUntrusted)
                     )
+                    && (retry_failed
+                        || !matches!(overrides_snapshot.get(*name), Some(ServerStatus::Failed(_))))
             })
             .cloned()
             .collect();
+        if retry_failed && !unhydrated.is_empty() {
+            let mut failed = self.failed_servers.write().await;
+            let mut overrides = self
+                .status_overrides
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for name in &unhydrated {
+                if matches!(overrides.get(name), Some(ServerStatus::Failed(_))) {
+                    overrides.remove(name);
+                    failed.remove(name);
+                }
+            }
+        }
 
         let mut to_recycle: Vec<String> = removed.iter().chain(changed.iter()).cloned().collect();
         to_recycle.sort();
@@ -1602,8 +1614,11 @@ impl McpRegistry {
         };
         if let Some(client) = client {
             // Borrowed `scope=global` singletons are owned by `GlobalMcpPool`.
+            // Tear down private child processes asynchronously so toggles return immediately.
             if !borrowed_global {
-                client.shutdown().await;
+                tokio::spawn(async move {
+                    client.shutdown().await;
+                });
             }
         }
         self.tool_cache.write().await.remove(name);

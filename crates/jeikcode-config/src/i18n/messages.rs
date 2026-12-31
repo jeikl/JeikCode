@@ -1415,6 +1415,8 @@ pub enum Msg<'a> {
     CtxProvider,
     CtxCtxName,
     CtxLabelSystemPrompt,
+    CtxLabelSkillsPrompt,
+    CtxLabelMcpPrompt,
     CtxLabelToolDefs,
     CtxLabelColdZone,
     CtxLabelMessages,

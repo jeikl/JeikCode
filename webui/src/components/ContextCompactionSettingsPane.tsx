@@ -1460,7 +1460,6 @@ export function ContextCompactionSettingsPane({
             <div class="ds-setting-row">
               <div class="ds-setting-info">
                 <span class="ds-setting-title">{t('settings.mmSingleMaxImagesTitle')}</span>
-                <span class="ds-setting-desc">{t('settings.mmSingleMaxImagesDesc')}</span>
               </div>
               <div class="ds-setting-control">
                 <MultimodalPresetControl

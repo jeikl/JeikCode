@@ -3925,6 +3925,14 @@ export interface CapabilityItem {
   error?: string;
   /** Skills only: the folder that owns the skill (for "reveal in explorer"). */
   dir?: string;
+  /** Skills only: absolute path to SKILL.md (for opening in right-side PreviewPanel). */
+  skill_file?: string;
+  /** Owning configuration scope (`global`, `workspace`, or `plugin`). */
+  source_scope?: 'global' | 'workspace' | 'plugin';
+  /** False for read-only installed plugin skills. */
+  editable?: boolean;
+  /** Added/updated epoch-ms timestamp used for newest-first sorting. */
+  updated_at?: number;
   /** Skills only: the project-scope state file IS the global one (home project).
    *  Both toggles would edit one file, so the project toggle is hidden. */
   project_scope_shared?: boolean;
@@ -3991,6 +3999,7 @@ export interface McpServerConfigEntry {
   scope?: 'project' | 'session' | 'global';
   timeout_ms?: number;
   description?: string;
+  addedAt?: number;
   extra?: Record<string, unknown>;
 }
 
@@ -4065,6 +4074,7 @@ export interface SkillFileInfo {
   project_disabled: boolean;
   project_override?: boolean | null;
   effective_disabled: boolean;
+  updated_at?: number;
 }
 
 export interface SkillsConfigResponse {
@@ -4076,6 +4086,7 @@ export interface SkillsConfigResponse {
   exists: boolean;
   raw_json: string;
   disabled: string[];
+  enabled?: string[];
   skills: SkillFileInfo[];
 }
 
@@ -4105,7 +4116,7 @@ export async function getSkillsConfig(
 
 export async function saveSkillsConfig(
   scope: SettingsConfigScope,
-  payload: { raw_json?: string; disabled?: string[] },
+  payload: { raw_json?: string; disabled?: string[]; enabled?: string[] },
   workingDir?: string,
 ): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
   const resp = await apiFetch('/api/skills/config', {
@@ -4138,6 +4149,26 @@ export async function saveSkillMarkdown(
   if (!resp.ok) throw new Error(data?.error || `save skill file failed: ${resp.status}`);
   invalidateCapabilitiesCache();
   return data;
+}
+
+export async function deleteMcpServer(
+  name: string,
+  opts?: { global?: boolean; workingDir?: string },
+): Promise<{ ok: boolean; error?: string; removed?: boolean }> {
+  const params = new URLSearchParams();
+  if (typeof opts?.global === 'boolean') params.set('global', String(opts.global));
+  if (opts?.workingDir) params.set('project_dir', stripExtendedPathPrefix(opts.workingDir));
+  const qs = params.toString();
+  const resp = await apiFetch(`/api/mcp/${encodeURIComponent(name)}${qs ? `?${qs}` : ''}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    throw new Error(data?.error || `delete mcp server failed: ${resp.status}`);
+  }
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true, removed: true };
 }
 
 export async function deleteSkillFile(

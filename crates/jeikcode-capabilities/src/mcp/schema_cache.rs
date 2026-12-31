@@ -82,6 +82,112 @@ pub async fn cached_global_session_mcp_schema() -> Option<SessionMcpSchemaSnapsh
     complete.then_some(snapshot)
 }
 
+/// Zero-spawn read-only lookup of cached discovered tool aliases for one
+/// `(name, spawn_identity)` server entry.
+pub async fn cached_probe_tool_aliases(name: &str, spawn_identity: &str) -> Vec<String> {
+    let key = (name.to_string(), spawn_identity.to_string());
+    let mut aliases: Vec<String> = cache()
+        .by_identity
+        .read()
+        .await
+        .get(&key)
+        .map(|entry| {
+            entry
+                .tools
+                .iter()
+                .map(|tool| super::tool::mcp_tool_full_name(&tool.server_name, &tool.tool_name))
+                .collect()
+        })
+        .unwrap_or_default();
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
+/// 返回项目 `scope = "session"` 当前可复用的快照以及是否已覆盖全部允许的会话服务。
+/// 命中的 `(name, spawn_identity)` 直接 0ms 拼装并同步 `by_project` 与 `SessionMcpPool`。
+pub async fn cached_session_mcp_schema_status(
+    project_dir: &Path,
+) -> (SessionMcpSchemaSnapshot, bool) {
+    let key = project_key(project_dir);
+    let configs = match load_mcp_config(project_dir) {
+        Ok(_) => allowed_session_configs(project_dir),
+        Err(_) => {
+            if let Some(snapshot) = cache().by_project.read().await.get(&key).cloned() {
+                return (snapshot, true);
+            }
+            return (SessionMcpSchemaSnapshot::default(), true);
+        }
+    };
+    if configs.is_empty() {
+        let snapshot = SessionMcpSchemaSnapshot::default();
+        cache()
+            .by_project
+            .write()
+            .await
+            .insert(key.clone(), snapshot.clone());
+        super::session_pool::SessionMcpPool::global()
+            .hydrate_project(&key, &snapshot)
+            .await;
+        return (snapshot, true);
+    }
+    let by_identity = cache().by_identity.read().await;
+    let mut entries = Vec::with_capacity(configs.len());
+    let mut missing = 0usize;
+    for config in &configs {
+        let id_key = (config.name.clone(), config.spawn_identity());
+        if let Some(entry) = by_identity.get(&id_key) {
+            entries.push((config.clone(), entry.clone()));
+        } else {
+            missing += 1;
+            entries.push((
+                config.clone(),
+                CachedServerProbe {
+                    tools: Vec::new(),
+                    instructions: None,
+                    status: ServerStatus::Connecting,
+                },
+            ));
+        }
+    }
+    drop(by_identity);
+    let complete = missing == 0;
+    let snapshot = assemble_session_snapshot(entries);
+    cache()
+        .by_project
+        .write()
+        .await
+        .insert(key.clone(), snapshot.clone());
+    super::session_pool::SessionMcpPool::global()
+        .hydrate_project(&key, &snapshot)
+        .await;
+    (snapshot, complete)
+}
+
+/// Non-blocking project `scope=session` reconciliation: immediately projects all
+/// `by_identity` cache hits and spawns background probing only when servers are missing
+/// (or when `retry_failed` is requested).
+pub async fn reconcile_session_mcp_schema_nonblocking(project_dir: &Path, retry_failed: bool) {
+    let (_snapshot, complete) = cached_session_mcp_schema_status(project_dir).await;
+    if !complete || retry_failed {
+        let dir = project_dir.to_path_buf();
+        tokio::spawn(async move {
+            let _ = reconcile_session_mcp_schema(&dir).await;
+        });
+    }
+}
+
+/// Non-blocking global `scope=session` reconciliation: immediately updates `global_session`
+/// from `by_identity` hits and probes missing entries in the background.
+pub async fn reconcile_global_session_mcp_schema_nonblocking() {
+    let (_snapshot, complete) = cached_global_session_mcp_schema_status().await;
+    if !complete {
+        tokio::spawn(async {
+            let _ = reconcile_global_session_mcp_schema().await;
+        });
+    }
+}
+
 /// 返回纯全局 `scope = "session"` 当前可复用的快照以及是否已覆盖全部已配置服务。
 /// 未命中 `global_session` 时按 `(name, spawn_identity)` 从 `by_identity` 零进程开销拼装。
 pub async fn cached_global_session_mcp_schema_status() -> (SessionMcpSchemaSnapshot, bool) {

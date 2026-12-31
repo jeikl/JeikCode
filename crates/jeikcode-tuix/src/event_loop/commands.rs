@@ -3004,7 +3004,9 @@ fn execute_slash_command_impl(
                     // Every MCP mutation converges here. CodingRuntime owns the
                     // model-facing catalog, including the empty-config case where
                     // all previously mounted MCP tools must be removed.
-                    if let Err(error) = super::request_capability_reload(ctx) {
+                    if let Err(error) =
+                        super::request_capability_reload_with_options(ctx, true, true)
+                    {
                         renderer.render(UiLine::Error(error));
                         renderer.flush();
                         return Ok(());
@@ -4682,13 +4684,16 @@ fn format_context_report(
     // against input tokens but jeikcode tracks separately). Clamp used to
     // window so a single oversized tool_defs doesn't drive "free" negative.
     let sys = snap.system_tokens;
+    let skills = snap.skills_tokens;
+    let mcp = snap.mcp_tokens;
     let tools = snap.tool_defs_tokens;
     let cold = snap.cold_zone_tokens;
-    // Sent = everything sent minus the system message (ctx's own accounting).
-    // Cold zone is injected as a System message inside `sent`, so we avoid
-    // double-counting: subtract cold from sent for the "messages" bucket.
+    // Sent = everything sent minus fixed prefix & tool defs (ctx's own accounting).
+    // Cold zone is injected inside `sent`, so subtract cold from sent for "messages".
     let messages = snap.sent_tokens.saturating_sub(cold);
     let total_used = sys
+        .saturating_add(skills)
+        .saturating_add(mcp)
         .saturating_add(tools)
         .saturating_add(cold)
         .saturating_add(messages);
@@ -4704,15 +4709,23 @@ fn format_context_report(
         (tokens as u128 * BAR_WIDTH as u128 / window as u128) as usize
     };
     let sys_cells = cells(sys);
+    let skills_cells = cells(skills);
+    let mcp_cells = cells(mcp);
     let tools_cells = cells(tools);
     let cold_cells = cells(cold);
     let msg_cells = cells(messages);
     // Guard: cell sum shouldn't exceed BAR_WIDTH (rounding can give +1).
-    let used_cells = sys_cells + tools_cells + cold_cells + msg_cells;
+    let used_cells = sys_cells + skills_cells + mcp_cells + tools_cells + cold_cells + msg_cells;
     let free_cells = BAR_WIDTH.saturating_sub(used_cells.min(BAR_WIDTH));
 
     let mut bar = String::with_capacity(BAR_WIDTH * 3);
     bar.push_str(&"▒".repeat(sys_cells)); // system prompt
+    if skills_cells > 0 {
+        bar.push_str(&"▪".repeat(skills_cells)); // skills prompt
+    }
+    if mcp_cells > 0 {
+        bar.push_str(&"▫".repeat(mcp_cells)); // MCP prompt
+    }
     bar.push_str(&"▓".repeat(tools_cells)); // tool defs
     bar.push_str(&"░".repeat(cold_cells)); // cold zone
     bar.push_str(&"█".repeat(msg_cells)); // messages
@@ -4732,14 +4745,22 @@ fn format_context_report(
     // in the current locale so the `:` column aligns regardless of
     // whether the active translation uses ASCII or CJK glyphs (CJK
     // chars are 2 cells; char-count padding would mis-align).
-    let l_sys = t(Msg::CtxLabelSystemPrompt).into_owned();
-    let l_tools = t(Msg::CtxLabelToolDefs).into_owned();
-    let l_cold = t(Msg::CtxLabelColdZone).into_owned();
-    let l_msgs = t(Msg::CtxLabelMessages).into_owned();
-    let l_free = t(Msg::CtxLabelFree).into_owned();
-    let max_label = [&l_sys, &l_tools, &l_cold, &l_msgs, &l_free]
+    let mut rows: Vec<(&str, String, usize)> =
+        vec![("▒", t(Msg::CtxLabelSystemPrompt).into_owned(), sys)];
+    if skills > 0 {
+        rows.push(("▪", t(Msg::CtxLabelSkillsPrompt).into_owned(), skills));
+    }
+    if mcp > 0 {
+        rows.push(("▫", t(Msg::CtxLabelMcpPrompt).into_owned(), mcp));
+    }
+    rows.push(("▓", t(Msg::CtxLabelToolDefs).into_owned(), tools));
+    rows.push(("░", t(Msg::CtxLabelColdZone).into_owned(), cold));
+    rows.push(("█", t(Msg::CtxLabelMessages).into_owned(), messages));
+    rows.push(("·", t(Msg::CtxLabelFree).into_owned(), free));
+
+    let max_label = rows
         .iter()
-        .map(|s| unicode_width::UnicodeWidthStr::width(s.as_str()))
+        .map(|(_, label, _)| unicode_width::UnicodeWidthStr::width(label.as_str()))
         .max()
         .unwrap_or(0);
     let pad_label = |label: &str| -> String {
@@ -4753,6 +4774,16 @@ fn format_context_report(
         snap.ctx_name.as_str()
     };
 
+    let mut legend = String::new();
+    for (glyph, label, tok) in &rows {
+        legend.push_str(&format!(
+            "  {glyph} {padded} : {val:>7}  ({percent})\n",
+            padded = pad_label(label),
+            val = k(*tok),
+            percent = pct(*tok),
+        ));
+    }
+
     let mut out = format!(
         "  {header}\n  \
          \n  \
@@ -4760,12 +4791,8 @@ fn format_context_report(
          {used}/{window} {tokens} ({used_pct})\n  \
          \n  \
          {provider}: {model}  ·  {ctx_label}: {ctx_name}\n  \
-         \n  \
-         ▒ {l_sys} : {sys_s:>7}  ({sys_p})\n  \
-         ▓ {l_tools} : {tools_s:>7}  ({tools_p})\n  \
-         ░ {l_cold} : {cold_s:>7}  ({cold_p})\n  \
-         █ {l_msgs} : {msgs_s:>7}  ({msgs_p})\n  \
-         · {l_free} : {free_s:>7}  ({free_p})\n  \
+         \n\
+         {legend}  \
          \n  \
          {msg_count}\n",
         header = t(Msg::CtxUsageHeader),
@@ -4778,21 +4805,7 @@ fn format_context_report(
         ctx_label = t(Msg::CtxCtxName),
         model = model_name,
         ctx_name = ctx_name,
-        l_sys = pad_label(&l_sys),
-        l_tools = pad_label(&l_tools),
-        l_cold = pad_label(&l_cold),
-        l_msgs = pad_label(&l_msgs),
-        l_free = pad_label(&l_free),
-        sys_s = k(sys),
-        sys_p = pct(sys),
-        tools_s = k(tools),
-        tools_p = pct(tools),
-        cold_s = k(cold),
-        cold_p = pct(cold),
-        msgs_s = k(messages),
-        msgs_p = pct(messages),
-        free_s = k(free),
-        free_p = pct(free),
+        legend = legend,
         msg_count = t(Msg::CtxMessagesInWindow {
             n: snap.total_messages
         }),
@@ -6906,6 +6919,7 @@ mod tests {
             ctx_window: 0,
             ctx_name: String::new(),
             system_prompt: String::new(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "test-model", false);
         assert!(out.contains("waiting for first complete turn"));
@@ -6925,6 +6939,7 @@ mod tests {
             ctx_window: 128_000,
             ctx_name: "default".into(),
             system_prompt: String::new(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "claude-opus-4-7", false);
 
@@ -6967,6 +6982,7 @@ mod tests {
             ctx_window: 100_000,
             ctx_name: "default".into(),
             system_prompt: String::new(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "m", false);
         // Messages bucket should be 10K - 3K = 7K, not 10K.
@@ -6997,6 +7013,7 @@ mod tests {
             ctx_window: 120_000,
             ctx_name: "default".into(),
             system_prompt: String::new(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "m", false);
         // Free = window - (sys + tools + cold + messages)
@@ -7027,6 +7044,7 @@ mod tests {
             ctx_window: 100_000,
             ctx_name: "default".into(),
             system_prompt: "You are JeikCode.\nSOME SENTINEL BYTES".into(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "m", false);
         assert!(
@@ -7053,6 +7071,7 @@ mod tests {
             ctx_window: 100_000,
             ctx_name: "default".into(),
             system_prompt: "You are JeikCode.\nRULE_LINE_ABC\nEND".into(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "m", true);
         assert!(out.contains("=== SYSTEM PROMPT ==="));
@@ -7082,6 +7101,7 @@ mod tests {
             ctx_window: 100_000,
             ctx_name: "default".into(),
             system_prompt: String::new(),
+            ..Default::default()
         };
         let out = format_context_report(Some(&snap), "m", true);
         assert!(out.contains("=== SYSTEM PROMPT ==="));
@@ -7090,6 +7110,40 @@ mod tests {
             "empty cached prompt must show an explanation, got: {}",
             out
         );
+    }
+
+    #[test]
+    fn context_report_splits_skills_and_mcp_only_when_nonzero() {
+        let _g = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::En);
+        let with_caps = crate::state::ContextSnapshot {
+            system_tokens: 4_000,
+            skills_tokens: 1_500,
+            mcp_tokens: 2_500,
+            sent_tokens: 12_000,
+            used_tokens: Some(25_000),
+            tool_defs_tokens: 5_000,
+            cold_zone_tokens: 0,
+            total_messages: 10,
+            ctx_window: 100_000,
+            ctx_name: "default".into(),
+            system_prompt: String::new(),
+        };
+        let out_with = format_context_report(Some(&with_caps), "m", false);
+        assert!(out_with.contains("Skills prompt"), "{out_with}");
+        assert!(out_with.contains("1.5K"), "{out_with}");
+        assert!(out_with.contains("MCP prompt"), "{out_with}");
+        assert!(out_with.contains("2.5K"), "{out_with}");
+        assert!(out_with.contains("25.0K/100.0K"), "{out_with}");
+
+        let without_caps = crate::state::ContextSnapshot {
+            skills_tokens: 0,
+            mcp_tokens: 0,
+            ..with_caps
+        };
+        let out_without = format_context_report(Some(&without_caps), "m", false);
+        assert!(!out_without.contains("Skills prompt"), "{out_without}");
+        assert!(!out_without.contains("MCP prompt"), "{out_without}");
     }
 
     // ── /copy msg ────────────────────────────────────────────────────

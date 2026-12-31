@@ -14515,6 +14515,14 @@ fn poll_agent_requested_config_reload(
 }
 
 pub(crate) fn request_capability_reload(ctx: &mut LoopCtx) -> Result<(), String> {
+    request_capability_reload_with_options(ctx, true, false)
+}
+
+pub(crate) fn request_capability_reload_with_options(
+    ctx: &mut LoopCtx,
+    reconcile_mcp: bool,
+    retry_failed_mcp: bool,
+) -> Result<(), String> {
     if ctx.pending_session_transition.is_some()
         || ctx.pending_session_resume.is_some()
         || ctx.pending_session_resume_preparation.is_some()
@@ -14524,13 +14532,15 @@ pub(crate) fn request_capability_reload(ctx: &mut LoopCtx) -> Result<(), String>
     }
     let plugin_skill_dirs =
         jeikcode_capabilities::plugin::loader::installed_plugin_skill_dirs(&ctx.working_dir);
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async {
-            jeikcode_capabilities::mcp::ProjectMcpPool::global()
-                .reload_full(&ctx.working_dir)
-                .await;
-        })
-    });
+    if reconcile_mcp {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                jeikcode_capabilities::mcp::ProjectMcpPool::global()
+                    .reconcile_all_with_options(&ctx.working_dir, None, retry_failed_mcp)
+                    .await;
+            })
+        });
+    }
     ctx.runtime
         .reload_capabilities(
             plugin_skill_dirs.clone(),
@@ -14609,7 +14619,7 @@ pub(crate) fn reload_plugins(ctx: &mut LoopCtx) -> (usize, Vec<String>) {
     // Hook executor lives on the agent loop. Send a one-shot rebuild signal
     // so plugin-contributed hooks (especially UserPromptSubmit) fire on the
     // next user message rather than waiting for /cd or restart.
-    if let Err(error) = request_capability_reload(ctx) {
+    if let Err(error) = request_capability_reload_with_options(ctx, false, false) {
         warnings.push(error);
     }
     (loaded, warnings)
@@ -20959,8 +20969,20 @@ fn handle_runtime_event(
                 CodingRuntimeEvent::ContextStatsRefreshed(result) => {
                     match result {
                         Ok(stats) => {
+                            let skills_tokens =
+                                stats.breakdown.skills_prompt.min(stats.system_tokens);
+                            let mcp_tokens = stats
+                                .breakdown
+                                .mcp_prompt
+                                .min(stats.system_tokens.saturating_sub(skills_tokens));
+                            let system_tokens = stats
+                                .system_tokens
+                                .saturating_sub(skills_tokens)
+                                .saturating_sub(mcp_tokens);
                             state.on_runtime_context_stats(
-                                stats.system_tokens,
+                                system_tokens,
+                                skills_tokens,
+                                mcp_tokens,
                                 stats.sent_tokens,
                                 stats.used_tokens as usize,
                                 stats.tool_defs_tokens,

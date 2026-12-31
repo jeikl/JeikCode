@@ -2791,7 +2791,9 @@ export function mockApiPlugin(): Plugin {
           context_breakdown: {
             prompt: 1_869,
             system_prompt: 420,
-            user_prompt: 260,
+            user_prompt: 120,
+            skills_prompt: 80,
+            mcp_prompt: 60,
             tool_defs: 540,
             user_request: 150,
             model_output: 240,
@@ -3494,6 +3496,30 @@ export function mockApiPlugin(): Plugin {
             return;
           }
           return sendJson(mockSettingsStore.getMcpConfig(scope, wd, defaults));
+        }
+
+        if (
+          req.method === 'DELETE' &&
+          pathname.startsWith('/mcp/') &&
+          pathname !== '/mcp/config' &&
+          pathname !== '/mcp/status' &&
+          pathname !== '/mcp/stamp' &&
+          pathname !== '/mcp/reload'
+        ) {
+          const name = decodeURIComponent(pathname.slice('/mcp/'.length));
+          const isGlobal = parsedUrl.searchParams.get('global') !== 'false';
+          const wd =
+            parsedUrl.searchParams.get('project_dir') ||
+            parsedUrl.searchParams.get('working_dir') ||
+            undefined;
+          const out = mockSettingsStore.deleteMcpServer(name, isGlobal, wd);
+          if (out.ok) {
+            broadcastMockGlobalEvent({
+              type: 'capabilities_changed',
+              ...(!isGlobal && wd ? { working_dir: wd } : {}),
+            });
+          }
+          return sendJson(out, out.ok ? 200 : 400);
         }
 
         if (pathname === '/skills/stamp') {
@@ -5552,7 +5578,9 @@ export function mockApiPlugin(): Plugin {
             const round1Breakdown = {
               prompt: round1Prompt,
               system_prompt: 720,
-              user_prompt: 380,
+              user_prompt: 160,
+              skills_prompt: 120,
+              mcp_prompt: 100,
               tool_defs: 860,
               user_request: 440,
               model_output: 0,
@@ -5563,7 +5591,9 @@ export function mockApiPlugin(): Plugin {
             const round2Breakdown = {
               prompt: round2Prompt,
               system_prompt: 720,
-              user_prompt: 380,
+              user_prompt: 160,
+              skills_prompt: 120,
+              mcp_prompt: 100,
               tool_defs: 860,
               user_request: 440,
               model_output: 320,
@@ -5879,6 +5909,16 @@ export function mockApiPlugin(): Plugin {
         // FS Stat（编辑器前台标签的磁盘新鲜度轮询）
         if (pathname === '/fs/stat') {
           const filePath = parsedUrl.searchParams.get('path') || '';
+          const mockSkill = mockSettingsStore.getSkillFileByPath(filePath);
+          if (mockSkill) {
+            return sendJson({
+              path: mockSkill.path,
+              exists: true,
+              is_file: true,
+              size: Buffer.byteLength(mockSkill.content, 'utf8'),
+              modified_ms: mockSkill.updated_at ?? Date.now(),
+            });
+          }
           try {
             const workspaceRoot = pathMod.resolve(__dirname, '..');
             let absPath = pathMod.isAbsolute(filePath)
@@ -5906,6 +5946,16 @@ export function mockApiPlugin(): Plugin {
         // FS Read File
         if (pathname === '/fs/read' || pathname === '/fs/file') {
           const filePath = parsedUrl.searchParams.get('path') || '';
+          const mockSkill = mockSettingsStore.getSkillFileByPath(filePath);
+          if (mockSkill) {
+            return sendJson({
+              path: mockSkill.path,
+              content: mockSkill.content,
+              success: true,
+              size: Buffer.byteLength(mockSkill.content, 'utf8'),
+              modified_ms: mockSkill.updated_at ?? Date.now(),
+            });
+          }
           try {
             const workspaceRoot = pathMod.resolve(__dirname, '..');
             let absPath = pathMod.isAbsolute(filePath)

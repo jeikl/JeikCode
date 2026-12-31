@@ -1870,8 +1870,10 @@ pub async fn apply_diffs(
                 working_dir: None,
             });
         }
+        if mcp_touched {
+            let _ = crate::reconcile_mcp_change(&state, true, None, None).await;
+        }
         if mcp_touched || skills_touched {
-            let _ = crate::reload_mcp_and_live_runtime(&state, mcp_touched, None).await;
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
                 working_dir: None,
             });

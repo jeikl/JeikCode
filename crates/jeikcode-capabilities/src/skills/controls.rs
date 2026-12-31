@@ -209,6 +209,11 @@ fn remove_skill_id_and_alias(set: &mut BTreeSet<String>, skill_id: &str) {
     }
 }
 
+fn skills_state_file_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// Set (or clear) the disabled flag for `skill_id` at the chosen scope using an explicit config root.
 /// Under project-over-global precedence, enabling a globally-disabled skill at project scope
 /// records it in `enabled` so it overrides the global disable.
@@ -222,6 +227,9 @@ pub fn set_disabled_in(
     if skill_id.trim().is_empty() {
         return Err("skill id must not be empty".into());
     }
+    let _guard = skills_state_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = if global {
         migrate_global_state_in(home);
         global_state_path_in(home)
@@ -250,6 +258,36 @@ pub fn set_disabled_in(
         }
     }
     write_state(&path, &state)
+}
+
+/// Remove stale `disabled`/`enabled` references for a deleted skill from global
+/// (and optional project) `skills/disabled.json` files.
+pub fn remove_skill_references_in(home: &Path, project_dir: Option<&Path>, skill_id: &str) {
+    if skill_id.trim().is_empty() {
+        return;
+    }
+    let _guard = skills_state_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut paths = vec![global_state_path_in(home)];
+    if let Some(dir) = project_dir {
+        let project_path = project_state_path(dir);
+        if project_path != paths[0] {
+            paths.push(project_path);
+        }
+    }
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let mut state = read_state(&path);
+        let before = (state.disabled.len(), state.enabled.len());
+        remove_skill_id_and_alias(&mut state.disabled, skill_id);
+        remove_skill_id_and_alias(&mut state.enabled, skill_id);
+        if (state.disabled.len(), state.enabled.len()) != before {
+            let _ = write_state(&path, &state);
+        }
+    }
 }
 
 /// Set (or clear) the disabled flag for `skill_id` at the chosen scope. Creates the file

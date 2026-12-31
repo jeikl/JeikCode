@@ -464,6 +464,8 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HintMultiLineInput =>
             "  ⓘ Salto de línea: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter pantalla completa\n    Pegar imagen: Alt+V\n\n"
                 .into(),
+        Msg::CtxLabelSkillsPrompt => "Prompt de habilidades".into(),
+        Msg::CtxLabelMcpPrompt => "Prompt MCP".into(),
         _ => super::en::en(msg),
     }
 }

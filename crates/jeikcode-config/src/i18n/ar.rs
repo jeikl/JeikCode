@@ -462,6 +462,8 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HintMultiLineInput =>
             "  ⓘ سطر جديد: Ctrl+J، Shift/Ctrl+Enter، Alt+Enter ملء الشاشة\n    لصق صورة: Alt+V\n\n"
                 .into(),
+        Msg::CtxLabelSkillsPrompt => "موجه المهارات".into(),
+        Msg::CtxLabelMcpPrompt => "موجه MCP".into(),
         _ => super::en::en(msg),
     }
 }

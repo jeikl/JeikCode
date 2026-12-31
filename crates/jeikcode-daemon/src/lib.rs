@@ -19047,6 +19047,7 @@ async fn fork_session(
             .into_response();
     }
     if is_move {
+        jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&source_id);
         let delete_hash = project_hash.clone();
         let delete_id = source_id.clone();
         let pin_dest_id = new_id.clone();
@@ -32698,7 +32699,14 @@ pub(crate) async fn build_mcp_status_for(
     // servers are about to be needed anyway).
     let registry = state.mcp_pool.registry(&working_dir).await;
 
-    let session_schema = jeikcode_capabilities::mcp::ensure_session_mcp_schema(&working_dir).await;
+    let (session_schema, session_complete) =
+        jeikcode_capabilities::mcp::cached_session_mcp_schema_status(&working_dir).await;
+    if !session_complete {
+        let wd = working_dir.clone();
+        tokio::spawn(async move {
+            let _ = jeikcode_capabilities::mcp::ensure_session_mcp_schema(&wd).await;
+        });
+    }
     let session_registry = if let Some(session_id) = crate::native_live::live_view_session_id() {
         jeikcode_capabilities::mcp::SessionMcpPool::global()
             .cached_registry(&working_dir, &session_id)
@@ -32909,22 +32917,7 @@ pub(crate) async fn reload_capabilities_and_live_runtime_status(
     target: Option<PathBuf>,
 ) -> (bool, bool) {
     if reload_mcp {
-        let daemon_dir = { state.project.read().await.working_dir.clone() };
-        let project_dir = target
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(|| daemon_dir.clone());
-        let registry = if all_projects {
-            state.mcp_pool.evict_global().await;
-            state.mcp_pool.reload_all(&project_dir).await
-        } else {
-            state.mcp_pool.reload_full(&project_dir).await
-        };
-        // `state.mcp_registry` is the legacy fallback for the daemon's OWN project;
-        // never point it at a project the caller merely happens to be viewing (and do
-        // not rebuild the daemon project just to refresh a fallback nobody reads).
-        if project_dir == daemon_dir {
-            *state.mcp_registry.write().await = registry;
-        }
+        let _ = reconcile_mcp_change(state, all_projects, target, None).await;
     }
     (true, false)
 }
@@ -32941,6 +32934,16 @@ pub(crate) async fn reconcile_mcp_change(
     target: Option<PathBuf>,
     invalidate_server: Option<&str>,
 ) -> bool {
+    reconcile_mcp_change_with_retry(state, all_projects, target, invalidate_server, false).await
+}
+
+pub(crate) async fn reconcile_mcp_change_with_retry(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+    invalidate_server: Option<&str>,
+    retry_failed: bool,
+) -> bool {
     let daemon_dir = { state.project.read().await.working_dir.clone() };
     let project_dir = target
         .filter(|path| path.is_dir())
@@ -32948,12 +32951,12 @@ pub(crate) async fn reconcile_mcp_change(
     let registry = if all_projects {
         state
             .mcp_pool
-            .reconcile_all(&project_dir, invalidate_server)
+            .reconcile_all_with_options(&project_dir, invalidate_server, retry_failed)
             .await
     } else {
         state
             .mcp_pool
-            .reconcile_project(&project_dir, invalidate_server)
+            .reconcile_project_with_options(&project_dir, invalidate_server, retry_failed)
             .await
     };
     if project_dir == daemon_dir {
@@ -32995,8 +32998,9 @@ async fn mcp_reload(
     let working_dir_wire = target
         .as_ref()
         .map(|p| jeikcode_capabilities::pathnorm::to_display(p));
-    let (runtime_reloaded, deferred) =
-        reload_mcp_and_live_runtime_status(&state, all_projects, target).await;
+    let runtime_reloaded =
+        reconcile_mcp_change_with_retry(&state, all_projects, target, None, true).await;
+    let deferred = false;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: working_dir_wire,
     });
@@ -33235,6 +33239,10 @@ async fn mcp_remove_internal(
     }
 
     let reload_project = (!touched_global).then(|| project_dir.clone());
+    if touched_global {
+        let proj_path = jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir);
+        let _ = jeikcode_capabilities::mcp::remove_mcp_marker_if_orphan(&proj_path, name);
+    }
     let runtime_reloaded =
         reconcile_mcp_change(state, touched_global, reload_project, Some(name)).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
@@ -33291,6 +33299,14 @@ struct CapItemResponse {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<u64>,
     /// Skills only: TRUE when the project's skill-state file IS the global one
     /// (the active project is the user's home directory, so
     /// `<project>/.jeikcode/skills/disabled.json` == `$JEIKCODE_HOME/skills/disabled.json`).
@@ -33339,13 +33355,13 @@ async fn capabilities(
 
     // MCP: disable state from mcp.json (global + project), enriched with live status.
     let mcp_status = build_mcp_status_for(&state, working_dir.clone()).await;
-    let mut items: Vec<CapItemResponse> = Vec::new();
+    let mut mcp_rows: Vec<CapItemResponse> = Vec::new();
     for item in jeikcode_capabilities::control::mcp_items(&working_dir) {
         let row = mcp_status
             .servers
             .iter()
             .find(|s| s.name == item.id && !item.effective_disabled);
-        items.push(CapItemResponse {
+        mcp_rows.push(CapItemResponse {
             kind: "mcp",
             id: item.id,
             name: item.name,
@@ -33358,16 +33374,32 @@ async fn capabilities(
             tool_count: row.and_then(|r| r.tool_count),
             error: row.and_then(|r| r.error.clone()),
             dir: None,
+            skill_file: None,
+            source_scope: item.source_scope,
+            editable: Some(true),
+            updated_at: item.updated_at,
             project_scope_shared: false,
         });
     }
+    mcp_rows.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    });
 
     // Skills: disable state from skills/disabled.json (global + project, local overrides global).
+    let home = jeikcode_config::Config::config_dir();
     let mut registry = jeikcode_capabilities::skills::SkillRegistry::new();
     jeikcode_capabilities::plugin::loader::reload_skill_registry(&mut registry, &working_dir);
     let global = jeikcode_capabilities::skills::controls::load_global_state();
     let project = jeikcode_capabilities::skills::controls::load_project_state(&working_dir);
     let project_scope_shared = skills_project_scope_shared(&working_dir);
+    let mut skill_rows: Vec<CapItemResponse> = Vec::new();
     for skill in registry.user_invocable() {
         let global_disabled = jeikcode_capabilities::skills::controls::is_skill_disabled(
             &global.disabled,
@@ -33377,7 +33409,16 @@ async fn capabilities(
             jeikcode_capabilities::skills::controls::skill_project_override(&project, &skill.name);
         let project_disabled = project_override.unwrap_or(false);
         let effective_disabled = project_override.unwrap_or(global_disabled);
-        items.push(CapItemResponse {
+        let source_scope = crate::api_settings::classify_skill_source_scope(
+            &skill.name,
+            &skill.source_path,
+            &home,
+            Some(&working_dir),
+            project_scope_shared,
+        );
+        let updated_at =
+            crate::api_settings::skill_timestamp_ms(&skill.skill_dir, &skill.source_path);
+        skill_rows.push(CapItemResponse {
             kind: "skill",
             id: skill.name.clone(),
             name: bare_skill_name(&skill.name).to_string(),
@@ -33390,9 +33431,27 @@ async fn capabilities(
             tool_count: None,
             error: None,
             dir: Some(skill.skill_dir.to_string_lossy().to_string()),
+            skill_file: Some(jeikcode_capabilities::pathnorm::to_display(
+                &skill.source_path,
+            )),
+            source_scope: Some(source_scope),
+            editable: Some(source_scope != "plugin"),
+            updated_at,
             project_scope_shared,
         });
     }
+    skill_rows.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    });
+    let mut items = mcp_rows;
+    items.extend(skill_rows);
 
     Json(serde_json::json!({ "items": items }))
 }

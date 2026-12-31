@@ -28,12 +28,18 @@ import {
 import { stripJsonComments } from '../lib/codeHighlight';
 import { isLoopbackHost, stripExtendedPathPrefix, toWorkspaceDisplayPath } from '../lib/displayPath';
 import {
+  effectiveProjectDisabled,
   hasConnectingMcpServer,
   isSkillDisabledId,
   normalizeCapabilityDir,
   toMcpStatusMap,
   toggleSkillDisabledList,
 } from '../lib/capabilityState';
+import {
+  diffDeletedNames,
+  runCapabilityBatchStreaming,
+  sortCapabilities,
+} from '../lib/capabilityBatch';
 import { createActiveStampWatcher } from '../lib/promptsSync';
 import {
   loadSettingsUiState,
@@ -44,11 +50,21 @@ import { useT } from '../settings';
 import { CwdPicker } from './CwdPicker';
 import { ConfirmDialog } from './ConfirmDialog';
 import { PromptCodeEditor } from './PromptCodeEditor';
+import { Select } from './Select';
 import { WorkspaceSelector } from './WorkspaceSelector';
 import { showToast } from './Toast';
 
 type SubKind = 'mcp' | 'skills';
 type EditMode = 'visual' | 'json';
+
+/** 计算紧凑数值输入框文案的视觉等宽字符数（宽字符按 1.75ch 估算），用于不支持 field-sizing 时的宽度兜底。 */
+function measureCompactInputCh(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    units += ch.charCodeAt(0) > 0x7f ? 1.75 : 1;
+  }
+  return Math.ceil(units * 10) / 10;
+}
 
 function RefreshGlyph({ spinning = false }: { spinning?: boolean }) {
   return (
@@ -135,6 +151,8 @@ const KNOWN_MCP_KEYS = new Set([
   'scope',
   'timeout_ms',
   'description',
+  'addedAt',
+  'added_at',
 ]);
 
 function serializeServersToJson(
@@ -165,6 +183,9 @@ function serializeServersToJson(
     }
     if (typeof s.timeout_ms === 'number' && s.timeout_ms > 0) obj.timeout_ms = s.timeout_ms;
     if (s.description && s.description.trim()) obj.description = s.description.trim();
+    if (typeof s.addedAt === 'number' && Number.isFinite(s.addedAt) && s.addedAt > 0) {
+      obj.addedAt = s.addedAt;
+    }
     if (s.trust) obj.trust = true;
     if (s.autoApprove && s.autoApprove.length > 0) obj.autoApprove = s.autoApprove;
     if (s.disabled) obj.disabled = true;
@@ -201,6 +222,11 @@ function parseJsoncToServers(
       }
       const maxCalls = entry.maxConcurrentCalls ?? entry.max_concurrent_calls;
       const autoApprove = entry.autoApprove ?? entry.auto_approve;
+      const rawAddedAt = entry.addedAt ?? entry.added_at;
+      const addedAt =
+        typeof rawAddedAt === 'number' && Number.isFinite(rawAddedAt) && rawAddedAt > 0
+          ? rawAddedAt
+          : undefined;
       servers.push({
         name,
         transport: isHttp ? 'http' : 'stdio',
@@ -220,6 +246,7 @@ function parseJsoncToServers(
             : defaultScope,
         timeout_ms: typeof entry.timeout_ms === 'number' ? entry.timeout_ms : undefined,
         description: typeof entry.description === 'string' ? entry.description : '',
+        ...(addedAt !== undefined ? { addedAt } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
       });
     }
@@ -272,6 +299,7 @@ function KeyValueEditor({
           <input
             type="text"
             class="mcp-field-input is-mono"
+            spellcheck={false}
             value={k}
             placeholder={keyPlaceholder}
             onInput={(e) => {
@@ -286,6 +314,7 @@ function KeyValueEditor({
           <input
             type="text"
             class="mcp-field-input is-mono"
+            spellcheck={false}
             value={v}
             placeholder={valuePlaceholder}
             onInput={(e) => {
@@ -360,6 +389,8 @@ export function McpSkillsSettingsPane({
   );
   const [skillsData, setSkillsData] = useState<SkillsConfigResponse | null>(null);
   const [skillsDisabled, setSkillsDisabled] = useState<string[]>([]);
+  const [skillsEnabled, setSkillsEnabled] = useState<string[]>([]);
+  const [pendingDeletedSkillIds, setPendingDeletedSkillIds] = useState<Set<string>>(new Set());
   const [skillsRawJson, setSkillsRawJson] = useState<string>('{\n  "disabled": []\n}\n');
   const [skillsDirty, setSkillsDirty] = useState(false);
   const [editingSkill, setEditingSkill] = useState<{
@@ -381,10 +412,14 @@ export function McpSkillsSettingsPane({
     mcpRawJson?: string;
     mcpDirty?: boolean;
     skillsDisabled?: string[];
+    skillsEnabled?: string[];
     skillsRawJson?: string;
     skillsDirty?: boolean;
   } | null>(null);
-  const [pendingDeleteSkill, setPendingDeleteSkill] = useState<SkillFileInfo | null>(null);
+  const [pendingSaveDelete, setPendingSaveDelete] = useState<{
+    kind: 'mcp' | 'skill';
+    names: string[];
+  } | null>(null);
   const [mcpSearch, setMcpSearch] = useState('');
   const [skillsSearch, setSkillsSearch] = useState('');
   const [pickingSkillDir, setPickingSkillDir] = useState(false);
@@ -465,6 +500,8 @@ export function McpSkillsSettingsPane({
     setLoading(true);
     setEditingSkill(null);
     setUndoSnapshot(null);
+    setPendingDeletedSkillIds(new Set());
+    setPendingSaveDelete(null);
     // 切换作用域/工作区时清空旧路径，避免短暂出现新工作区名称配旧文件路径的错位
     if (subKind === 'mcp') {
       mcpPollAttemptsRef.current = 0;
@@ -498,7 +535,18 @@ export function McpSkillsSettingsPane({
         baselineStampRef.current = res.stamp || '';
         setSkillsData(res);
         setSkillsDisabled(res.disabled || []);
-        setSkillsRawJson(res.raw_json || JSON.stringify({ disabled: res.disabled || [] }, null, 2) + '\n');
+        setSkillsEnabled(res.enabled || []);
+        setSkillsRawJson(
+          res.raw_json ||
+            JSON.stringify(
+              {
+                disabled: res.disabled || [],
+                ...(res.enabled?.length ? { enabled: res.enabled } : {}),
+              },
+              null,
+              2,
+            ) + '\n',
+        );
         setSkillsDirty(false);
       }
       setDiskConflict(false);
@@ -644,6 +692,7 @@ export function McpSkillsSettingsPane({
           return;
         }
         setSkillsDisabled(parsed.disabled.map(String));
+        setSkillsEnabled(Array.isArray(parsed.enabled) ? parsed.enabled.map(String) : []);
       } catch (err: any) {
         showToast(err?.message || t('settings.invalidJson'), 'error');
         return;
@@ -652,13 +701,61 @@ export function McpSkillsSettingsPane({
     setSkillsMode(next);
   };
 
-  const toggleSkillDisabled = (skillId: string) => {
-    setSkillsDisabled((prev) => {
-      const next = toggleSkillDisabledList(prev, skillId);
-      setSkillsRawJson(JSON.stringify({ disabled: next }, null, 2) + '\n');
+  const formatSkillsJson = (disabled: string[], enabled: string[]) =>
+    JSON.stringify(
+      { disabled, ...(enabled.length > 0 ? { enabled } : {}) },
+      null,
+      2,
+    ) + '\n';
+
+  const isSkillEffectiveDisabledHere = (sk: SkillFileInfo): boolean => {
+    if (scope === 'workspace' && !skillsData?.project_scope_shared) {
+      const projectOverride = isSkillDisabledId(skillsDisabled, sk.id)
+        ? true
+        : isSkillDisabledId(skillsEnabled, sk.id)
+          ? false
+          : null;
+      return effectiveProjectDisabled({
+        global_disabled: sk.global_disabled,
+        project_disabled: projectOverride === true,
+        project_override: projectOverride,
+      });
+    }
+    return isSkillDisabledId(skillsDisabled, sk.id);
+  };
+
+  const toggleSkillDisabled = (skillId: string, sk?: SkillFileInfo) => {
+    if (scope === 'workspace' && sk && !skillsData?.project_scope_shared) {
+      const wasDisabled = isSkillEffectiveDisabledHere(sk);
+      const nextDisabledSet = new Set(skillsDisabled);
+      const nextEnabledSet = new Set(skillsEnabled);
+      const removeWithAlias = (set: Set<string>, id: string) => {
+        set.delete(id);
+        if (id.startsWith('skills:')) set.delete(id.slice('skills:'.length));
+        else if (!id.includes(':')) set.delete(`skills:${id}`);
+      };
+      if (wasDisabled) {
+        removeWithAlias(nextDisabledSet, skillId);
+        if (sk.global_disabled) nextEnabledSet.add(skillId);
+        else removeWithAlias(nextEnabledSet, skillId);
+      } else {
+        nextDisabledSet.add(skillId);
+        removeWithAlias(nextEnabledSet, skillId);
+      }
+      const nextDisabled = Array.from(nextDisabledSet).sort();
+      const nextEnabled = Array.from(nextEnabledSet).sort();
+      setSkillsDisabled(nextDisabled);
+      setSkillsEnabled(nextEnabled);
+      setSkillsRawJson(formatSkillsJson(nextDisabled, nextEnabled));
       setSkillsDirty(true);
-      return next;
-    });
+      return;
+    }
+    const nextDisabled = toggleSkillDisabledList(skillsDisabled, skillId);
+    const nextEnabled = skillsEnabled.filter((id) => !isSkillDisabledId(nextDisabled, id));
+    setSkillsDisabled(nextDisabled);
+    setSkillsEnabled(nextEnabled);
+    setSkillsRawJson(formatSkillsJson(nextDisabled, nextEnabled));
+    setSkillsDirty(true);
   };
 
   const handleNewSkill = () => {
@@ -677,19 +774,8 @@ export function McpSkillsSettingsPane({
     });
   };
 
-  const handleSave = async () => {
+  const executeSave = async () => {
     if (saving) return;
-    if (subKind === 'mcp' && mcpMode === 'visual') {
-      for (const s of mcpServers) {
-        if (
-          s.maxConcurrentCalls !== undefined &&
-          (!Number.isInteger(s.maxConcurrentCalls) || s.maxConcurrentCalls < 1 || s.maxConcurrentCalls > 64)
-        ) {
-          showToast(t('settings.mcpMaxConcurrentRange'), 'error');
-          return;
-        }
-      }
-    }
     setSaving(true);
     savingRef.current = true;
     try {
@@ -706,15 +792,47 @@ export function McpSkillsSettingsPane({
         }
         setMcpDirty(false);
       } else {
-        const payload = skillsMode === 'json' ? { raw_json: skillsRawJson } : { disabled: skillsDisabled };
+        const toDelete = Array.from(pendingDeletedSkillIds);
+        let nextDisabled = skillsDisabled;
+        let nextEnabled = skillsEnabled;
+        const stillPending = new Set<string>();
+        if (toDelete.length > 0) {
+          const { succeeded, failed } = await runCapabilityBatchStreaming(
+            toDelete,
+            async (id) => {
+              await deleteSkillFile({ scope, id, working_dir: wd });
+            },
+            () => {},
+          );
+          const deletedSet = new Set(succeeded);
+          if (deletedSet.size > 0) {
+            nextDisabled = nextDisabled.filter((id) => !deletedSet.has(id));
+            nextEnabled = nextEnabled.filter((id) => !deletedSet.has(id));
+            setSkillsDisabled(nextDisabled);
+            setSkillsEnabled(nextEnabled);
+            setSkillsRawJson(formatSkillsJson(nextDisabled, nextEnabled));
+          }
+          for (const f of failed) stillPending.add(f.item);
+          setPendingDeletedSkillIds(stillPending);
+          if (failed.length > 0) {
+            showToast(t('cap.batchDeleteFailed', { count: failed.length }), 'error');
+          }
+        }
+        const payload =
+          skillsMode === 'json'
+            ? { raw_json: skillsRawJson }
+            : { disabled: nextDisabled, enabled: nextEnabled };
         const res = await saveSkillsConfig(scope, payload, wd);
         if (res.config) {
           baselineStampRef.current = res.config.stamp || '';
           setSkillsData(res.config);
           setSkillsDisabled(res.config.disabled || []);
+          setSkillsEnabled(res.config.enabled || []);
           setSkillsRawJson(res.config.raw_json);
         }
-        setSkillsDirty(false);
+        if (stillPending.size === 0) {
+          setSkillsDirty(false);
+        }
       }
       pendingDiskStampRef.current = '';
       setDiskConflict(false);
@@ -726,6 +844,48 @@ export function McpSkillsSettingsPane({
       savingRef.current = false;
       setSaving(false);
     }
+  };
+
+  const handleSave = async () => {
+    if (saving) return;
+    if (subKind === 'mcp') {
+      if (mcpMode === 'visual') {
+        for (const s of mcpServers) {
+          if (
+            s.maxConcurrentCalls !== undefined &&
+            (!Number.isInteger(s.maxConcurrentCalls) || s.maxConcurrentCalls < 1 || s.maxConcurrentCalls > 64)
+          ) {
+            showToast(t('settings.mcpMaxConcurrentRange'), 'error');
+            return;
+          }
+        }
+      }
+      const baselineNames = (mcpData?.servers || []).map((s) => s.name);
+      let nextNames: string[] | null = null;
+      if (mcpMode === 'visual') {
+        nextNames = mcpServers.map((s) => s.name);
+      } else {
+        const parsed = parseJsoncToServers(mcpRawJson, scope === 'global' ? 'global' : 'project');
+        if (!parsed.error) nextNames = parsed.servers.map((s) => s.name);
+      }
+      if (nextNames) {
+        const deleted = diffDeletedNames(baselineNames, nextNames);
+        if (deleted.length > 0) {
+          setPendingSaveDelete({ kind: 'mcp', names: deleted });
+          return;
+        }
+      }
+    } else if (pendingDeletedSkillIds.size > 0) {
+      const names = (skillsData?.skills || [])
+        .filter((s) => pendingDeletedSkillIds.has(s.id))
+        .map((s) => s.name);
+      setPendingSaveDelete({
+        kind: 'skill',
+        names: names.length > 0 ? names : Array.from(pendingDeletedSkillIds),
+      });
+      return;
+    }
+    await executeSave();
   };
 
   const runReload = async () => {
@@ -771,12 +931,14 @@ export function McpSkillsSettingsPane({
         const snapshot = {
           subKind: 'skills' as const,
           skillsDisabled: [...skillsDisabled],
+          skillsEnabled: [...skillsEnabled],
           skillsRawJson,
           skillsDirty,
         };
         const res = await getSkillsConfig(scope, wd, { defaults: true });
         setUndoSnapshot(snapshot);
         setSkillsDisabled(res.disabled || []);
+        setSkillsEnabled(res.enabled || []);
         setSkillsRawJson(res.raw_json || '{\n  "disabled": []\n}\n');
         setSkillsDirty(true);
       }
@@ -795,6 +957,7 @@ export function McpSkillsSettingsPane({
       setMcpDirty(Boolean(undoSnapshot.mcpDirty));
     } else {
       setSkillsDisabled(undoSnapshot.skillsDisabled || []);
+      setSkillsEnabled(undoSnapshot.skillsEnabled || []);
       setSkillsRawJson(undoSnapshot.skillsRawJson || '{\n  "disabled": []\n}\n');
       setSkillsDirty(Boolean(undoSnapshot.skillsDirty));
     }
@@ -834,6 +997,7 @@ export function McpSkillsSettingsPane({
         baselineStampRef.current = res.config.stamp || '';
         setSkillsData(res.config);
         setSkillsDisabled(res.config.disabled || []);
+        setSkillsEnabled(res.config.enabled || []);
         setSkillsRawJson(res.config.raw_json);
       }
       setEditingSkill(null);
@@ -847,31 +1011,16 @@ export function McpSkillsSettingsPane({
     }
   };
 
-  const confirmDeleteSkill = async () => {
-    if (!pendingDeleteSkill) return;
-    const target = pendingDeleteSkill;
-    setPendingDeleteSkill(null);
-    savingRef.current = true;
-    try {
-      const wd = scope === 'workspace' ? selectedCwd : undefined;
-      const res = await deleteSkillFile({ scope, id: target.id, working_dir: wd });
-      if (res.config) {
-        baselineStampRef.current = res.config.stamp || '';
-        setSkillsData(res.config);
-        setSkillsDisabled(res.config.disabled || []);
-        setSkillsRawJson(res.config.raw_json);
-      }
-      if (!editingSkill?.create && editingSkill?.id === target.id) {
-        setEditingSkill(null);
-      }
-      pendingDiskStampRef.current = '';
-      setDiskConflict(false);
-      showToast(t('settings.savedSuccess'), 'success');
-    } catch (err: any) {
-      showToast(err?.message || t('settings.updateFailed'), 'error');
-    } finally {
-      savingRef.current = false;
+  const previewDeleteSkill = (target: SkillFileInfo) => {
+    setPendingDeletedSkillIds((prev) => {
+      const next = new Set(prev);
+      next.add(target.id);
+      return next;
+    });
+    if (!editingSkill?.create && editingSkill?.id === target.id) {
+      setEditingSkill(null);
     }
+    setSkillsDirty(true);
   };
 
   const runImportSkill = async (sourceDir: string) => {
@@ -953,9 +1102,13 @@ export function McpSkillsSettingsPane({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const autoSetupHint = t(
+    subKind === 'mcp' ? 'settings.mcpAutoSetupHint' : 'settings.skillsAutoSetupHint',
+  );
+
   return (
     <div class="settings-v2-pane">
-      {/* 顶栏：MCP/Skills 切换 + 全局/工作区作用域 + 重载 + 保存 */}
+      {/* 顶栏：MCP/Skills 切换 + 配置文件路径胶囊 + 全局/工作区作用域 + 重载 + 保存 */}
       <div class="settings-v2-toolbar">
         <div class="settings-v2-seg-group" role="tablist">
           <button
@@ -977,6 +1130,48 @@ export function McpSkillsSettingsPane({
             Skills
           </button>
         </div>
+
+        {displayActivePath && activePath && (
+          <button
+            type="button"
+            class="settings-v2-path-pill is-clickable"
+            title={activePath}
+            onClick={(e) => {
+              const wd = scope === 'workspace' ? selectedCwd : undefined;
+              const isLocalEnv = isLoopbackHost(window.location.hostname);
+              const openJsonFallback = () => {
+                if (subKind === 'mcp') void switchMcpMode('json');
+                else void switchSkillsMode('json');
+              };
+              if (e.ctrlKey || e.metaKey) {
+                void revealInFileExplorerWithFallback({
+                  isLoopback: isLocalEnv,
+                  path: activePath,
+                  cwd: wd,
+                  onRevealed: () => {
+                    showToast(t('preview.revealDirSuccess', { path: displayActivePath }), 'success');
+                  },
+                  onFallback: openJsonFallback,
+                  onError: (err) => {
+                    showToast(t('preview.revealDirFailed', { error: String(err) }), 'error');
+                  },
+                });
+                return;
+              }
+              if (!isLocalEnv) {
+                openJsonFallback();
+                return;
+              }
+              void openFileWithOs(activePath, wd)
+                .then(() => {
+                  showToast(t('preview.openWithDefaultAppSuccess', { path: displayActivePath }), 'success');
+                })
+                .catch(openJsonFallback);
+            }}
+          >
+            {displayActivePath}
+          </button>
+        )}
 
         <div class="settings-v2-toolbar-right">
           <div class="settings-v2-seg-group">
@@ -1091,62 +1286,24 @@ export function McpSkillsSettingsPane({
         </div>
       )}
 
-      {/* 工作区选择器 + 配置文件路径胶囊 */}
-      {(subKind === 'mcp' || scope === 'workspace') && (
+      {/* 工作区选择器 */}
+      {scope === 'workspace' && (
         <div class="settings-v2-scope-bar">
-          {scope === 'workspace' && (
-            <div class="settings-v2-ws-wrap">
-              <WorkspaceSelector
-                projects={projects}
-                value={selectedCwd}
-                defaultFallback={defaultWorkspace}
-                onChange={(cwd) => cwd !== selectedCwd && confirmSwitch(() => setSelectedCwd(cwd))}
-              />
-            </div>
-          )}
-          {subKind === 'mcp' && displayActivePath && activePath && (
-            <button
-              type="button"
-              class="settings-v2-path-pill is-clickable"
-              title={activePath}
-              onClick={(e) => {
-                const wd = scope === 'workspace' ? selectedCwd : undefined;
-                const isLocalEnv = isLoopbackHost(window.location.hostname);
-                if (e.ctrlKey || e.metaKey) {
-                  void revealInFileExplorerWithFallback({
-                    isLoopback: isLocalEnv,
-                    path: activePath,
-                    cwd: wd,
-                    onRevealed: () => {
-                      showToast(t('preview.revealDirSuccess', { path: displayActivePath }), 'success');
-                    },
-                    onFallback: () => {
-                      void switchMcpMode('json');
-                    },
-                    onError: (err) => {
-                      showToast(t('preview.revealDirFailed', { error: String(err) }), 'error');
-                    },
-                  });
-                  return;
-                }
-                if (!isLocalEnv) {
-                  void switchMcpMode('json');
-                  return;
-                }
-                void openFileWithOs(activePath, wd)
-                  .then(() => {
-                    showToast(t('preview.openWithDefaultAppSuccess', { path: displayActivePath }), 'success');
-                  })
-                  .catch(() => {
-                    void switchMcpMode('json');
-                  });
-              }}
-            >
-              {displayActivePath}
-            </button>
-          )}
+          <div class="settings-v2-ws-wrap">
+            <WorkspaceSelector
+              projects={projects}
+              value={selectedCwd}
+              defaultFallback={defaultWorkspace}
+              onChange={(cwd) => cwd !== selectedCwd && confirmSwitch(() => setSelectedCwd(cwd))}
+            />
+          </div>
         </div>
       )}
+
+      {/* 自动配置说明（独占一行，不换行） */}
+      <div class="settings-v2-auto-setup-hint" title={autoSetupHint}>
+        {autoSetupHint}
+      </div>
 
       {/* MCP 主体 */}
       {subKind === 'mcp' && (
@@ -1230,12 +1387,14 @@ export function McpSkillsSettingsPane({
           ) : (
             (() => {
               const q = mcpSearch.trim().toLowerCase();
-              const filteredMcp = mcpServers
-                .map((srv, idx) => ({ srv, idx }))
+              const orderedMcp = sortCapabilities(mcpServers.map((srv, idx) => ({ ...srv, __idx: idx })));
+              const filteredMcp = orderedMcp
+                .map((entry) => ({ srv: entry, idx: entry.__idx }))
                 .filter(({ srv }) => {
                   if (!q) return true;
                   return (
                     srv.name.toLowerCase().includes(q) ||
+                    (srv.description && srv.description.toLowerCase().includes(q)) ||
                     srv.transport.toLowerCase().includes(q) ||
                     (srv.command && srv.command.toLowerCase().includes(q)) ||
                     (srv.url && srv.url.toLowerCase().includes(q)) ||
@@ -1266,6 +1425,10 @@ export function McpSkillsSettingsPane({
                 const isOpen = expandedMcp.has(srv.name);
                 const live = mcpData?.statuses?.[srv.name];
                 const status = srv.disabled ? 'disconnected' : (live?.status || 'disconnected');
+                const timeoutSec =
+                  typeof srv.timeout_ms === 'number' && srv.timeout_ms > 0
+                    ? Math.round((srv.timeout_ms / 1000) * 10) / 10
+                    : undefined;
                 return (
                   <div key={`${srv.name}-${idx}`} class={'mcp-config-card' + (srv.disabled ? ' is-disabled' : '')}>
                     <div
@@ -1342,11 +1505,12 @@ export function McpSkillsSettingsPane({
                     {isOpen && (
                       <div class="mcp-config-card-body">
                         <div class="mcp-form-grid">
-                          <label class="mcp-field">
+                          <label class="mcp-field is-inline-row">
                             <span>{t('settings.mcpName')}</span>
                             <input
                               type="text"
                               class="mcp-field-input is-mono"
+                              spellcheck={false}
                               value={srv.name}
                               onInput={(e) => {
                                 const val = (e.target as HTMLInputElement).value;
@@ -1359,11 +1523,12 @@ export function McpSkillsSettingsPane({
 
                           {srv.transport === 'stdio' ? (
                             <>
-                              <label class="mcp-field">
+                              <label class="mcp-field is-inline-row">
                                 <span>{t('settings.mcpCommand')}</span>
                                 <input
                                   type="text"
                                   class="mcp-field-input is-mono"
+                                  spellcheck={false}
                                   value={srv.command || ''}
                                   onInput={(e) => {
                                     const val = (e.target as HTMLInputElement).value;
@@ -1373,11 +1538,12 @@ export function McpSkillsSettingsPane({
                                   }}
                                 />
                               </label>
-                              <label class="mcp-field is-span-2">
+                              <label class="mcp-field is-inline-row is-span-2">
                                 <span>{t('settings.mcpArgs')}</span>
                                 <input
                                   type="text"
                                   class="mcp-field-input is-mono"
+                                  spellcheck={false}
                                   value={(srv.args || []).join(' ')}
                                   onInput={(e) => {
                                     const raw = (e.target as HTMLInputElement).value;
@@ -1390,11 +1556,12 @@ export function McpSkillsSettingsPane({
                               </label>
                             </>
                           ) : (
-                            <label class="mcp-field">
+                            <label class="mcp-field is-inline-row">
                               <span>{t('settings.mcpUrl')}</span>
                               <input
                                 type="text"
                                 class="mcp-field-input is-mono"
+                                spellcheck={false}
                                 value={srv.url || ''}
                                 onInput={(e) => {
                                   const val = (e.target as HTMLInputElement).value;
@@ -1426,40 +1593,44 @@ export function McpSkillsSettingsPane({
 
                         {/* 短选项统一单行紧凑排布 */}
                         <div class="mcp-compact-row">
-                          <label class="mcp-field is-compact">
+                          <div class="mcp-field is-compact">
                             <span>{t('settings.mcpTransport')}</span>
-                            <select
-                              class="mcp-field-input is-compact-ctrl"
+                            <Select<'stdio' | 'http'>
+                              portal
+                              class="mcp-compact-select"
+                              ariaLabel={t('settings.mcpTransport')}
                               value={srv.transport}
-                              onChange={(e) => {
-                                const val = (e.target as HTMLSelectElement).value as 'stdio' | 'http';
+                              options={[
+                                { value: 'stdio', label: 'stdio' },
+                                { value: 'http', label: 'http' },
+                              ]}
+                              onChange={(val) =>
                                 updateMcpServers((prev) =>
                                   prev.map((item, i) => (i === idx ? { ...item, transport: val } : item)),
-                                );
-                              }}
-                            >
-                              <option value="stdio">stdio</option>
-                              <option value="http">http</option>
-                            </select>
-                          </label>
+                                )
+                              }
+                            />
+                          </div>
 
-                          <label class="mcp-field is-compact">
+                          <div class="mcp-field is-compact">
                             <span>{t('settings.mcpScope')}</span>
-                            <select
-                              class="mcp-field-input is-compact-ctrl"
+                            <Select<'project' | 'session' | 'global'>
+                              portal
+                              class="mcp-compact-select"
+                              ariaLabel={t('settings.mcpScope')}
                               value={srv.scope || (scope === 'global' ? 'global' : 'project')}
-                              onChange={(e) => {
-                                const val = (e.target as HTMLSelectElement).value as 'project' | 'session' | 'global';
+                              options={[
+                                { value: 'project', label: t('settings.mcpScopeProject') },
+                                { value: 'session', label: t('settings.mcpScopeSession') },
+                                { value: 'global', label: t('settings.mcpScopeGlobal') },
+                              ]}
+                              onChange={(val) =>
                                 updateMcpServers((prev) =>
                                   prev.map((item, i) => (i === idx ? { ...item, scope: val } : item)),
-                                );
-                              }}
-                            >
-                              <option value="project">{t('settings.mcpScopeProject')}</option>
-                              <option value="session">{t('settings.mcpScopeSession')}</option>
-                              <option value="global">{t('settings.mcpScopeGlobal')}</option>
-                            </select>
-                          </label>
+                                )
+                              }
+                            />
+                          </div>
 
                           <label class="mcp-field is-compact">
                             <span>{t('settings.mcpMaxConcurrentCalls')}</span>
@@ -1468,7 +1639,20 @@ export function McpSkillsSettingsPane({
                               min={1}
                               max={64}
                               placeholder="8"
-                              class="mcp-field-input is-mono is-num-ctrl"
+                              class="mcp-field-input is-mono is-num-ctrl is-num-short"
+                              style={{
+                                '--mcp-num-ch': String(
+                                  Math.max(
+                                    2,
+                                    Math.min(
+                                      4,
+                                      measureCompactInputCh(
+                                        srv.maxConcurrentCalls != null ? String(srv.maxConcurrentCalls) : '8',
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              } as Record<string, string>}
                               value={srv.maxConcurrentCalls ?? ''}
                               onInput={(e) => {
                                 const raw = (e.target as HTMLInputElement).value.trim();
@@ -1499,15 +1683,29 @@ export function McpSkillsSettingsPane({
                             />
                           </label>
 
-                          <label class="mcp-field is-compact">
+                          <label class="mcp-field is-compact" title={t('settings.mcpTimeoutHint')}>
                             <span>{t('settings.mcpTimeoutMs')}</span>
                             <input
                               type="number"
-                              min={1000}
-                              step={1000}
-                              placeholder="30000"
-                              class="mcp-field-input is-mono is-num-ctrl"
-                              value={srv.timeout_ms ?? ''}
+                              min={1}
+                              step={1}
+                              placeholder={t('settings.effortDefault')}
+                              title={t('settings.mcpTimeoutHint')}
+                              class="mcp-field-input is-mono is-num-ctrl is-num-auto"
+                              style={{
+                                '--mcp-num-ch': String(
+                                  Math.max(
+                                    3,
+                                    Math.min(
+                                      10,
+                                      measureCompactInputCh(
+                                        timeoutSec != null ? String(timeoutSec) : t('settings.effortDefault'),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              } as Record<string, string>}
+                              value={timeoutSec ?? ''}
                               onInput={(e) => {
                                 const raw = (e.target as HTMLInputElement).value.trim();
                                 if (!raw) {
@@ -1520,7 +1718,7 @@ export function McpSkillsSettingsPane({
                                 if (Number.isFinite(parsed) && parsed > 0) {
                                   updateMcpServers((prev) =>
                                     prev.map((item, i) =>
-                                      i === idx ? { ...item, timeout_ms: Math.trunc(parsed) } : item,
+                                      i === idx ? { ...item, timeout_ms: Math.round(parsed * 1000) } : item,
                                     ),
                                   );
                                 }
@@ -1535,12 +1733,13 @@ export function McpSkillsSettingsPane({
                           </div>
                         )}
 
-                        <div class="mcp-field">
+                        <div class="mcp-field is-inline-row">
                           <span>{t('settings.mcpAutoApprove')}</span>
                           <div class="mcp-approve-row">
                             <input
                               type="text"
                               class="mcp-field-input is-mono"
+                              spellcheck={false}
                               disabled={Boolean(srv.trust)}
                               placeholder={srv.trust ? '*' : t('settings.mcpAutoApprovePlaceholder')}
                               value={srv.trust ? '*' : (srv.autoApprove || []).join(', ')}
@@ -1655,7 +1854,9 @@ export function McpSkillsSettingsPane({
           )}
 
           {(() => {
-              const allSkills = skillsData?.skills || [];
+              const allSkills = sortCapabilities(
+                (skillsData?.skills || []).filter((sk: SkillFileInfo) => !pendingDeletedSkillIds.has(sk.id)),
+              );
               const q = skillsSearch.trim().toLowerCase();
               const filteredSkills = allSkills.filter((sk: SkillFileInfo) => {
                 if (!q) return true;
@@ -1776,7 +1977,7 @@ export function McpSkillsSettingsPane({
                       </div>
                     )}
                     {filteredSkills.map((sk: SkillFileInfo) => {
-                const isDisabledHere = isSkillDisabledId(skillsDisabled, sk.id);
+                const isDisabledHere = isSkillEffectiveDisabledHere(sk);
                 const isExpanded = !editingSkill?.create && editingSkill?.id === sk.id;
                 const sourceLabel =
                   sk.source_scope === 'global'
@@ -1850,7 +2051,7 @@ export function McpSkillsSettingsPane({
                             aria-label={t('settings.delete')}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setPendingDeleteSkill(sk);
+                              previewDeleteSkill(sk);
                             }}
                           >
                             <TrashGlyph />
@@ -1865,7 +2066,7 @@ export function McpSkillsSettingsPane({
                           aria-label={t('settings.enableToggle')}
                           onClick={(e) => {
                             e.stopPropagation();
-                            toggleSkillDisabled(sk.id);
+                            toggleSkillDisabled(sk.id, sk);
                           }}
                         />
                       </div>
@@ -1948,21 +2149,33 @@ export function McpSkillsSettingsPane({
             setSkillsDirty(false);
             setEditingSkill(null);
             setUndoSnapshot(null);
+            setPendingDeletedSkillIds(new Set());
             setDiskConflict(false);
             act();
           }}
           onClose={() => setPendingSwitchAction(null)}
         />
       )}
-      {pendingDeleteSkill && (
+      {pendingSaveDelete && (
         <ConfirmDialog
           title={t('settings.delete')}
-          body={t('settings.deleteSkillConfirm', { name: pendingDeleteSkill.name })}
-          confirmLabel={t('settings.delete')}
+          body={t(
+            pendingSaveDelete.kind === 'mcp'
+              ? 'settings.saveDeleteMcpConfirm'
+              : 'settings.saveDeleteSkillConfirm',
+            {
+              count: pendingSaveDelete.names.length,
+              names: pendingSaveDelete.names.join(', '),
+            },
+          )}
+          confirmLabel={t('settings.save')}
           cancelLabel={t('common.cancel')}
           danger={true}
-          onConfirm={() => void confirmDeleteSkill()}
-          onClose={() => setPendingDeleteSkill(null)}
+          onConfirm={() => {
+            setPendingSaveDelete(null);
+            void executeSave();
+          }}
+          onClose={() => setPendingSaveDelete(null)}
         />
       )}
       <div class="prompt-footer-actions">

@@ -10008,7 +10008,14 @@ html[data-keyboard-open] .chat-landing {
 .settings-menu { min-width: 180px; }
 
 /* Skills popup (opens downward below the sidebar Skills action). */
-.skills-menu { max-height: 320px; overflow-y: auto; max-width: 320px; min-height: 0; }
+.skills-menu {
+  max-height: min(360px, calc(100vh - 160px));
+  overflow: hidden;
+  width: 308px;
+  max-width: min(320px, calc(100vw - 20px));
+  min-height: 0;
+  box-sizing: border-box;
+}
 .skills-menu-row {
   display: flex;
   flex-direction: column;
@@ -10016,7 +10023,7 @@ html[data-keyboard-open] .chat-landing {
   width: 100%;
   min-height: 0;
   flex-shrink: 0;
-  padding: 6px 10px;
+  padding: 4px 6px;
   border: none;
   border-radius: var(--corner-radius-small);
   background: transparent;
@@ -10024,16 +10031,157 @@ html[data-keyboard-open] .chat-landing {
   cursor: pointer;
   text-align: left;
   font-family: inherit;
+  box-sizing: border-box;
+  user-select: none;
+}
+.skills-menu-row.cap-row {
+  gap: 3px;
+}
+.skills-menu .cap-folder-btn {
+  width: 18px;
+  height: 18px;
+}
+.skills-menu .cap-toggles,
+.mcp-menu .cap-toggles {
+  gap: 3px;
 }
 .skills-menu-row:hover { background: var(--app-list-hover-background); }
 .skills-menu-row:hover .skills-menu-name { color: var(--app-primary-foreground); }
-.skills-menu-name {
-  font-size: 12.5px;
-  font-family: var(--app-monospace-font-family);
+.skills-menu-row.is-selected,
+.mcp-menu-row.is-selected {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--app-brand, #3b82f6) 45%, transparent);
+}
+.cap-menu-search-wrap {
+  position: relative;
+  flex: 1 1 110px;
+  min-width: 90px;
+  display: flex;
+  align-items: center;
+}
+.cap-menu-select-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+.cap-select-btn {
+  height: 20px;
+  padding: 0 3.5px;
+  border: none;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font-size: 11px;
+  font-family: inherit;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cap-select-btn:hover:not(:disabled) {
+  background: var(--app-list-hover-background);
   color: var(--app-primary-foreground);
 }
+.cap-select-btn.active {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 18%, transparent);
+  color: var(--app-brand, #3b82f6);
+  font-weight: 500;
+}
+.cap-select-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.cap-select-check {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1px solid var(--app-border, rgba(255, 255, 255, 0.25));
+  background: transparent;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.cap-select-check.checked {
+  border-color: var(--app-brand, #3b82f6);
+  background: var(--app-brand, #3b82f6);
+}
+.cap-select-check.checked::after {
+  content: '';
+  width: 7px;
+  height: 4px;
+  border-left: 1.6px solid #fff;
+  border-bottom: 1.6px solid #fff;
+  transform: rotate(-45deg) translateY(-0.5px);
+}
+.cap-menu-search-input {
+  width: 100%;
+  height: 22px;
+  padding: 0 16px 0 6px;
+  border: 1px solid var(--app-border-faint, rgba(255, 255, 255, 0.12));
+  border-radius: var(--corner-radius-small);
+  background: var(--app-input-background, rgba(0, 0, 0, 0.18));
+  color: var(--app-primary-foreground);
+  font-size: 11.5px;
+  outline: none;
+  box-sizing: border-box;
+}
+.cap-menu-search-input::placeholder {
+  font-size: 10.5px;
+  color: #a1a1aa;
+  opacity: 1;
+}
+:root[data-theme='light'] .cap-menu-search-input::placeholder {
+  color: #475569;
+  opacity: 1;
+}
+.cap-menu-search-input:focus {
+  border-color: var(--app-brand, #3b82f6);
+}
+.cap-menu-search-clear {
+  position: absolute;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cap-menu-search-clear:hover {
+  color: var(--app-primary-foreground);
+  background: var(--app-list-hover-background);
+}
+.cap-context-menu {
+  z-index: 1200;
+}
+.cap-context-menu .item-menu-row.danger {
+  color: var(--app-danger, #ef4444);
+}
+.cap-context-menu .item-menu-row:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.skills-menu-name {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  font-family: var(--app-monospace-font-family);
+  color: var(--app-primary-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .skills-menu-desc {
-  font-size: 11px;
+  font-size: 10.5px;
+  line-height: 1.2;
   color: var(--app-secondary-foreground);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10042,36 +10190,60 @@ html[data-keyboard-open] .chat-landing {
 
 /* MCP popup (opens downward below the sidebar MCP action). */
 .mcp-menu {
-  max-height: 420px;
-  overflow-y: auto;
-  width: 320px;
-  max-width: min(360px, calc(100vw - 20px));
+  max-height: min(360px, calc(100vh - 160px));
+  overflow: hidden;
+  width: 308px;
+  max-width: min(320px, calc(100vw - 20px));
   min-height: 0;
   box-sizing: border-box;
 }
 .mcp-menu-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 6px 6px 0;
-  position: sticky;
-  top: 0;
-  z-index: 1;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px 4px 5px 4px;
+  flex-shrink: 0;
   background: var(--app-menu-background, var(--app-input-secondary-background));
   border-bottom: 1px solid var(--app-border-faint, rgba(255, 255, 255, 0.06));
 }
+.cap-menu-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  scrollbar-width: thin;
+}
+.cap-menu-body::-webkit-scrollbar {
+  width: 5px;
+}
+.cap-menu-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cap-menu-body::-webkit-scrollbar-thumb {
+  background: var(--app-border, rgba(255, 255, 255, 0.16));
+  border-radius: 999px;
+}
+.cap-menu-body::-webkit-scrollbar-thumb:hover {
+  background: var(--app-secondary-foreground, rgba(255, 255, 255, 0.3));
+}
 .mcp-menu-header .group-by-menu-title {
-  padding: 6px 6px 4px 10px;
+  padding: 0 2px 0 2px;
   font-size: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .mcp-refresh-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  margin-right: 6px;
+  width: 20px;
+  height: 20px;
+  margin-right: 0;
   padding: 0;
   border: none;
   border-radius: var(--corner-radius-small);
@@ -10086,6 +10258,7 @@ html[data-keyboard-open] .chat-landing {
 }
 .mcp-refresh-btn:disabled { cursor: default; opacity: 0.7; }
 .mcp-refresh-btn.spinning svg { animation: spin 0.8s linear infinite; }
+.mcp-refresh-btn.reloaded { color: #22c55e; }
 .mcp-reloaded-hint {
   margin-right: auto;
   padding: 0 6px;
@@ -10097,15 +10270,17 @@ html[data-keyboard-open] .chat-landing {
   display: flex !important;
   flex-direction: column !important;
   align-items: stretch !important;
-  gap: 4px;
+  justify-content: center;
+  gap: 2px;
   width: 100%;
-  min-height: 0;
+  min-height: 28px;
   flex-shrink: 0;
-  padding: 8px 10px;
+  padding: 4px 6px;
   border-radius: var(--corner-radius-small);
   border-bottom: 1px solid var(--app-border-faint, rgba(255, 255, 255, 0.04));
   box-sizing: border-box;
   transition: background 0.15s ease;
+  user-select: none;
 }
 .mcp-menu-row:last-child {
   border-bottom: none;
@@ -10122,18 +10297,32 @@ html[data-keyboard-open] .chat-landing {
   justify-content: space-between;
   width: 100%;
   min-width: 0;
-  gap: 8px;
+  gap: 4px;
 }
-.mcp-menu-name {
+.mcp-row-identity {
   flex: 1;
   min-width: 0;
-  font-size: 12.5px;
-  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.mcp-menu-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
   font-family: var(--app-monospace-font-family);
   color: var(--app-primary-foreground);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.mcp-inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .mcp-row-actions {
   flex-shrink: 0;
@@ -10148,6 +10337,10 @@ html[data-keyboard-open] .chat-landing {
   color: var(--app-secondary-foreground);
   line-height: 1.2;
 }
+@keyframes mcpDotPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
 .mcp-status-dot {
   display: inline-block;
   width: 7px;
@@ -10156,16 +10349,26 @@ html[data-keyboard-open] .chat-landing {
   flex-shrink: 0;
 }
 .mcp-status-dot.connected { background: #22c55e; }
-.mcp-status-dot.connecting { background: #f59e0b; }
-.mcp-status-dot.disconnected { background: var(--app-secondary-foreground); opacity: 0.4; }
-.mcp-status-dot.error { background: #ef4444; }
+.mcp-status-dot.connecting {
+  background: #f59e0b;
+  animation: mcpDotPulse 1.4s ease-in-out infinite;
+}
+.mcp-status-dot.error,
+.mcp-status-dot.disconnected { background: #ef4444; }
 .mcp-menu-status-text {
   font-weight: 500;
 }
 .mcp-menu-tool-count {
-  font-size: 10.5px;
-  color: var(--app-secondary-foreground);
-  opacity: 0.75;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--app-monospace-font-family);
+  font-variant-numeric: tabular-nums;
+  color: #22c55e;
+  line-height: 1;
+  flex-shrink: 0;
+}
+:root[data-theme='light'] .mcp-menu-tool-count {
+  color: #16a34a;
 }
 .mcp-row-error {
   margin-top: 2px;
@@ -12032,7 +12235,10 @@ html[data-keyboard-open] .chat-landing {
 .ds-setting-desc {
   font-size: 12px;
   line-height: 17px;
-  color: var(--app-secondary-foreground, #9ca3af);
+  color: #b4b8c2;
+}
+:root[data-theme='light'] .ds-setting-desc {
+  color: #334155;
 }
 .ds-setting-control {
   display: inline-flex;
@@ -12546,16 +12752,27 @@ html[data-keyboard-open] .chat-landing {
 }
 .cfg-grid-field {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .cfg-grid-label {
+  flex: 0 0 82px;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--app-secondary-foreground, #9ca3af);
+  white-space: nowrap;
 }
 .cfg-grid-field .cfg-text-input {
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+}
+@media (max-width: 600px) {
+  .cfg-grid-label {
+    flex: 0 0 74px;
+  }
 }
 .cfg-chips-wrap {
   display: flex;
@@ -14376,22 +14593,33 @@ html[data-keyboard-open] .chat-landing {
 
 .provider-stacked-field {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
 }
 
 .provider-stacked-field > .custom-select,
 .provider-stacked-field > .menu-input {
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
 }
 
 .provider-field-label {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 12px;
   font-weight: 500;
   line-height: 16px;
   color: var(--app-secondary-foreground);
   letter-spacing: 0.01em;
+}
+.provider-stacked-field > .provider-field-label {
+  min-width: 76px;
+}
+.provider-account-identity-grid > .provider-stacked-field:nth-child(2) > .provider-field-label {
+  min-width: 0;
 }
 
 .provider-endpoints-card {
@@ -15595,6 +15823,9 @@ html[data-keyboard-open] .chat-landing {
   }
   .provider-account-identity-grid {
     grid-template-columns: 1fr;
+  }
+  .provider-account-identity-grid > .provider-stacked-field:nth-child(2) > .provider-field-label {
+    min-width: 76px;
   }
   .provider-endpoint-edit-row {
     grid-template-columns: minmax(0, 1fr) 138px 32px;
@@ -18611,6 +18842,9 @@ html[data-keyboard-open] .chat-landing {
   }
   .settings-v2-toolbar {
     gap: 6px;
+  }
+  .settings-v2-toolbar > .settings-v2-path-pill {
+    max-width: 100%;
   }
   .settings-v2-toolbar-right {
     gap: 6px;
@@ -25033,8 +25267,11 @@ select option {
 
 .git-input-hint {
   font-size: 11px;
-  color: var(--app-secondary-foreground, #71717a);
+  color: #b4b8c2;
   line-height: 1.4;
+}
+:root[data-theme='light'] .git-input-hint {
+  color: #334155;
 }
 
 .git-checkbox-group {
@@ -26249,6 +26486,137 @@ select option {
   padding: 12px 14px;
 }
 
+.schedule-inline-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.schedule-inline-field.is-align-top {
+  align-items: flex-start;
+}
+.schedule-inline-field.is-align-top > .git-form-label {
+  padding-top: 6px;
+}
+.schedule-inline-field > .git-form-label {
+  min-width: 78px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin: 0;
+}
+.git-webhook-modal-card:not(.schedule-modal-card) .schedule-inline-field > .git-form-label {
+  min-width: 96px;
+}
+.schedule-inline-field > .git-input,
+.schedule-inline-field > .git-adapter-select,
+.schedule-inline-field > .custom-select,
+.schedule-inline-field > .workspace-selector-row,
+.schedule-inline-field > .schedule-field-content,
+.schedule-inline-field > .schedule-radio-row,
+.schedule-inline-field > .schedule-chip-row,
+.schedule-inline-field > .git-input-with-actions {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.schedule-field-content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.schedule-inline-field .git-model-selector-wrapper {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.schedule-inline-field .git-model-selector-wrapper .model-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.schedule-inline-field .git-model-selector-wrapper .model-selector:not(.effort-selector) {
+  order: 1;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.schedule-inline-field .git-model-selector-wrapper .model-selector:not(.effort-selector) .model-selector-trigger {
+  height: 34px;
+  min-height: 34px;
+  max-width: min(340px, 100%) !important;
+}
+.schedule-inline-field .git-model-selector-wrapper .effort-selector {
+  order: 2;
+  flex: 0 0 auto;
+}
+.schedule-inline-field .git-model-selector-wrapper .effort-selector .model-selector-trigger {
+  height: 34px;
+  min-height: 34px;
+}
+.schedule-inline-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+.schedule-radio-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  min-width: 0;
+}
+.schedule-radio-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+.schedule-radio-opt.active {
+  color: var(--app-primary-foreground);
+}
+.schedule-radio-opt input[type='radio'] {
+  margin: 0;
+  accent-color: var(--app-brand, #3b82f6);
+  cursor: pointer;
+}
+.git-inline-checkboxes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+@media (max-width: 640px) {
+  .schedule-inline-field {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .schedule-inline-field > .git-form-label {
+    min-width: 68px;
+  }
+  .schedule-inline-field > .git-input,
+  .schedule-inline-field > .git-adapter-select,
+  .schedule-inline-field > .custom-select,
+  .schedule-inline-field > .workspace-selector-row,
+  .schedule-inline-field > .schedule-field-content,
+  .schedule-inline-field > .git-input-with-actions {
+    flex: 1 1 160px;
+  }
+  .schedule-model-hint {
+    padding-left: 0;
+  }
+}
+
 .schedule-exec-grid {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -26282,6 +26650,7 @@ select option {
   font-size: 11px;
   line-height: 1.4;
   color: var(--app-secondary-foreground, #a1a1aa);
+  padding-left: 88px;
 }
 
 .schedule-model-hint.is-error {
@@ -28680,6 +29049,12 @@ select option {
   gap: 8px;
   flex-wrap: wrap;
 }
+.settings-v2-toolbar > .settings-v2-path-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 300px;
+  white-space: nowrap;
+}
 .settings-v2-toolbar-right {
   display: flex;
   align-items: center;
@@ -28757,8 +29132,22 @@ select option {
 .settings-v2-scope-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
+}
+.settings-v2-auto-setup-hint {
+  width: 100%;
+  max-width: 100%;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #5cd68d;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root[data-theme='light'] .settings-v2-auto-setup-hint {
+  color: #166534;
 }
 .settings-v2-ws-wrap {
   flex: 1 1 360px;
@@ -28930,23 +29319,31 @@ select option {
   color: var(--app-secondary-foreground, #9ca3af);
 }
 .mcp-config-card-body {
-  padding: 12px 14px 14px;
+  padding: 10px 12px 12px;
   border-top: 1px solid var(--app-menu-border, rgba(255, 255, 255, 0.06));
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 9px;
 }
 .mcp-form-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 14px;
+  grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.3fr);
+  gap: 8px 14px;
 }
 .mcp-compact-row {
   display: flex;
   align-items: center;
-  gap: 10px 18px;
+  justify-content: space-between;
+  gap: 8px 14px;
   flex-wrap: wrap;
   padding: 2px 0;
+}
+.mcp-compact-row > .mcp-field.is-compact:first-child {
+  gap: 10px;
+}
+.mcp-compact-row > .mcp-field.is-compact:first-child > span {
+  min-width: 68px;
+  flex-shrink: 0;
 }
 .mcp-field {
   display: flex;
@@ -28971,7 +29368,7 @@ select option {
 .mcp-field.is-inline-row {
   flex-direction: row;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   width: 100%;
   min-width: 0;
 }
@@ -28979,12 +29376,20 @@ select option {
   font-size: 12px;
   white-space: nowrap;
   flex-shrink: 0;
+  min-width: 68px;
+}
+.mcp-form-grid > .mcp-field.is-inline-row:nth-child(2) > span {
+  min-width: 0;
 }
 .mcp-field.is-inline-row > .mcp-field-input {
   flex: 1 1 0;
   min-width: 0;
   width: auto;
   height: 30px;
+}
+.mcp-field.is-inline-row > .mcp-approve-row {
+  flex: 1 1 0;
+  min-width: 0;
 }
 .mcp-checkbox-field {
   display: inline-flex;
@@ -29008,19 +29413,65 @@ select option {
   accent-color: var(--app-brand, #3b82f6);
   cursor: pointer;
 }
-.mcp-field-input.is-compact-ctrl {
+.mcp-compact-select {
+  display: inline-block;
   width: auto;
-  min-width: 78px;
+  flex: 0 0 auto;
+}
+.mcp-compact-select .custom-select-trigger {
+  width: auto;
+  min-width: 0;
   height: 30px;
-  padding: 4px 8px;
+  padding: 0 8px 0 10px;
+  gap: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--app-menu-border, rgba(255, 255, 255, 0.12));
+  background: var(--app-input-background, rgba(0, 0, 0, 0.25));
+  color: var(--app-primary-foreground);
   font-size: 12.5px;
+  white-space: nowrap;
+}
+.mcp-compact-select .custom-select-value {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+}
+:root[data-theme='light'] .mcp-compact-select .custom-select-trigger {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
 }
 .mcp-field-input.is-num-ctrl {
-  width: 82px;
+  width: calc(var(--mcp-num-ch, 4) * 1ch + 22px);
+  min-width: 44px;
+  max-width: 120px;
   height: 30px;
-  padding: 4px 8px;
+  padding: 4px 9px;
   font-size: 12.5px;
   text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.mcp-field-input.is-num-ctrl::-webkit-inner-spin-button,
+.mcp-field-input.is-num-ctrl::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.mcp-field-input.is-num-ctrl.is-num-short {
+  min-width: 42px;
+  max-width: 64px;
+  padding: 4px 8px;
+}
+.mcp-field-input.is-num-ctrl.is-num-auto {
+  min-width: 52px;
+  max-width: 128px;
+}
+@supports (field-sizing: content) {
+  .mcp-field-input.is-num-ctrl {
+    field-sizing: content;
+    width: auto;
+  }
 }
 .mcp-approve-row {
   display: flex;
@@ -29051,10 +29502,18 @@ select option {
 .mcp-field-input.is-mono {
   font-family: var(--app-monospace-font-family);
 }
+.mcp-field-input::placeholder {
+  color: #a1a1aa;
+  opacity: 1;
+}
 :root[data-theme='light'] .mcp-field-input {
   background: #ffffff;
   border-color: #cbd5e1;
   color: #0f172a;
+}
+:root[data-theme='light'] .mcp-field-input::placeholder {
+  color: #475569;
+  opacity: 1;
 }
 
 .mcp-kv-box {
@@ -29974,22 +30433,22 @@ button.prompt-tag-chip.is-copyable.is-copied {
   .mcp-field.is-inline-row {
     flex-direction: row;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
+  }
+  .mcp-field.is-inline-row > span,
+  .mcp-form-grid > .mcp-field.is-inline-row:nth-child(2) > span,
+  .mcp-compact-row > .mcp-field.is-compact:first-child > span {
+    min-width: 56px;
   }
   .mcp-field.is-inline-row > .mcp-field-input {
     min-width: 0;
   }
   .mcp-compact-row {
+    justify-content: flex-start;
     gap: 8px 10px;
   }
   .mcp-field.is-compact {
-    flex: 1 1 auto;
-  }
-  .mcp-field-input.is-compact-ctrl {
-    min-width: 68px;
-  }
-  .mcp-field-input.is-num-ctrl {
-    width: 74px;
+    flex: 0 0 auto;
   }
   .mcp-approve-row {
     gap: 8px;

@@ -256,6 +256,16 @@ impl ProjectMcpPool {
         project_dir: &Path,
         invalidate_server: Option<&str>,
     ) -> Arc<McpRegistry> {
+        self.reconcile_project_with_options(project_dir, invalidate_server, false)
+            .await
+    }
+
+    pub async fn reconcile_project_with_options(
+        &self,
+        project_dir: &Path,
+        invalidate_server: Option<&str>,
+        retry_failed: bool,
+    ) -> Arc<McpRegistry> {
         if let Some(name) = invalidate_server {
             super::schema_cache::invalidate_server_probe_cache(name).await;
         }
@@ -270,7 +280,11 @@ impl ProjectMcpPool {
             let _lifecycle = self.lifecycle.lock().await;
             let configs = super::config::load_mcp_config(&project_dir).unwrap_or_default();
             let (to_hydrate, changed_any) = registry
-                .reconcile_non_session_configs(configs, Some(&project_dir))
+                .reconcile_non_session_configs_with_options(
+                    configs,
+                    Some(&project_dir),
+                    retry_failed,
+                )
                 .await;
             if !to_hydrate.is_empty() {
                 spawn_non_session_schema_hydration_for_configs(registry.clone(), to_hydrate, false);
@@ -283,7 +297,8 @@ impl ProjectMcpPool {
         } else {
             self.get_or_init(&project_dir).await
         };
-        super::schema_cache::reconcile_session_mcp_schema(&project_dir).await;
+        super::schema_cache::reconcile_session_mcp_schema_nonblocking(&project_dir, retry_failed)
+            .await;
         let keep_global = self.collect_retained_global_identities().await;
         super::GlobalMcpPool::global()
             .reconcile_from_disk_keeping(&keep_global)
@@ -298,6 +313,16 @@ impl ProjectMcpPool {
         &self,
         current: &Path,
         invalidate_server: Option<&str>,
+    ) -> Arc<McpRegistry> {
+        self.reconcile_all_with_options(current, invalidate_server, false)
+            .await
+    }
+
+    pub async fn reconcile_all_with_options(
+        &self,
+        current: &Path,
+        invalidate_server: Option<&str>,
+        retry_failed: bool,
     ) -> Arc<McpRegistry> {
         if let Some(name) = invalidate_server {
             super::schema_cache::invalidate_server_probe_cache(name).await;
@@ -314,7 +339,11 @@ impl ProjectMcpPool {
                 let _lifecycle = self.lifecycle.lock().await;
                 let configs = super::config::load_mcp_config(&current_key).unwrap_or_default();
                 let (to_hydrate, changed_any) = registry
-                    .reconcile_non_session_configs(configs, Some(&current_key))
+                    .reconcile_non_session_configs_with_options(
+                        configs,
+                        Some(&current_key),
+                        retry_failed,
+                    )
                     .await;
                 if !to_hydrate.is_empty() {
                     spawn_non_session_schema_hydration_for_configs(
@@ -345,7 +374,7 @@ impl ProjectMcpPool {
             let _lifecycle = self.lifecycle.lock().await;
             let configs = super::config::load_mcp_config(dir).unwrap_or_default();
             let (to_hydrate, changed_any) = registry
-                .reconcile_non_session_configs(configs, Some(dir))
+                .reconcile_non_session_configs_with_options(configs, Some(dir), retry_failed)
                 .await;
             if !to_hydrate.is_empty() {
                 spawn_non_session_schema_hydration_for_configs(registry.clone(), to_hydrate, false);
@@ -366,18 +395,19 @@ impl ProjectMcpPool {
                 .filter(|cfg| covered.get(&cfg.name) != Some(&cfg.spawn_identity()))
                 .collect();
             let (to_hydrate, _) = global_reg
-                .reconcile_non_session_configs(uncovered, None)
+                .reconcile_non_session_configs_with_options(uncovered, None, retry_failed)
                 .await;
             if !to_hydrate.is_empty() {
                 spawn_non_session_schema_hydration_for_configs(global_reg, to_hydrate, false);
             }
         }
 
-        super::schema_cache::reconcile_session_mcp_schema(&current_key).await;
+        super::schema_cache::reconcile_session_mcp_schema_nonblocking(&current_key, retry_failed)
+            .await;
         for (dir, _, _) in &others {
-            super::schema_cache::reconcile_session_mcp_schema(dir).await;
+            super::schema_cache::reconcile_session_mcp_schema_nonblocking(dir, retry_failed).await;
         }
-        super::schema_cache::reconcile_global_session_mcp_schema().await;
+        super::schema_cache::reconcile_global_session_mcp_schema_nonblocking().await;
 
         let keep_global = self.collect_retained_global_identities().await;
         super::GlobalMcpPool::global()

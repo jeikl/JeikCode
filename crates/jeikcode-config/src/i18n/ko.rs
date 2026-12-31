@@ -460,6 +460,8 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HintMultiLineInput =>
             "  ⓘ 줄바꿈 입력：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter 전체 화면\n    이미지 붙여넣기：Alt+V\n\n"
                 .into(),
+        Msg::CtxLabelSkillsPrompt => "스킬 프롬프트".into(),
+        Msg::CtxLabelMcpPrompt => "MCP 프롬프트".into(),
         _ => super::en::en(msg),
     }
 }

@@ -802,7 +802,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         .chain(session_mcp_registry.iter())
         .cloned()
         .collect();
-    if !mcp_registries.is_empty() {
+    if opts.mcp {
         hooks.push(Arc::new(McpInstructionsHook::new(mcp_registries)));
     }
     // Todo hook (native runtime path — the live TUI + webui): per-turn <system-reminder> of the
@@ -1972,10 +1972,14 @@ pub use jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN;
 
 fn build_workspace_migration_reminder() -> Message {
     let body = "The user has switched this session to a new working directory. System prompts, \
-        project instructions, and related context blocks may have been updated. Treat these \
-        updated context blocks as established ground truth without repeatedly re-confirming \
-        whether a directory switch occurred, and follow the new workspace rules and environment \
-        for all subsequent tasks.";
+        project instructions, available skills (`<available_skills>`), MCP server catalog \
+        (`<mcp_server_instructions>`), and related context blocks have been updated for the \
+        new workspace. Treat these updated context blocks as established ground truth without \
+        repeatedly re-confirming whether a directory switch occurred, and follow the new \
+        workspace rules and environment for all subsequent tasks. Do not rely on prior \
+        workspace-specific skills, MCP tools/schemas, or stateful project/session MCP \
+        process state from earlier turns or prior summaries unless they remain present in \
+        the current catalogs; verify MCP tools via `mcp_search` when needed.";
     let mut msg = Message::synthetic_user(jeikcode_capabilities::reminder::system_reminder(body));
     msg.internal_origin = Some(WORKSPACE_MIGRATED_ORIGIN.to_string());
     msg
@@ -2131,12 +2135,12 @@ pub async fn reconcile_forked_snapshot_for_workspace(
         let skill_hook = SkillCatalogHook::new(skills.render_catalog());
         skill_hook.session_start(&mut convo, true).await;
 
-        let mcp_hook = if let Some(reg) = dest_mcp_registry {
-            McpInstructionsHook::new(vec![Arc::clone(reg)])
-        } else {
-            McpInstructionsHook::new(Vec::new())
-        };
-        mcp_hook.session_start(&mut convo, true).await;
+        crate::mcp_instructions::reconcile_offline_workspace_catalog(
+            &mut convo,
+            dest_dir,
+            dest_mcp_registry,
+        )
+        .await;
 
         let memory_hook = MemoryHook::for_project(dest_dir);
         memory_hook.refresh_in_place(&mut convo);
@@ -3880,6 +3884,139 @@ mod tests {
         assert!(first_real_after_same
             .text
             .contains("Current session ID: sid-gamma-copy"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn reconcile_forked_snapshot_rebuilds_cold_workspace_mcp_catalog_offline() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        std::fs::write(
+            home.path().join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "global-docs": {
+                        "command": "jeikcode-never-spawn-global",
+                        "scope": "global",
+                        "description": "Global documentation lookup"
+                    },
+                    "global-session-browser": {
+                        "command": "jeikcode-never-spawn-session",
+                        "scope": "session",
+                        "description": "Per-session headless browser"
+                    },
+                    "global-disabled": {
+                        "command": "jeikcode-never-spawn-disabled",
+                        "disabled": true,
+                        "description": "Should stay hidden"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dest_dir = home.path().join("cold-dest");
+        let empty_dir = home.path().join("empty-dest");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(
+            dest_dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "untrusted-proj": {
+                        "command": "jeikcode-never-spawn-untrusted",
+                        "scope": "project",
+                        "description": "Untrusted project server"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            empty_dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "global-docs": { "disabled": true },
+                    "global-session-browser": { "disabled": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut snapshot = SessionSnapshot::new(vec![
+            Message::system(
+                "<environment>\n- Project working directory: `C:/old-src`.\n</environment>",
+            ),
+            Message::synthetic_user(
+                "<mcp_server_instructions>\n- stale-src-mcp\n</mcp_server_instructions>",
+            ),
+            Message::user(
+                "hello\n\n<system-reminder>\nCurrent session ID: src-001\n</system-reminder>",
+            ),
+            Message::assistant("ok", Vec::new()),
+        ]);
+
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &dest_dir,
+            "dst-002",
+            true,
+            "deepseek-chat",
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+
+        let mcp_block = snapshot
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == Role::User
+                    && m.synthetic
+                    && m.text
+                        .starts_with(crate::mcp_instructions::MCP_INSTRUCTIONS_HEADER)
+            })
+            .expect("cold workspace must synthesize MCP catalog from disk offline");
+        assert!(mcp_block
+            .text
+            .contains("- global-docs: Global documentation lookup"));
+        assert!(mcp_block
+            .text
+            .contains("- global-session-browser: Per-session headless browser"));
+        assert!(!mcp_block.text.contains("stale-src-mcp"));
+        assert!(!mcp_block.text.contains("global-disabled"));
+        assert!(!mcp_block.text.contains("untrusted-proj"));
+
+        let reminder = snapshot.messages.last().unwrap();
+        assert_eq!(
+            reminder.internal_origin.as_deref(),
+            Some(WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert!(reminder.text.contains("<available_skills>"));
+        assert!(reminder.text.contains("<mcp_server_instructions>"));
+        assert!(reminder.text.contains("mcp_search"));
+
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &empty_dir,
+            "dst-003",
+            true,
+            "deepseek-chat",
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        assert!(snapshot.messages.iter().all(|m| {
+            !m.text
+                .starts_with(crate::mcp_instructions::MCP_INSTRUCTIONS_HEADER)
+        }));
     }
 
     #[test]

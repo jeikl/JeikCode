@@ -564,7 +564,6 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
         <div class="ds-setting-row">
           <div class="ds-setting-info">
             <span class="ds-setting-title">{t('settings.procWebSearchProviderTitle')}</span>
-            <span class="ds-setting-desc">{t('settings.procWebSearchProviderDesc')}</span>
           </div>
           <div class="ds-setting-control">
             <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.procWebSearchProviderTitle')}>

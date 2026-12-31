@@ -973,7 +973,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.showProviderInModelLabelTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.showProviderInModelLabelDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <SettingsToggleSwitch
@@ -995,7 +994,6 @@ export function SystemSettingsDialog({
                           ariaLabel={t('settings.githubCoauthorNoteAria')}
                         />
                       </span>
-                      <span class="ds-setting-desc">{t('settings.githubCoauthorDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <label class="ds-switch">
@@ -1039,7 +1037,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.headerFoldTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.headerFoldHint')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <label class="ds-switch">
@@ -1139,7 +1136,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.aiSessionNamingTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.aiSessionNamingDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <SettingsToggleSwitch
@@ -1154,7 +1150,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.githubLogoTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.githubLogoDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <SettingsToggleSwitch
@@ -1169,7 +1164,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.autoUpdateTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.autoUpdateDesc')}</span>
                     </div>
                     <div class="ds-setting-control cfg-control-pair">
                       {autoUpdateEnabled && (
@@ -1194,7 +1188,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row notification-auto-popup-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.notificationAutoPopupTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.notificationAutoPopupDesc')}</span>
                       {notificationAutoPopupError && (
                         <span class="ds-setting-desc ds-save-error">{notificationAutoPopupError}</span>
                       )}

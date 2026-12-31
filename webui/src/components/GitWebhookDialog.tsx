@@ -909,7 +909,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
             
             <div class="git-form-grid">
               {/* 下拉框 1：托管平台渠道 */}
-              <div class="git-form-item">
+              <div class="schedule-inline-field">
                 <label class="git-form-label">{t('gitWebhook.channelSection')}</label>
                 <Select<GitPlatformChannel>
                   class="git-adapter-select"
@@ -925,13 +925,10 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                     });
                   }}
                 />
-                <span class="git-input-hint">
-                  {t(activeChannelMeta.descKey as any)}
-                </span>
               </div>
 
               {/* 下拉框 2：同步触发模式 */}
-              <div class="git-form-item">
+              <div class="schedule-inline-field">
                 <label class="git-form-label">{t('gitWebhook.modeSection')}</label>
                 <Select<GitSyncMode>
                   class="git-adapter-select"
@@ -939,28 +936,27 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                   options={modeOptions}
                   onChange={(mode) => setConfig({ ...config, syncMode: mode })}
                 />
-                <span class="git-input-hint">
-                  {config.syncMode === 'webhook' ? t('gitWebhook.modeWebhookDesc') : t('gitWebhook.modePollingDesc')}
-                </span>
               </div>
             </div>
 
             {/* 如果所选渠道支持自建/私有化部署，展示自定义 Base URL 输入框 */}
             {activeChannelMeta.supportsSelfHosted && (
-              <div class="git-form-item" style={{ marginTop: '10px' }}>
+              <div class="schedule-inline-field is-align-top" style={{ marginTop: '10px' }}>
                 <label class="git-form-label">{t('gitWebhook.customApiBaseLabel')}</label>
-                <input
-                  type="text"
-                  class="git-input"
-                  placeholder={activeChannelMeta.defaultApiBase || t('gitWebhook.customApiBasePlaceholder')}
-                  value={config.customApiBase}
-                  onInput={(e) => {
-                    const raw = (e.target as HTMLInputElement).value;
-                    const cleanApi = raw.replace(/：/g, ':').replace(/[／、]/g, '/');
-                    setConfig({ ...config, customApiBase: cleanApi });
-                  }}
-                />
-                <span class="git-input-hint">{t('gitWebhook.customApiBaseHint')}</span>
+                <div class="schedule-field-content">
+                  <input
+                    type="text"
+                    class="git-input"
+                    placeholder={activeChannelMeta.defaultApiBase || t('gitWebhook.customApiBasePlaceholder')}
+                    value={config.customApiBase}
+                    onInput={(e) => {
+                      const raw = (e.target as HTMLInputElement).value;
+                      const cleanApi = raw.replace(/：/g, ':').replace(/[／、]/g, '/');
+                      setConfig({ ...config, customApiBase: cleanApi });
+                    }}
+                  />
+                  <span class="git-input-hint">{t('gitWebhook.customApiBaseHint')}</span>
+                </div>
               </div>
             )}
           </div>
@@ -1050,28 +1046,31 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
             ) : (
               <div class="git-form-grid">
                 <div class="git-form-item">
-                  <label class="git-form-label">{t('gitWebhook.pollingIntervalLabel')}</label>
-                  <input
-                    type="number"
-                    min="10"
-                    max="3600"
-                    class="git-input"
-                    value={config.polling.intervalSeconds}
-                    onInput={(e) =>
-                      setConfig({
-                        ...config,
-                        polling: {
-                          ...config.polling,
-                          intervalSeconds: parseInt((e.target as HTMLInputElement).value, 10) || 60,
-                        },
-                      })
-                    }
-                  />
+                  <label class="schedule-inline-field">
+                    <span class="git-form-label">{t('gitWebhook.pollingIntervalLabel')}</span>
+                    <input
+                      type="number"
+                      min="10"
+                      max="3600"
+                      class="git-input"
+                      style={{ maxWidth: '100px' }}
+                      value={config.polling.intervalSeconds}
+                      onInput={(e) =>
+                        setConfig({
+                          ...config,
+                          polling: {
+                            ...config.polling,
+                            intervalSeconds: parseInt((e.target as HTMLInputElement).value, 10) || 60,
+                          },
+                        })
+                      }
+                    />
+                  </label>
                   <span class="git-input-hint">{t('gitWebhook.pollingIntervalHint')}</span>
                 </div>
 
                 <div class="git-form-item" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-                  <label class="git-switch-inline-label">
+                  <label class="git-switch-inline-label" title={t('gitWebhook.pollingFilterHint')}>
                     <input
                       type="checkbox"
                       checked={config.polling.onlyActivePr}
@@ -1087,9 +1086,6 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                     />
                     <span>{t('gitWebhook.pollingOnlyActive')}</span>
                   </label>
-                  <span class="git-input-hint" style={{ marginTop: '4px' }}>
-                    {t('gitWebhook.pollingFilterHint')}
-                  </span>
                 </div>
               </div>
             )}
@@ -1143,10 +1139,10 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
               <div class="git-form-grid" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <div class="git-form-grid">
                   {/* GitHub 仓库全名 */}
-                  <div class="git-form-item">
-                    <label class="git-form-label">
+                  <label class="schedule-inline-field">
+                    <span class="git-form-label">
                       {t(activeChannelMeta.repoLabelKey as any)} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
-                    </label>
+                    </span>
                     <input
                       type="text"
                       class="git-input"
@@ -1158,14 +1154,13 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                         setConfig({ ...config, repoIdentifier: cleanRepo });
                       }}
                     />
-                    <span class="git-input-hint">{t(activeChannelMeta.repoHintKey as any)}</span>
-                  </div>
+                  </label>
 
                   {/* GitHub App ID */}
-                  <div class="git-form-item">
-                    <label class="git-form-label">
+                  <label class="schedule-inline-field">
+                    <span class="git-form-label">
                       {t('gitWebhook.appIdLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
-                    </label>
+                    </span>
                     <input
                       type="text"
                       class="git-input"
@@ -1176,54 +1171,55 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                         setConfig({ ...config, githubAppId: val });
                       }}
                     />
-                    <span class="git-input-hint">{t('gitWebhook.appIdHint')}</span>
-                  </div>
+                  </label>
                 </div>
 
                 {/* GitHub App 私钥文件 (.pem) */}
-                <div class="git-form-item">
+                <div class="schedule-inline-field is-align-top">
                   <label class="git-form-label">
                     {t('gitWebhook.privateKeyLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                   </label>
-                  <input
-                    type="file"
-                    ref={fileInputRef}
-                    accept=".pem,.key,.txt"
-                    style={{ display: 'none' }}
-                    onChange={handleFileChosen}
-                  />
-                  <div class="git-input-with-actions">
+                  <div class="schedule-field-content">
                     <input
-                      type="text"
-                      class="git-input"
-                      placeholder={t('gitWebhook.privateKeyPlaceholder')}
-                      value={config.githubAppPrivateKeyPath || ''}
-                      onInput={(e) => {
-                        const pathVal = (e.target as HTMLInputElement).value.trim();
-                        setConfig({ ...config, githubAppPrivateKeyPath: pathVal });
-                      }}
+                      type="file"
+                      ref={fileInputRef}
+                      accept=".pem,.key,.txt"
+                      style={{ display: 'none' }}
+                      onChange={handleFileChosen}
                     />
-                    <button
-                      type="button"
-                      class="git-aux-btn"
-                      onClick={() => fileInputRef.current?.click()}
-                      title={t('gitWebhook.tooltipBrowseKey')}
-                    >
-                      {t('gitWebhook.browsePrivateKey')}
-                    </button>
-                    <button
-                      type="button"
-                      class="git-aux-btn git-token-calc-btn"
-                      onClick={handleCalcAppToken}
-                      disabled={calcLoading}
-                      title={t('gitWebhook.tooltipCalcToken')}
-                    >
-                      {calcLoading ? '...' : t('gitWebhook.calcAppToken')}
-                    </button>
+                    <div class="git-input-with-actions">
+                      <input
+                        type="text"
+                        class="git-input"
+                        placeholder={t('gitWebhook.privateKeyPlaceholder')}
+                        value={config.githubAppPrivateKeyPath || ''}
+                        onInput={(e) => {
+                          const pathVal = (e.target as HTMLInputElement).value.trim();
+                          setConfig({ ...config, githubAppPrivateKeyPath: pathVal });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="git-aux-btn"
+                        onClick={() => fileInputRef.current?.click()}
+                        title={t('gitWebhook.tooltipBrowseKey')}
+                      >
+                        {t('gitWebhook.browsePrivateKey')}
+                      </button>
+                      <button
+                        type="button"
+                        class="git-aux-btn git-token-calc-btn"
+                        onClick={handleCalcAppToken}
+                        disabled={calcLoading}
+                        title={t('gitWebhook.tooltipCalcToken')}
+                      >
+                        {calcLoading ? '...' : t('gitWebhook.calcAppToken')}
+                      </button>
+                    </div>
+                    <span class="git-input-hint">
+                      {config.githubAppPrivateKey ? t('gitWebhook.privateKeyReady') : t('gitWebhook.privateKeyEmptyHint')}
+                    </span>
                   </div>
-                  <span class="git-input-hint">
-                    {config.githubAppPrivateKey ? t('gitWebhook.privateKeyReady') : t('gitWebhook.privateKeyEmptyHint')}
-                  </span>
                 </div>
 
                 {/* 官方 Bot 令牌激活状态横幅 */}
@@ -1301,8 +1297,8 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
               <span>4. {t('gitWebhook.sec3Title')}</span>
             </div>
             
-            <div class="git-checkbox-group">
-              <label class="git-checkbox-label">
+            <div class="git-inline-checkboxes">
+              <label class="git-switch-inline-label" title={t('gitWebhook.evPrDesc')}>
                 <input
                   type="checkbox"
                   checked={config.events.pullRequest}
@@ -1313,13 +1309,10 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                     })
                   }
                 />
-                <div class="git-checkbox-text">
-                  <strong>{t('gitWebhook.evPrTitle')}</strong>
-                  <span>{t('gitWebhook.evPrDesc')}</span>
-                </div>
+                <span>{t('gitWebhook.evPrTitle')}</span>
               </label>
 
-              <label class="git-checkbox-label">
+              <label class="git-switch-inline-label" title={t('gitWebhook.evCommentDesc')}>
                 <input
                   type="checkbox"
                   checked={config.events.issueComment}
@@ -1330,13 +1323,10 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                     })
                   }
                 />
-                <div class="git-checkbox-text">
-                  <strong>{t('gitWebhook.evCommentTitle')}</strong>
-                  <span>{t('gitWebhook.evCommentDesc')}</span>
-                </div>
+                <span>{t('gitWebhook.evCommentTitle')}</span>
               </label>
 
-              <label class="git-checkbox-label">
+              <label class="git-switch-inline-label" title={t('gitWebhook.evPushDesc')}>
                 <input
                   type="checkbox"
                   checked={config.events.push}
@@ -1347,15 +1337,12 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                     })
                   }
                 />
-                <div class="git-checkbox-text">
-                  <strong>{t('gitWebhook.evPushTitle')}</strong>
-                  <span>{t('gitWebhook.evPushDesc')}</span>
-                </div>
+                <span>{t('gitWebhook.evPushTitle')}</span>
               </label>
             </div>
 
-            {/* 审查模型与唤醒触发控制栏：单行水平并排 (模型 ➔ 思考强度 ➔ 唤醒词胶囊) */}
-            <div class="git-model-trigger-panel" style={{ marginTop: '12px' }}>
+            {/* 审查模型与唤醒触发控制栏：单行水平并排 */}
+            <div class="git-model-trigger-panel" style={{ marginTop: '10px' }}>
               <div class="git-model-trigger-header">
                 <span class="git-form-label">{t('gitWebhook.modelAndKeywordTitle')}</span>
               </div>
@@ -1381,46 +1368,30 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                 </div>
                 <span class="git-inline-keyword-hint">{t('gitWebhook.keywordSeparatorHint')}</span>
               </div>
-
-              <span class="git-input-hint" style={{ marginTop: '2px', display: 'block' }}>
-                {t('gitWebhook.reviewModelHint')} · {t('gitWebhook.keywordHint')}
-              </span>
             </div>
 
-            <div class="git-form-grid" style={{ marginTop: '12px' }}>
-              <div class="git-form-item" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '10px' }}>
-                <div>
-                  <label class="git-switch-inline-label">
-                    <input
-                      type="checkbox"
-                      checked={config.autoReviewNewPr}
-                      onChange={(e) => setConfig({ ...config, autoReviewNewPr: (e.target as HTMLInputElement).checked })}
-                    />
-                    <span>{t('gitWebhook.autoReviewLabel')}</span>
-                  </label>
-                  <span class="git-input-hint" style={{ display: 'block', marginTop: '3px' }}>
-                    {t('gitWebhook.autoReviewHint')}
-                  </span>
-                </div>
+            <div class="git-inline-checkboxes" style={{ marginTop: '10px' }}>
+              <label class="git-switch-inline-label" title={t('gitWebhook.autoReviewHint')}>
+                <input
+                  type="checkbox"
+                  checked={config.autoReviewNewPr}
+                  onChange={(e) => setConfig({ ...config, autoReviewNewPr: (e.target as HTMLInputElement).checked })}
+                />
+                <span>{t('gitWebhook.autoReviewLabel')}</span>
+              </label>
 
-                <div>
-                  <label class="git-switch-inline-label">
-                    <input
-                      type="checkbox"
-                      checked={config.updateExistingComment}
-                      onChange={(e) => setConfig({ ...config, updateExistingComment: (e.target as HTMLInputElement).checked })}
-                    />
-                    <span>{t('gitWebhook.updateExistingCommentLabel')}</span>
-                  </label>
-                  <span class="git-input-hint" style={{ display: 'block', marginTop: '3px' }}>
-                    {t('gitWebhook.updateExistingCommentHint')}
-                  </span>
-                </div>
-              </div>
+              <label class="git-switch-inline-label" title={t('gitWebhook.updateExistingCommentHint')}>
+                <input
+                  type="checkbox"
+                  checked={config.updateExistingComment}
+                  onChange={(e) => setConfig({ ...config, updateExistingComment: (e.target as HTMLInputElement).checked })}
+                />
+                <span>{t('gitWebhook.updateExistingCommentLabel')}</span>
+              </label>
             </div>
           </div>
 
-          {/* 适配器第 5 区：项目专属审查提示词模板 (大编辑框) */}
+          {/* 适配器第 5 区：项目专属审查提示词模板 */}
           <div class="git-form-section">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
               <div class="git-section-title" style={{ margin: 0 }}>
@@ -1443,9 +1414,6 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
               value={config.reviewPromptTemplate}
               onInput={(e) => setConfig({ ...config, reviewPromptTemplate: (e.target as HTMLTextAreaElement).value })}
             />
-            <span class="git-input-hint">
-              {t('gitWebhook.promptHint')}
-            </span>
           </div>
 
         </div>

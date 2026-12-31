@@ -473,6 +473,8 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HintMultiLineInput =>
             "  ⓘ 換行輸入：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter全螢幕\n    貼上圖片：Alt+V\n\n"
                 .into(),
+        Msg::CtxLabelSkillsPrompt => "技能提示詞".into(),
+        Msg::CtxLabelMcpPrompt => "MCP 提示詞".into(),
         _ => super::zh_cn::zh_cn(msg),
 
     }

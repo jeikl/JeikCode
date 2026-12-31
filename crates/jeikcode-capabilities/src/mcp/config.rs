@@ -535,6 +535,30 @@ pub fn collect_merged_mcp_server_maps(root: &Map<String, Value>) -> Map<String, 
     out
 }
 
+fn mcp_config_file_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn now_unix_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Extract an MCP server entry's added/updated epoch-ms timestamp if present.
+pub fn entry_timestamp_ms(entry: &Value) -> Option<u64> {
+    for key in ["addedAt", "added_at", "updatedAt", "updated_at"] {
+        if let Some(ts) = entry.get(key).and_then(Value::as_u64) {
+            if ts > 0 {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
 fn preserve_server_description(
     servers: &Map<String, Value>,
     server: &str,
@@ -546,6 +570,24 @@ fn preserve_server_description(
         .filter(|value| !value.is_null())
     {
         entry.insert("description".to_string(), description.clone());
+    }
+}
+
+fn preserve_or_stamp_added_at(
+    servers: &Map<String, Value>,
+    server: &str,
+    entry: &mut Map<String, Value>,
+) {
+    if entry.get("addedAt").and_then(Value::as_u64).is_some() {
+        return;
+    }
+    if let Some(existing_ts) = servers.get(server).and_then(entry_timestamp_ms) {
+        entry.insert("addedAt".to_string(), Value::Number(existing_ts.into()));
+    } else if !servers.contains_key(server) {
+        entry.insert(
+            "addedAt".to_string(),
+            Value::Number(now_unix_ms_u64().into()),
+        );
     }
 }
 
@@ -583,6 +625,9 @@ pub fn merge_stdio_mcp_server_with_options_into_json_file(
         bail!("command must not be empty");
     }
 
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut root: Value = if path.exists() {
         read_json_for_rewrite(path)?
     } else {
@@ -596,6 +641,7 @@ pub fn merge_stdio_mcp_server_with_options_into_json_file(
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     let mut entry_map = Map::new();
     preserve_server_description(&servers, server_key, &mut entry_map);
+    preserve_or_stamp_added_at(&servers, server_key, &mut entry_map);
     entry_map.insert("command".to_string(), Value::String(program.to_string()));
     entry_map.insert(
         "args".to_string(),
@@ -671,6 +717,9 @@ pub fn merge_http_mcp_server_with_options_into_json_file(
         bail!("url must not be empty");
     }
 
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut root: Value = if path.exists() {
         read_json_for_rewrite(path)?
     } else {
@@ -684,6 +733,7 @@ pub fn merge_http_mcp_server_with_options_into_json_file(
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     let mut entry_map = Map::new();
     preserve_server_description(&servers, server_key, &mut entry_map);
+    preserve_or_stamp_added_at(&servers, server_key, &mut entry_map);
     entry_map.insert("url".to_string(), Value::String(url.to_string()));
     if let Some(hdrs) = headers {
         if !hdrs.is_empty() {
@@ -732,6 +782,9 @@ pub fn remove_mcp_server_from_json_file(path: &Path, server_key: &str) -> Result
     if server_key.is_empty() {
         bail!("MCP server name must not be empty");
     }
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !path.exists() {
         return Ok(false);
     }
@@ -757,6 +810,39 @@ pub fn remove_mcp_server_from_json_file(path: &Path, server_key: &str) -> Result
     Ok(true)
 }
 
+/// Remove a pure override marker (`{ "disabled": true/false }` without transport)
+/// from `path` so deleting the real definition in the other scope does not leave an orphan entry.
+pub fn remove_mcp_marker_if_orphan(path: &Path, server_key: &str) -> Result<bool> {
+    let server_key = server_key.trim();
+    if server_key.is_empty() {
+        return Ok(false);
+    }
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root: Value = read_json_for_rewrite(path)?;
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
+    let mut servers = collect_merged_mcp_server_maps(root_obj);
+    let is_marker = servers
+        .get(server_key)
+        .is_some_and(|entry| !entry_has_transport(entry));
+    if !is_marker {
+        return Ok(false);
+    }
+    servers.remove(server_key);
+    root_obj.insert("mcpServers".to_string(), Value::Object(servers));
+    root_obj.remove("servers");
+    let text = serde_json::to_string_pretty(&root).context("Failed to serialize MCP config")?;
+    std::fs::write(path, format!("{text}\n"))
+        .with_context(|| format!("Failed to write MCP config to {}", path.display()))?;
+    Ok(true)
+}
+
 /// Add or replace an **HTTP OAuth** MCP server entry in a JSON config file.
 pub fn merge_http_oauth_mcp_server_into_json_file(
     path: &Path,
@@ -777,6 +863,9 @@ pub fn merge_http_oauth_mcp_server_into_json_file(
         bail!("provider must not be empty");
     }
 
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut root: Value = if path.exists() {
         read_json_for_rewrite(path)?
     } else {
@@ -788,14 +877,18 @@ pub fn merge_http_oauth_mcp_server_into_json_file(
         .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
 
     let mut servers = collect_merged_mcp_server_maps(root_obj);
-    let entry = json!({
-        "url": url,
-        "auth": {
+    let mut entry_map = Map::new();
+    preserve_server_description(&servers, server_key, &mut entry_map);
+    preserve_or_stamp_added_at(&servers, server_key, &mut entry_map);
+    entry_map.insert("url".to_string(), Value::String(url.to_string()));
+    entry_map.insert(
+        "auth".to_string(),
+        json!({
             "type": "oauth",
             "provider": provider,
-        },
-    });
-    servers.insert(server_key.to_string(), entry);
+        }),
+    );
+    servers.insert(server_key.to_string(), Value::Object(entry_map));
     root_obj.insert("mcpServers".to_string(), Value::Object(servers));
     root_obj.remove("servers");
 
@@ -896,6 +989,9 @@ pub fn add_auto_approved_tool(project_dir: &Path, server: &str, tool: &str) -> R
         user_path
     };
 
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut root: Value = if target.exists() {
         read_json_for_rewrite(&target)?
     } else {
@@ -959,6 +1055,12 @@ pub struct McpServerState {
     pub effective_disabled: bool,
     /// Short transport description (command line or URL) for the UI.
     pub description: String,
+    /// True when the global config defines a concrete transport entry.
+    pub defined_global: bool,
+    /// True when the project config defines a concrete transport entry.
+    pub defined_project: bool,
+    /// Optional added/updated timestamp in epoch ms for newest-first sorting.
+    pub updated_at: Option<u64>,
 }
 
 /// Read a config file's merged `mcpServers`/`servers` map (comments and UTF-8 BOM tolerated;
@@ -1037,14 +1139,16 @@ pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
     for name in global.keys().chain(project.keys()) {
         names.insert(name.clone(), ());
     }
-    names
+    let mut out: Vec<McpServerState> = names
         .into_keys()
         .filter_map(|name| {
             let g = global.get(&name);
             let p = project.get(&name);
+            let defined_global = g.is_some_and(entry_has_transport);
+            let defined_project = p.is_some_and(entry_has_transport);
             // Ignore orphan `{ "disabled": true }` markers left behind when the
             // real definition in the other scope was removed.
-            if !g.is_some_and(entry_has_transport) && !p.is_some_and(entry_has_transport) {
+            if !defined_global && !defined_project {
                 return None;
             }
             let global_disabled = g.map(entry_is_disabled).unwrap_or(false);
@@ -1056,6 +1160,13 @@ pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
                 .or_else(|| g.filter(|v| entry_has_transport(v)))
                 .map(describe_entry)
                 .unwrap_or_default();
+            let updated_at = match (
+                p.and_then(entry_timestamp_ms),
+                g.and_then(entry_timestamp_ms),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             Some(McpServerState {
                 name,
                 global_disabled,
@@ -1063,9 +1174,23 @@ pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
                 project_override,
                 effective_disabled,
                 description,
+                defined_global,
+                defined_project,
+                updated_at,
             })
         })
-        .collect()
+        .collect();
+    out.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    });
+    out
 }
 
 /// Read one server's raw JSON entry from a config file (comments, empty files, and BOM tolerated).
@@ -1108,6 +1233,9 @@ pub fn set_mcp_server_disabled(
         (project_path, user_path)
     };
 
+    let _guard = mcp_config_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut root: Value = if target.exists() {
         read_json_for_rewrite(&target)?
     } else {

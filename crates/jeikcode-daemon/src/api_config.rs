@@ -2996,7 +2996,7 @@ pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoRes
     if !runtime_cfg.is_precompute() {
         jeikcode_capabilities::compaction::cancel_all_active_precomputes_and_purge();
     }
-    let _ = crate::reload_mcp_and_live_runtime(&state, true, None).await;
+    let _ = crate::reconcile_mcp_change(&state, true, None, None).await;
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     crate::publish_global(crate::GlobalWireEvent::ContextSettingsChanged {
         settings: context_settings,

@@ -56,6 +56,12 @@ pub struct CapItem {
     /// Skills only: the folder that owns the skill (for "reveal in file explorer").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    /// Owning config scope (`"global"` or `"workspace"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_scope: Option<&'static str>,
+    /// Added/updated epoch-ms timestamp when available (used for newest-first sorting).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 /// Every configured MCP server with its per-scope disabled state. Empty when the `mcp`
@@ -76,6 +82,12 @@ pub fn mcp_items(project_dir: &Path) -> Vec<CapItem> {
                 project_override: state.project_override,
                 effective_disabled: state.effective_disabled,
                 dir: None,
+                source_scope: Some(if state.defined_project {
+                    "workspace"
+                } else {
+                    "global"
+                }),
+                updated_at: state.updated_at,
             })
             .collect()
     }

@@ -780,6 +780,8 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::CtxProvider,
         Msg::CtxCtxName,
         Msg::CtxLabelSystemPrompt,
+        Msg::CtxLabelSkillsPrompt,
+        Msg::CtxLabelMcpPrompt,
         Msg::CtxLabelToolDefs,
         Msg::CtxLabelColdZone,
         Msg::CtxLabelMessages,

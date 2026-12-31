@@ -46,13 +46,7 @@ impl McpInstructionsHook {
                 entry.1.extend(tools);
             }
         }
-        if servers.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "{MCP_INSTRUCTIONS_HEADER}\n{MCP_INSTRUCTIONS_GUIDANCE}\n{}\n</mcp_server_instructions>",
-            format_server_catalog(&servers)
-        ))
+        render_catalog_block(&servers)
     }
 
     async fn refresh_in_place(&self, convo: &mut Conversation) {
@@ -77,12 +71,80 @@ impl McpInstructionsHook {
             }
             *last = Some(next.clone());
         }
-        convo.reconcile_system_block(MCP_INSTRUCTIONS_HEADER, None);
-        convo.reconcile_system_block("=== MCP SERVER INSTRUCTIONS ===", None);
-        convo.reconcile_system_block("<mcp-server-instructions>", None);
-        convo.reconcile_frozen_user_block("=== MCP SERVER INSTRUCTIONS ===", None);
-        convo.reconcile_frozen_user_block(MCP_INSTRUCTIONS_HEADER, next);
+        reconcile_catalog_blocks(convo, next);
     }
+}
+
+pub(crate) fn render_catalog_block(
+    servers: &std::collections::BTreeMap<String, (String, Vec<String>)>,
+) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{MCP_INSTRUCTIONS_HEADER}\n{MCP_INSTRUCTIONS_GUIDANCE}\n{}\n</mcp_server_instructions>",
+        format_server_catalog(servers)
+    ))
+}
+
+fn reconcile_catalog_blocks(convo: &mut Conversation, next: Option<String>) {
+    convo.reconcile_system_block(MCP_INSTRUCTIONS_HEADER, None);
+    convo.reconcile_system_block("=== MCP SERVER INSTRUCTIONS ===", None);
+    convo.reconcile_system_block("<mcp-server-instructions>", None);
+    convo.reconcile_frozen_user_block("=== MCP SERVER INSTRUCTIONS ===", None);
+    convo.reconcile_frozen_user_block(MCP_INSTRUCTIONS_HEADER, next);
+}
+
+/// Zero-spawn offline MCP catalog reconciliation for forked/moved snapshots.
+///
+/// Combines on-disk enabled & trust-allowed configs (global, project, and session
+/// scopes), cached probe tool aliases, and any warm `dest_mcp_registry` entries
+/// without spawning child processes for cold workspaces.
+pub(crate) async fn reconcile_offline_workspace_catalog(
+    convo: &mut Conversation,
+    dest_dir: &std::path::Path,
+    dest_mcp_registry: Option<&Arc<McpRegistry>>,
+) {
+    let mut warm_by_name: std::collections::BTreeMap<String, (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    if let Some(reg) = dest_mcp_registry {
+        for (name, description, tools) in reg.server_catalog().await {
+            let entry = warm_by_name
+                .entry(name)
+                .or_insert_with(|| (String::new(), Vec::new()));
+            if entry.0.is_empty() {
+                entry.0 = description;
+            }
+            entry.1.extend(tools);
+        }
+    }
+
+    let disk_configs = jeikcode_capabilities::mcp::load_mcp_config(dest_dir).unwrap_or_default();
+    let allowed =
+        jeikcode_capabilities::mcp::trust::partition_by_trust(disk_configs, dest_dir).allowed;
+
+    let mut servers: std::collections::BTreeMap<String, (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for cfg in allowed {
+        let mut description = cfg.description.trim().to_string();
+        let mut tools =
+            jeikcode_capabilities::mcp::cached_probe_tool_aliases(&cfg.name, &cfg.spawn_identity())
+                .await;
+        if let Some((warm_desc, warm_tools)) = warm_by_name.remove(&cfg.name) {
+            if description.is_empty() {
+                description = warm_desc;
+            }
+            if tools.is_empty() {
+                tools = warm_tools;
+            }
+        }
+        servers.insert(cfg.name, (description, tools));
+    }
+    for (name, entry) in warm_by_name {
+        servers.insert(name, entry);
+    }
+
+    reconcile_catalog_blocks(convo, render_catalog_block(&servers));
 }
 
 fn format_server_catalog(

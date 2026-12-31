@@ -468,6 +468,8 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HintMultiLineInput =>
             "  ⓘ Перенос строки: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter полный экран\n    Вставить изображение: Alt+V\n\n"
                 .into(),
+        Msg::CtxLabelSkillsPrompt => "Промпт навыков".into(),
+        Msg::CtxLabelMcpPrompt => "Промпт MCP".into(),
         _ => super::en::en(msg),
     }
 }

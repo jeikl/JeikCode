@@ -701,7 +701,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                       <span>{summarizeSchedule(item)}</span>
                     </div>
                     <div class="schedule-task-card-badges">
-                      {item.one_shot && <span class="schedule-pill-badge warn">{t('schedules.oneShotLabel').split('（')[0].split(' (')[0]}</span>}
+                      {item.one_shot && <span class="schedule-pill-badge warn">{t('schedules.oneShotLabel')}</span>}
                       <span class="schedule-pill-badge">
                         {item.session_mode === 'reuse' ? t('schedules.sessionModeReuse') : t('schedules.sessionModeIsolated')}
                       </span>
@@ -983,10 +983,10 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                 {/* 第 1 区：基本信息与提示词 */}
                 <div class="git-form-section">
                   <div class="git-section-title">1. {t('schedules.secBasicTitle')}</div>
-                  <div class="git-form-item">
-                    <label class="git-form-label">
+                  <label class="schedule-inline-field">
+                    <span class="git-form-label">
                       {t('schedules.titleLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
-                    </label>
+                    </span>
                     <input
                       type="text"
                       class="git-input"
@@ -994,7 +994,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                       value={form.title}
                       onInput={(e) => setForm((prev) => ({ ...prev, title: (e.target as HTMLInputElement).value }))}
                     />
-                  </div>
+                  </label>
                   <div class="git-form-item">
                     <label class="git-form-label">
                       {t('schedules.promptLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
@@ -1007,7 +1007,6 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                       value={form.prompt}
                       onInput={(e) => setForm((prev) => ({ ...prev, prompt: (e.target as HTMLTextAreaElement).value }))}
                     />
-                    <span class="git-input-hint">{t('schedules.promptHint')}</span>
                   </div>
                 </div>
 
@@ -1016,80 +1015,84 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                   <div class="git-section-title">2. {t('schedules.secTimingTitle')}</div>
 
                   {form.mode === 'calendar' ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                      {/* 天维度 */}
-                      <div class="git-form-item">
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                      {/* 日期维度 */}
+                      <div class="schedule-inline-field is-align-top">
                         <label class="git-form-label">{t('schedules.dayDimension')}</label>
-                        <div class="schedule-chip-row">
-                          {(
-                            [
-                              ['everyday', t('schedules.dayEveryday')],
-                              ['weekdays', t('schedules.dayWeekdays')],
-                              ['custom_week', t('schedules.dayCustomWeek')],
-                              ['specific_dates', t('schedules.daySpecificDates')],
-                            ] as [DayPreset, string][]
-                          ).map(([preset, label]) => (
-                            <button
-                              key={preset}
-                              type="button"
-                              class={'schedule-chip-btn' + (form.dayPreset === preset ? ' active' : '')}
-                              onClick={() => handleDayPresetChange(preset)}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-
-                        {form.dayPreset === 'custom_week' && (
-                          <div class="schedule-chip-row" style={{ marginTop: '6px' }}>
-                            {weekdayMeta.map((w) => (
+                        <div class="schedule-field-content">
+                          <div class="schedule-chip-row">
+                            {(
+                              [
+                                ['everyday', t('schedules.dayEveryday')],
+                                ['weekdays', t('schedules.dayWeekdays')],
+                                ['custom_week', t('schedules.dayCustomWeek')],
+                                ['specific_dates', t('schedules.daySpecificDates')],
+                              ] as [DayPreset, string][]
+                            ).map(([preset, label]) => (
                               <button
-                                key={w.val}
+                                key={preset}
                                 type="button"
-                                class={'schedule-weekday-btn' + (form.weekdays.includes(w.val) ? ' active' : '')}
-                                onClick={() => toggleWeekday(w.val)}
+                                class={'schedule-chip-btn' + (form.dayPreset === preset ? ' active' : '')}
+                                onClick={() => handleDayPresetChange(preset)}
                               >
-                                {w.label}
+                                {label}
                               </button>
                             ))}
                           </div>
-                        )}
 
-                        {form.dayPreset === 'specific_dates' && (
-                          <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                            <div class="schedule-pill-tags">
-                              {form.dates.map((d) => (
-                                <span key={d} class="schedule-pill-tag">
-                                  <span>{d}</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => setForm((prev) => ({ ...prev, dates: prev.dates.filter((x) => x !== d) }))}
-                                  >
-                                    ×
-                                  </button>
-                                </span>
+                          {form.dayPreset === 'custom_week' && (
+                            <div class="schedule-chip-row">
+                              {weekdayMeta.map((w) => (
+                                <button
+                                  key={w.val}
+                                  type="button"
+                                  class={'schedule-weekday-btn' + (form.weekdays.includes(w.val) ? ' active' : '')}
+                                  onClick={() => toggleWeekday(w.val)}
+                                >
+                                  {w.label}
+                                </button>
                               ))}
                             </div>
-                            <div class="git-input-with-actions">
-                              <input
-                                type="date"
-                                class="git-input"
-                                style={{ maxWidth: '180px' }}
-                                value={newDateInput}
-                                onInput={(e) => setNewDateInput((e.target as HTMLInputElement).value)}
-                              />
-                              <button type="button" class="git-aux-btn" onClick={handleAddSpecificDate}>
-                                {t('schedules.addDate')}
-                              </button>
+                          )}
+
+                          {form.dayPreset === 'specific_dates' && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                              {form.dates.length > 0 && (
+                                <div class="schedule-pill-tags">
+                                  {form.dates.map((d) => (
+                                    <span key={d} class="schedule-pill-tag">
+                                      <span>{d}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setForm((prev) => ({ ...prev, dates: prev.dates.filter((x) => x !== d) }))}
+                                      >
+                                        ×
+                                      </button>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              <div class="git-input-with-actions">
+                                <input
+                                  type="date"
+                                  class="git-input"
+                                  style={{ maxWidth: '180px' }}
+                                  value={newDateInput}
+                                  onInput={(e) => setNewDateInput((e.target as HTMLInputElement).value)}
+                                />
+                                <button type="button" class="git-aux-btn" onClick={handleAddSpecificDate}>
+                                  {t('schedules.addDate')}
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
 
-                      {/* 时间点维度 */}
-                      <div class="git-form-item">
+                      {/* 时间点维度 + 一次性开关 */}
+                      <div class="schedule-inline-field">
                         <label class="git-form-label">{t('schedules.timeDimension')}</label>
-                        <div class="schedule-pill-tags">
+                        <div class="schedule-inline-row">
                           {form.times.map((tp) => (
                             <span key={tp} class="schedule-pill-tag">
                               <span>{tp}</span>
@@ -1101,31 +1104,37 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                               </button>
                             </span>
                           ))}
-                        </div>
-                        <div class="git-input-with-actions" style={{ marginTop: '6px' }}>
                           <input
                             type="time"
                             class="git-input"
-                            style={{ maxWidth: '150px' }}
+                            style={{ maxWidth: '120px' }}
                             value={newTimeInput}
                             onInput={(e) => setNewTimeInput((e.target as HTMLInputElement).value)}
                           />
                           <button type="button" class="git-aux-btn" onClick={handleAddTimePoint}>
                             {t('schedules.addTimePoint')}
                           </button>
+                          <label class="git-switch-inline-label" style={{ marginLeft: 'auto' }}>
+                            <input
+                              type="checkbox"
+                              checked={form.oneShot}
+                              onChange={(e) => setForm((prev) => ({ ...prev, oneShot: (e.target as HTMLInputElement).checked }))}
+                            />
+                            <span>{t('schedules.oneShotLabel')}</span>
+                          </label>
                         </div>
                       </div>
                     </div>
                   ) : (
-                    /* 间隔时间模式 */
-                    <div class="git-form-item">
+                    /* 间隔时间模式 + 一次性开关（单行紧凑对齐） */
+                    <div class="schedule-inline-field">
                       <label class="git-form-label">{t('schedules.intervalEvery')}</label>
-                      <div class="git-input-with-actions">
+                      <div class="schedule-inline-row">
                         <input
                           type="number"
                           min={1}
                           class="git-input"
-                          style={{ maxWidth: '120px' }}
+                          style={{ maxWidth: '96px' }}
                           value={form.intervalValue}
                           onInput={(e) =>
                             setForm((prev) => ({
@@ -1134,7 +1143,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                             }))
                           }
                         />
-                        <div style={{ minWidth: '130px' }}>
+                        <div style={{ minWidth: '110px' }}>
                           <Select
                             class="schedule-compact-select"
                             value={form.intervalUnit}
@@ -1142,29 +1151,25 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                             onChange={(u) => setForm((prev) => ({ ...prev, intervalUnit: u }))}
                           />
                         </div>
+                        <label class="git-switch-inline-label" style={{ marginLeft: '8px' }}>
+                          <input
+                            type="checkbox"
+                            checked={form.oneShot}
+                            onChange={(e) => setForm((prev) => ({ ...prev, oneShot: (e.target as HTMLInputElement).checked }))}
+                          />
+                          <span>{t('schedules.oneShotLabel')}</span>
+                        </label>
                       </div>
                     </div>
                   )}
-
-                  {/* 一次性任务开关 */}
-                  <label class="git-checkbox-label" style={{ marginTop: '6px' }}>
-                    <input
-                      type="checkbox"
-                      checked={form.oneShot}
-                      onChange={(e) => setForm((prev) => ({ ...prev, oneShot: (e.target as HTMLInputElement).checked }))}
-                    />
-                    <div class="git-checkbox-text">
-                      <strong>{t('schedules.oneShotLabel')}</strong>
-                    </div>
-                  </label>
                 </div>
 
                 {/* 第 3 区：工作区、会话模式与默认 auto 权限 */}
                 <div class="git-form-section">
                   <div class="git-section-title">3. {t('schedules.secExecutionTitle')}</div>
 
-                  {/* 目标工作区（隔离不污染左侧栏） */}
-                  <div class="git-form-item">
+                  {/* 目标工作区（单行） */}
+                  <div class="schedule-inline-field">
                     <label class="git-form-label">{t('schedules.workspaceLabel')}</label>
                     <WorkspaceSelector
                       projects={projects}
@@ -1175,115 +1180,91 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                       onChange={(v) => setForm((prev) => ({ ...prev, cwd: v }))}
                       onPickerOpenChange={setCwdPickerOpen}
                     />
-                    <span class="git-input-hint">{t('schedules.workspaceIsolatedHint')}</span>
                   </div>
 
-                  {/* 会话归档模式双卡（独立会话 vs 复用会话） */}
-                  <div class="git-form-item" style={{ marginTop: '4px' }}>
-                    <label class="git-form-label">{t('schedules.sessionModeLabel')}</label>
-                    <div class="git-mode-switch-container">
-                      <label
-                        class={'git-mode-card' + (form.sessionMode === 'isolated' ? ' active' : '')}
-                        onClick={() => setForm((prev) => ({ ...prev, sessionMode: 'isolated' }))}
-                      >
-                        <div class="git-mode-header">
-                          <input
-                            type="radio"
-                            name="sched-session-mode"
-                            checked={form.sessionMode === 'isolated'}
-                            onChange={() => setForm((prev) => ({ ...prev, sessionMode: 'isolated' }))}
-                          />
-                          <strong>{t('schedules.sessionModeIsolated')}</strong>
-                        </div>
-                        <span class="git-mode-desc">{t('schedules.sessionModeIsolatedDesc')}</span>
-                      </label>
-
-                      <label
-                        class={'git-mode-card' + (form.sessionMode === 'reuse' ? ' active' : '')}
-                        onClick={() => setForm((prev) => ({ ...prev, sessionMode: 'reuse' }))}
-                      >
-                        <div class="git-mode-header">
-                          <input
-                            type="radio"
-                            name="sched-session-mode"
-                            checked={form.sessionMode === 'reuse'}
-                            onChange={() => setForm((prev) => ({ ...prev, sessionMode: 'reuse' }))}
-                          />
-                          <strong>{t('schedules.sessionModeReuse')}</strong>
-                        </div>
-                        <span class="git-mode-desc">{t('schedules.sessionModeReuseDesc')}</span>
-                      </label>
-                    </div>
-
-                    {form.sessionMode === 'reuse' && (
-                      <label class="git-switch-inline-label" style={{ marginTop: '6px' }}>
+                  {/* 执行模式（单行单选：每次独立会话 / 复用会话） */}
+                  <div class="schedule-inline-field">
+                    <span class="git-form-label">{t('schedules.sessionModeLabel')}</span>
+                    <div class="schedule-radio-row" role="radiogroup" aria-label={t('schedules.sessionModeLabel')}>
+                      <label class={'schedule-radio-opt' + (form.sessionMode === 'isolated' ? ' active' : '')}>
                         <input
-                          type="checkbox"
-                          checked={form.overlapPolicy === 'queue'}
-                          onChange={(e) =>
-                            setForm((prev) => ({
-                              ...prev,
-                              overlapPolicy: (e.target as HTMLInputElement).checked ? 'queue' : 'skip',
-                            }))
-                          }
+                          type="radio"
+                          name="sched-session-mode"
+                          checked={form.sessionMode === 'isolated'}
+                          onChange={() => setForm((prev) => ({ ...prev, sessionMode: 'isolated' }))}
                         />
-                        <span>{t('schedules.queueWhenBusy')}</span>
+                        <span>{t('schedules.sessionModeIsolated')}</span>
                       </label>
-                    )}
-                  </div>
 
-                  {/* 运行模式（复用主对话纯英文 ModeSelector，默认选中 Auto）与执行模型 */}
-                  <div class="git-model-trigger-panel schedule-exec-panel" style={{ marginTop: '4px' }}>
-                    <div class="schedule-exec-grid">
-                      <div class="schedule-exec-col">
-                        <div class="schedule-exec-col-head">
-                          <span class="git-form-label">{t('schedules.permissionLabel')}</span>
-                        </div>
-                        <div class="schedule-mode-selector-wrap">
-                          <ModeSelector
-                            value={toApprovalMode(form.permissionMode)}
-                            onChange={(m) =>
+                      <label class={'schedule-radio-opt' + (form.sessionMode === 'reuse' ? ' active' : '')}>
+                        <input
+                          type="radio"
+                          name="sched-session-mode"
+                          checked={form.sessionMode === 'reuse'}
+                          onChange={() => setForm((prev) => ({ ...prev, sessionMode: 'reuse' }))}
+                        />
+                        <span>{t('schedules.sessionModeReuse')}</span>
+                      </label>
+
+                      {form.sessionMode === 'reuse' && (
+                        <label class="git-switch-inline-label">
+                          <input
+                            type="checkbox"
+                            checked={form.overlapPolicy === 'queue'}
+                            onChange={(e) =>
                               setForm((prev) => ({
                                 ...prev,
-                                permissionMode: fromApprovalMode(m),
+                                overlapPolicy: (e.target as HTMLInputElement).checked ? 'queue' : 'skip',
                               }))
                             }
                           />
-                        </div>
-                      </div>
+                          <span>{t('schedules.queueWhenBusy')}</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
 
-                      <div class="schedule-exec-col">
-                        <div class="schedule-exec-col-head">
-                          <span class="git-form-label">{t('schedules.modelLabel')}</span>
-                          {form.model?.trim() && (
-                            <button
-                              type="button"
-                              class={'git-text-action-btn' + (missingFormModel ? ' is-alert' : '')}
-                              onClick={() => setForm((prev) => ({ ...prev, model: null }))}
-                            >
-                              {t('schedules.modelFollowDefault')}
-                            </button>
-                          )}
-                        </div>
-                        <div class="schedule-model-row">
-                          <div class="git-model-selector-wrapper">
-                            <ModelSelector
-                              value={form.model}
-                              onChange={(m) => setForm((prev) => ({ ...prev, model: m }))}
-                              direction="up"
-                            />
-                          </div>
-                        </div>
-                        {missingFormModel ? (
-                          <span class="schedule-model-hint is-error">
-                            {t('schedules.modelMissingHint', { model: missingFormModel })}
-                          </span>
-                        ) : !form.model?.trim() ? (
-                          <span class="schedule-model-hint">
-                            {t('schedules.modelFollowingDefaultHint')}
-                          </span>
-                        ) : null}
+                  {/* 执行模型（独立一行：模型 + 思考强度） */}
+                  <div class="schedule-inline-field">
+                    <span class="git-form-label">{t('schedules.modelLabel')}</span>
+                    <div class="schedule-inline-row">
+                      <div class="git-model-selector-wrapper">
+                        <ModelSelector
+                          value={form.model}
+                          onChange={(m) => setForm((prev) => ({ ...prev, model: m }))}
+                          direction="up"
+                        />
                       </div>
+                      {form.model?.trim() && (
+                        <button
+                          type="button"
+                          class={'git-text-action-btn' + (missingFormModel ? ' is-alert' : '')}
+                          onClick={() => setForm((prev) => ({ ...prev, model: null }))}
+                        >
+                          {t('schedules.modelFollowDefault')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {missingFormModel && (
+                    <span class="schedule-model-hint is-error">
+                      {t('schedules.modelMissingHint', { model: missingFormModel })}
+                    </span>
+                  )}
+
+                  {/* 运行模式（独立一行） */}
+                  <div class="schedule-inline-field">
+                    <span class="git-form-label">{t('schedules.permissionLabel')}</span>
+                    <div class="schedule-mode-selector-wrap">
+                      <ModeSelector
+                        value={toApprovalMode(form.permissionMode)}
+                        onChange={(m) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            permissionMode: fromApprovalMode(m),
+                          }))
+                        }
+                      />
                     </div>
                   </div>
                 </div>
@@ -1316,11 +1297,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                 </button>
               </>
             )}
-            {toast ? (
-              <span class={`git-footer-toast ${toast.type}`}>{toast.msg}</span>
-            ) : form.mode === 'ai' ? (
-              <span class="git-input-hint">{t('schedules.modeAiDesc')}</span>
-            ) : null}
+            {toast && <span class={`git-footer-toast ${toast.type}`}>{toast.msg}</span>}
           </div>
 
           <div class="git-footer-right">

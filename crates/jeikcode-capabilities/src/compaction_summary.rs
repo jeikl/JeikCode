@@ -918,6 +918,12 @@ fn build_natural_aligned_instruction(
     if mcp.enabled {
         p.push_str("\n\n");
         p.push_str(MCP_SUMMARY_SECTION);
+        if !mcp.active_servers.is_empty() {
+            p.push_str(&format!(
+                "\n\nCurrently mounted MCP servers: {}.",
+                mcp.active_servers.join(", ")
+            ));
+        }
     } else if mcp.had_prior_context {
         p.push_str("\n\n");
         p.push_str(MCP_DISABLED_NOTICE);

@@ -836,7 +836,9 @@ pub const DONE_LABELS: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 pub struct ContextSnapshot {
     pub system_tokens: usize,
-    /// History tokens excluding `system_tokens` and `tool_defs_tokens` (`cold + messages`).
+    pub skills_tokens: usize,
+    pub mcp_tokens: usize,
+    /// History tokens excluding `system_tokens`, `skills_tokens`, `mcp_tokens`, and `tool_defs_tokens` (`cold + messages`).
     pub sent_tokens: usize,
     /// Authoritative total prompt occupancy (`system + tool_defs + cold + messages`)
     /// displayed by the footer gauge when provided by usage/compaction/runtime stats.
@@ -1530,6 +1532,8 @@ impl UiState {
     ) {
         self.apply_context_stats(
             system_tokens,
+            0,
+            0,
             sent_tokens,
             None,
             tool_defs_tokens,
@@ -1548,6 +1552,8 @@ impl UiState {
     pub fn on_runtime_context_stats(
         &mut self,
         system_tokens: usize,
+        skills_tokens: usize,
+        mcp_tokens: usize,
         sent_tokens: usize,
         used_tokens: usize,
         tool_defs_tokens: usize,
@@ -1559,6 +1565,8 @@ impl UiState {
     ) {
         self.apply_context_stats(
             system_tokens,
+            skills_tokens,
+            mcp_tokens,
             sent_tokens,
             Some(used_tokens),
             tool_defs_tokens,
@@ -1574,6 +1582,8 @@ impl UiState {
     fn apply_context_stats(
         &mut self,
         system_tokens: usize,
+        skills_tokens: usize,
+        mcp_tokens: usize,
         sent_tokens: usize,
         total_used_tokens: Option<usize>,
         tool_defs_tokens: usize,
@@ -1608,6 +1618,8 @@ impl UiState {
         };
         if is_rich {
             snap.system_tokens = system_tokens;
+            snap.skills_tokens = skills_tokens;
+            snap.mcp_tokens = mcp_tokens;
             // A rich emission with `sent_tokens == 0` / `used_tokens == 0` means
             // "no completed turn yet this runtime generation", NOT a genuine
             // zero occupancy — preserve a value restored from the persisted session.
@@ -1624,6 +1636,12 @@ impl UiState {
         }
         if system_tokens > 0 {
             snap.system_tokens = system_tokens;
+        }
+        if skills_tokens > 0 {
+            snap.skills_tokens = skills_tokens;
+        }
+        if mcp_tokens > 0 {
+            snap.mcp_tokens = mcp_tokens;
         }
         apply_total(snap, self.post_compaction_used_tokens);
         if tool_defs_tokens > 0 {
@@ -1672,6 +1690,8 @@ impl UiState {
             .get_or_insert_with(ContextSnapshot::default);
         snap.system_tokens = 0;
         snap.tool_defs_tokens = 0;
+        snap.skills_tokens = 0;
+        snap.mcp_tokens = 0;
         snap.cold_zone_tokens = 0;
         snap.total_messages = 0;
         snap.used_tokens = Some(used_tokens);
@@ -1696,10 +1716,17 @@ impl UiState {
             snap.used_tokens = Some(used);
             snap.sent_tokens = used
                 .saturating_sub(snap.system_tokens)
+                .saturating_sub(snap.skills_tokens)
+                .saturating_sub(snap.mcp_tokens)
                 .saturating_sub(snap.tool_defs_tokens);
         } else if let Some(breakdown) = telemetry.context_breakdown.as_ref() {
             let prompt = breakdown.prompt;
-            snap.system_tokens = breakdown.system_prompt;
+            let sys = breakdown
+                .system_prompt
+                .saturating_add(breakdown.user_prompt);
+            snap.system_tokens = sys;
+            snap.skills_tokens = breakdown.skills_prompt;
+            snap.mcp_tokens = breakdown.mcp_prompt;
             snap.tool_defs_tokens = breakdown.tool_defs;
             snap.cold_zone_tokens = breakdown.cold_summary;
             // WebUI footer shows `prompt + completion`; keep the restored TUI
@@ -1710,7 +1737,9 @@ impl UiState {
                 prompt
             };
             snap.sent_tokens = used
-                .saturating_sub(breakdown.system_prompt)
+                .saturating_sub(sys)
+                .saturating_sub(breakdown.skills_prompt)
+                .saturating_sub(breakdown.mcp_prompt)
                 .saturating_sub(breakdown.tool_defs);
             snap.used_tokens = Some(used);
         } else if full_occupancy > 0 {
@@ -1730,8 +1759,12 @@ impl UiState {
             .last_context
             .get_or_insert_with(ContextSnapshot::default);
         snap.used_tokens = Some(used_tokens);
-        snap.sent_tokens =
-            used_tokens.saturating_sub(snap.system_tokens.saturating_add(snap.tool_defs_tokens));
+        snap.sent_tokens = used_tokens.saturating_sub(
+            snap.system_tokens
+                .saturating_add(snap.skills_tokens)
+                .saturating_add(snap.mcp_tokens)
+                .saturating_add(snap.tool_defs_tokens),
+        );
         self.post_compaction_used_tokens = Some(used_tokens);
     }
 
@@ -1746,8 +1779,12 @@ impl UiState {
             .last_context
             .get_or_insert_with(ContextSnapshot::default);
         snap.used_tokens = Some(used_tokens);
-        snap.sent_tokens =
-            used_tokens.saturating_sub(snap.system_tokens.saturating_add(snap.tool_defs_tokens));
+        snap.sent_tokens = used_tokens.saturating_sub(
+            snap.system_tokens
+                .saturating_add(snap.skills_tokens)
+                .saturating_add(snap.mcp_tokens)
+                .saturating_add(snap.tool_defs_tokens),
+        );
         if ctx_window > 0 {
             snap.ctx_window = ctx_window;
         }
@@ -2854,6 +2891,8 @@ mod tests {
 
         s.on_runtime_context_stats(
             3_400,
+            0,
+            0,
             50_800,
             100_000,
             45_800,
@@ -2878,6 +2917,8 @@ mod tests {
         let mut s = UiState::new();
         s.on_runtime_context_stats(
             3_400,
+            0,
+            0,
             50_800,
             100_000,
             45_800,
@@ -2891,6 +2932,8 @@ mod tests {
 
         s.on_runtime_context_stats(
             3_400,
+            0,
+            0,
             10_800,
             60_000,
             45_800,

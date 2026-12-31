@@ -463,6 +463,8 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HintMultiLineInput =>
             "  ⓘ 改行入力：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter フルスクリーン\n    画像を貼り付け：Alt+V\n\n"
                 .into(),
+        Msg::CtxLabelSkillsPrompt => "スキルプロンプト".into(),
+        Msg::CtxLabelMcpPrompt => "MCP プロンプト".into(),
         _ => super::en::en(msg),
     }
 }

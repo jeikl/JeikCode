@@ -1159,11 +1159,6 @@ export function ModelSelector({
             : loadingModelName || t('model.label')
         }
       >
-        <span class="model-trigger-icon" aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-            <path d="M8 1a1 1 0 0 1 1 1v1.07A6.002 6.002 0 0 1 13.93 8H15a1 1 0 1 1 0 2h-1.07A6.002 6.002 0 0 1 9 14.93V16a1 1 0 1 1-2 0v-1.07A6.002 6.002 0 0 1 2.07 10H1a1 1 0 1 1 0-2h1.07A6.002 6.002 0 0 1 7 3.07V2a1 1 0 0 1 1-1zm0 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"/>
-          </svg>
-        </span>
         {current ? (
           <div class="model-capsule-content">
             <span class="model-capsule-name">{modelAliasLabel(current)}</span>

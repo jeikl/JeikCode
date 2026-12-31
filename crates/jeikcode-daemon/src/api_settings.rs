@@ -268,6 +268,13 @@ pub(crate) struct McpServerConfigEntryDto {
     timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(
+        rename = "addedAt",
+        alias = "added_at",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    added_at: Option<u64>,
     /// Preserves unrecognized JSON fields per server (e.g. `cwd`, custom metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extra: Option<Map<String, Value>>,
@@ -375,6 +382,8 @@ fn entry_value_to_dto(name: &str, entry: &Value) -> McpServerConfigEntryDto {
             "scope",
             "timeout_ms",
             "description",
+            "addedAt",
+            "added_at",
         ];
         let mut unknowns = Map::new();
         for (k, v) in obj {
@@ -406,6 +415,7 @@ fn entry_value_to_dto(name: &str, entry: &Value) -> McpServerConfigEntryDto {
             .get("description")
             .and_then(Value::as_str)
             .map(str::to_string),
+        added_at: jeikcode_capabilities::mcp::entry_timestamp_ms(entry),
         extra,
     }
 }
@@ -434,6 +444,8 @@ fn dto_to_entry_value(
         "scope",
         "timeout_ms",
         "description",
+        "addedAt",
+        "added_at",
     ] {
         map.remove(k);
     }
@@ -492,8 +504,17 @@ fn dto_to_entry_value(
             }
         }
     }
+    let is_pure_disable_false_marker = !entry.disabled
+        && entry.command.as_deref().unwrap_or("").trim().is_empty()
+        && entry.url.as_deref().unwrap_or("").trim().is_empty()
+        && existing_raw.is_some_and(|raw| {
+            !jeikcode_capabilities::mcp::config::entry_has_transport(raw)
+                && raw.get("disabled").and_then(Value::as_bool) == Some(false)
+        });
     if entry.disabled {
         map.insert("disabled".to_string(), Value::Bool(true));
+    } else if is_pure_disable_false_marker {
+        map.insert("disabled".to_string(), Value::Bool(false));
     }
     if entry.trust {
         map.insert("trust".to_string(), Value::Bool(true));
@@ -550,6 +571,21 @@ fn dto_to_entry_value(
     {
         map.insert("description".to_string(), Value::String(desc.to_string()));
     }
+    if let Some(ts) = entry
+        .added_at
+        .filter(|ts| *ts > 0)
+        .or_else(|| existing_raw.and_then(jeikcode_capabilities::mcp::entry_timestamp_ms))
+    {
+        map.insert("addedAt".to_string(), Value::Number(ts.into()));
+    } else if existing_raw.is_none() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if now_ms > 0 {
+            map.insert("addedAt".to_string(), Value::Number(now_ms.into()));
+        }
+    }
     Ok(Value::Object(map))
 }
 
@@ -586,6 +622,16 @@ async fn build_mcp_config_response(
                         for (name, val) in collect_merged_mcp_server_maps(&root) {
                             servers.push(entry_value_to_dto(&name, &val));
                         }
+                        servers.sort_by(|a, b| match (b.added_at, a.added_at) {
+                            (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+                            (Some(_), None) => std::cmp::Ordering::Greater,
+                            (None, Some(_)) => std::cmp::Ordering::Less,
+                            _ => a
+                                .name
+                                .to_lowercase()
+                                .cmp(&b.name.to_lowercase())
+                                .then_with(|| a.name.cmp(&b.name)),
+                        });
                     }
                 }
                 Ok(_) => {
@@ -785,6 +831,8 @@ pub(crate) struct SkillFileInfoDto {
     project_disabled: bool,
     project_override: Option<bool>,
     effective_disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -798,6 +846,8 @@ pub(crate) struct SkillsConfigResponseDto {
     exists: bool,
     raw_json: String,
     disabled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    enabled: Vec<String>,
     skills: Vec<SkillFileInfoDto>,
 }
 
@@ -811,6 +861,8 @@ pub(crate) struct SaveSkillsConfigPayload {
     raw_json: Option<String>,
     #[serde(default)]
     disabled: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -887,7 +939,28 @@ pub(crate) struct DeleteSkillFilePayload {
     working_dir: Option<String>,
 }
 
-fn classify_skill_source_scope(
+pub(crate) fn skill_timestamp_ms(skill_dir: &Path, source_path: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let consider = |time: std::io::Result<std::time::SystemTime>, best: &mut Option<u64>| {
+        if let Ok(t) = time {
+            if let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH) {
+                let ms = dur.as_millis() as u64;
+                if ms > 0 {
+                    *best = Some(best.map_or(ms, |cur| cur.max(ms)));
+                }
+            }
+        }
+    };
+    for path in [skill_dir, source_path] {
+        if let Ok(meta) = std::fs::metadata(path) {
+            consider(meta.created(), &mut best);
+            consider(meta.modified(), &mut best);
+        }
+    }
+    best
+}
+
+pub(crate) fn classify_skill_source_scope(
     skill_name: &str,
     source_path: &Path,
     home: &Path,
@@ -976,8 +1049,12 @@ fn build_skills_config_response(
         .unwrap_or_default();
     let global_disabled_set = &global_skill_state.disabled;
     let project_disabled_set = &project_skill_state.disabled;
-    let (raw_json, disabled) = if defaults {
-        ("{\n  \"disabled\": []\n}\n".to_string(), Vec::new())
+    let (raw_json, disabled, enabled) = if defaults {
+        (
+            "{\n  \"disabled\": []\n}\n".to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
     } else {
         let raw = if exists {
             std::fs::read_to_string(&state_path)
@@ -986,12 +1063,16 @@ fn build_skills_config_response(
         } else {
             "{\n  \"disabled\": []\n}\n".to_string()
         };
-        let active_set = if scope == "workspace" {
-            project_disabled_set
+        let active_state = if scope == "workspace" {
+            &project_skill_state
         } else {
-            global_disabled_set
+            &global_skill_state
         };
-        (raw, active_set.iter().cloned().collect())
+        (
+            raw,
+            active_state.disabled.iter().cloned().collect(),
+            active_state.enabled.iter().cloned().collect(),
+        )
     };
 
     let registry = load_scoped_skill_registry(scope, project_dir);
@@ -1037,10 +1118,20 @@ fn build_skills_config_response(
                 project_disabled: p_dis,
                 project_override: p_override,
                 effective_disabled: eff_dis,
+                updated_at: skill_timestamp_ms(&s.skill_dir, &s.source_path),
             }
         })
         .collect();
-    skills.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    skills.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase())),
+    });
 
     SkillsConfigResponseDto {
         scope: scope.to_string(),
@@ -1051,6 +1142,7 @@ fn build_skills_config_response(
         exists,
         raw_json,
         disabled,
+        enabled,
         skills,
     }
 }
@@ -1129,7 +1221,15 @@ pub(crate) async fn put_skills_config(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let enabled = read_enabled_ids(&state_path);
+        let mut enabled: BTreeSet<String> = match body.enabled {
+            Some(list) => list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            None => read_enabled_ids(&state_path),
+        };
+        enabled.retain(|id| !is_skill_disabled(&clean, id));
         let payload = SkillScopeState {
             disabled: clean,
             enabled,
@@ -1337,6 +1437,11 @@ pub(crate) async fn delete_skill_file(
         return internal_error(format!("Failed to delete {}: {e}", skill_dir.display()))
             .into_response();
     }
+    jeikcode_capabilities::skills::controls::remove_skill_references_in(
+        &home,
+        project_dir.as_deref(),
+        &existing.name,
+    );
 
     let _ = reload_skills_and_live_runtime(&state).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {

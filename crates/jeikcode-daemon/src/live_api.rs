@@ -5650,11 +5650,8 @@ pub(crate) async fn live_mcp_trust(
     };
     match jeikcode_capabilities::mcp::trust::trust_project(&working_dir) {
         Ok(()) => {
-            let new_registry = state.mcp_pool.reload_full(&working_dir).await;
-            let daemon_dir = { state.project.read().await.working_dir.clone() };
-            if working_dir == daemon_dir {
-                *state.mcp_registry.write().await = new_registry;
-            }
+            let _ =
+                crate::reconcile_mcp_change(&state, false, Some(working_dir.clone()), None).await;
             let (reloaded, deferred, ok) = (true, false, true);
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
                 working_dir: Some(jeikcode_capabilities::pathnorm::to_display(&working_dir)),

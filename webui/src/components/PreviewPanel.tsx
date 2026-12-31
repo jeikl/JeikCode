@@ -59,7 +59,7 @@ const MAX_VISITED_PREVIEW_TABS = 8;
 
 function normalizeToAbsolute(filePath: string, cwd?: string): string {
   let p = (filePath || '').trim().replace(/\\/g, '/');
-  if (/^[a-zA-Z]:\//.test(p) || p.startsWith('/')) {
+  if (/^[a-zA-Z]:\//.test(p) || p.startsWith('/') || p.startsWith('~/')) {
     return p;
   }
   const base = (cwd || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
