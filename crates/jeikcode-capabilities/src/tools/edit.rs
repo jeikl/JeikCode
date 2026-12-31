@@ -725,7 +725,6 @@ fn apply_hunks_cpu(
     let mut preflight_total = 0usize;
     let mut preflight_kinds: Vec<&'static str> = Vec::new();
     let mut preflight_healed: Vec<String> = Vec::new();
-    let mut preflight_skipped: Vec<String> = Vec::new();
     let mut skipped_json_indices: std::collections::HashSet<usize> =
         std::collections::HashSet::new();
     let mut applied_json_indices: Vec<usize> = Vec::new();
@@ -755,7 +754,6 @@ fn apply_hunks_cpu(
         working_occurrences.insert(json_idx, h.occurrence);
 
         if !h.old_string.is_empty() && h.old_string == h.new_string {
-            preflight_skipped.push(format!("{} (identical old/new)", orig_idx));
             preflight_kinds.push("skipped-identical");
             skipped_json_indices.insert(json_idx);
             continue;
@@ -794,6 +792,13 @@ fn apply_hunks_cpu(
             }
         }
     }
+
+    let mut sorted_skipped: Vec<usize> = skipped_json_indices.iter().copied().collect();
+    sorted_skipped.sort_unstable();
+    let preflight_skipped: Vec<String> = sorted_skipped
+        .into_iter()
+        .map(|idx| format!("edits[{idx}] (identical old/new)"))
+        .collect();
 
     if failed_hunks.is_empty() {
         applied_json_indices.sort_unstable();
@@ -904,6 +909,12 @@ fn apply_hunks_cpu(
             "All hunks failed. The file was NOT modified.\nFailed: {}\n",
             format_edit_index_list(&failed_ids)
         );
+        if !preflight_skipped.is_empty() {
+            report.push_str(&format!(
+                "skipped hunks: {}\n",
+                preflight_skipped.join(", ")
+            ));
+        }
         for (fail_num, failed) in failed_hunks.iter().enumerate() {
             report.push_str(&format!(
                 "\n[Failure {}] edits[{}]:\n{}\n",
@@ -1061,6 +1072,12 @@ fn apply_hunks_cpu(
         report.push_str(&format!(
             "Excluded (overlaps/depends on failed): {}\n",
             format_edit_index_list(&excluded_indices)
+        ));
+    }
+    if !preflight_skipped.is_empty() {
+        report.push_str(&format!(
+            "skipped hunks: {}\n",
+            preflight_skipped.join(", ")
         ));
     }
     for (fail_num, failed) in failed_hunks.iter().enumerate() {
@@ -4017,10 +4034,53 @@ mod tests {
             "identical hunk must skip, not fail: {}",
             r.content
         );
-        assert!(r.content.contains("skipped hunks"), "{}", r.content);
+        assert!(
+            r.content
+                .contains("skipped hunks: edits[0] (identical old/new)"),
+            "{}",
+            r.content
+        );
+        assert!(!r.content.contains("skipped hunks: 1"), "{}", r.content);
         assert_eq!(
             std::fs::read_to_string(d.path().join("a.rs")).unwrap(),
             "fn a() { 1 }\nfn b() { 20 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_apply_skipped_hunk_uses_zero_based_edits_index() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.rs");
+        std::fs::write(
+            &path,
+            "fn a() { 1 }\nfn b() { 2 }\nfn c() { 3 }\nfn d() { 4 }\n",
+        )
+        .unwrap();
+        let args = serde_json::json!({
+            "path": "a.rs",
+            "edits": [
+                {"old_string": "fn a() { 1 }", "new_string": "fn a() { 10 }"},
+                {"old_string": "fn missing() { 99 }", "new_string": "fn missing() { 100 }"},
+                {"old_string": "fn c() { 3 }", "new_string": "fn c() { 3 }"},
+                {"old_string": "fn d() { 4 }", "new_string": "fn d() { 40 }"}
+            ]
+        });
+        let r = EditFileTool
+            .execute(&args.to_string(), &ctx(d.path()))
+            .await;
+        assert!(r.is_error, "{}", r.content);
+        assert!(r.content.contains("Applied: edits[0, 3]"), "{}", r.content);
+        assert!(r.content.contains("Failed: edits[1]"), "{}", r.content);
+        assert!(
+            r.content
+                .contains("skipped hunks: edits[2] (identical old/new)"),
+            "{}",
+            r.content
+        );
+        assert!(!r.content.contains("skipped hunks: 3"), "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fn a() { 10 }\nfn b() { 2 }\nfn c() { 3 }\nfn d() { 40 }\n"
         );
     }
 
