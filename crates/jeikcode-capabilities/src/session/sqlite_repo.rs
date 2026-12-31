@@ -311,6 +311,71 @@ pub struct SqliteSessionSummary {
     pub updated_at_ms: u64,
 }
 
+/// Optional display/grouping fields mirrored into `catalog.db` (`kv_state` namespace
+/// `catalog_ext`) so cold catalog listings never need to open shard DBs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct CatalogExtMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
+}
+
+/// Catalog listing row loaded strictly from `catalog.db` without touching any shard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogSessionRow {
+    pub id: String,
+    pub project_bucket: String,
+    pub working_dir: String,
+    pub name: String,
+    pub origin: String,
+    pub preferred_model: Option<String>,
+    pub approval_mode: Option<String>,
+    pub turn_count: u64,
+    pub message_count: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub fork_root_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
+}
+
+fn catalog_ext_from_meta_json(meta_json: &str) -> Option<CatalogExtMeta> {
+    let val: serde_json::Value = serde_json::from_str(meta_json).ok()?;
+    let fork_root_id = val.get("fork_info").and_then(|f| {
+        let independent = f
+            .get("independent")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if independent {
+            None
+        } else {
+            f.get("root_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        }
+    });
+    let reasoning_effort = val
+        .get("reasoning_effort")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let thinking_budget = val
+        .get("thinking_budget")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    if fork_root_id.is_none() && reasoning_effort.is_none() && thinking_budget.is_none() {
+        None
+    } else {
+        Some(CatalogExtMeta {
+            fork_root_id,
+            reasoning_effort,
+            thinking_budget,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewTimelinePart {
     pub part_id: String,
@@ -1632,6 +1697,7 @@ impl SqliteSessionStore {
         parent_call_id: Option<&str>,
         preferred_model: Option<&str>,
         approval_mode: Option<&str>,
+        ext: Option<CatalogExtMeta>,
     ) -> io::Result<()> {
         let mut s = summary.clone();
         s.working_dir = super::sqlite_engine::normalize_catalog_working_dir(&s.working_dir);
@@ -1639,6 +1705,7 @@ impl SqliteSessionStore {
         let p_call = parent_call_id.map(str::to_string);
         let model = preferred_model.map(str::to_string);
         let mode = approval_mode.map(str::to_string);
+        let ext_json = ext.and_then(|e| serde_json::to_string(&e).ok());
         self.engine.catalog.write_immediate(move |tx| {
             tx.execute(
                 "INSERT INTO sessions (
@@ -1688,6 +1755,23 @@ impl SqliteSessionStore {
                 ],
             )
             .map_err(io_err)?;
+            if let Some(json) = ext_json {
+                tx.execute(
+                    "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                     VALUES ('catalog_ext', ?1, ?2, ?3)
+                     ON CONFLICT(namespace, key) DO UPDATE SET
+                         value_json = excluded.value_json,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![s.id, json, s.updated_at_ms as i64],
+                )
+                .map_err(io_err)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM kv_state WHERE namespace = 'catalog_ext' AND key = ?1",
+                    params![s.id],
+                )
+                .map_err(io_err)?;
+            }
             Ok(())
         })?;
         bump_sqlite_catalog_epoch();
@@ -1786,6 +1870,7 @@ impl SqliteSessionStore {
                 Ok(())
             })?;
         invalidate_context_snapshot_cache(self.engine.data_dir(), &summary.id);
+        let ext = catalog_ext_from_meta_json(meta_json);
         self.upsert_catalog_summary(
             summary,
             shard_idx,
@@ -1793,6 +1878,7 @@ impl SqliteSessionStore {
             parent_call_id,
             preferred_model,
             approval_mode,
+            ext,
         )
     }
 
@@ -1935,6 +2021,157 @@ impl SqliteSessionStore {
         SQLITE_CATALOG_EPOCH.load(Ordering::Acquire).hash(&mut h);
         row.hash(&mut h);
         Ok(h.finish())
+    }
+
+    fn catalog_ext_index_ready(&self) -> io::Result<bool> {
+        self.engine.catalog.with_reader(|conn| {
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM kv_state WHERE namespace = 'app' AND key = 'catalog_ext_v1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(io_err)?;
+            Ok(val.is_some())
+        })
+    }
+
+    /// One-time backfill mirroring optional `SessionMeta` listing fields
+    /// (`fork_root_id`, `reasoning_effort`, `thinking_budget`) into `catalog.db` so
+    /// subsequent cold catalog scans open zero shard DBs.
+    fn ensure_catalog_ext_index(&self) -> io::Result<()> {
+        if self.catalog_ext_index_ready()? {
+            return Ok(());
+        }
+        static BACKFILL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = BACKFILL_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.catalog_ext_index_ready()? {
+            return Ok(());
+        }
+        let by_shard: std::collections::BTreeMap<usize, std::collections::HashSet<String>> =
+            self.engine.catalog.with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id, shard_id FROM sessions WHERE deleted_at_ms IS NULL")
+                    .map_err(io_err)?;
+                let mut map: std::collections::BTreeMap<usize, std::collections::HashSet<String>> =
+                    std::collections::BTreeMap::new();
+                let mut rows = stmt.query([]).map_err(io_err)?;
+                while let Some(row) = rows.next().map_err(io_err)? {
+                    let sid: String = row.get(0).map_err(io_err)?;
+                    let shard_id = row.get::<_, i64>(1).map_err(io_err)?.max(0) as usize;
+                    if shard_id < self.engine.shard_count() {
+                        map.entry(shard_id).or_default().insert(sid);
+                    }
+                }
+                Ok(map)
+            })?;
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for (shard_idx, active_ids) in by_shard {
+            if active_ids.is_empty() {
+                continue;
+            }
+            let shard_rows: Vec<(String, String)> =
+                self.engine.shard_at(shard_idx)?.with_reader(|conn| {
+                    let mut stmt = conn
+                        .prepare("SELECT id, meta_json FROM session_heads")
+                        .map_err(io_err)?;
+                    let out = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(io_err)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(io_err)?;
+                    Ok(out)
+                })?;
+            for (sid, meta_json) in shard_rows {
+                if !active_ids.contains(&sid) {
+                    continue;
+                }
+                if let Some(ext) = catalog_ext_from_meta_json(&meta_json) {
+                    if let Ok(json) = serde_json::to_string(&ext) {
+                        updates.push((sid, json));
+                    }
+                }
+            }
+        }
+        let ts = now_ms().max(0);
+        self.engine.catalog.write_immediate(move |tx| {
+            for (sid, json) in updates {
+                tx.execute(
+                    "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                     VALUES ('catalog_ext', ?1, ?2, ?3)
+                     ON CONFLICT(namespace, key) DO UPDATE SET
+                         value_json = excluded.value_json,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![sid, json, ts],
+                )
+                .map_err(io_err)?;
+            }
+            tx.execute(
+                "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                 VALUES ('app', 'catalog_ext_v1', '1', ?1)
+                 ON CONFLICT(namespace, key) DO UPDATE SET
+                     value_json = '1',
+                     updated_at_ms = excluded.updated_at_ms",
+                params![ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    /// List all non-deleted session catalog entries directly from `catalog.db`
+    /// without waking any cold shard DB once the one-time `catalog_ext_v1` backfill ran.
+    pub fn list_catalog_rows(&self) -> io::Result<Vec<CatalogSessionRow>> {
+        self.ensure_catalog_ext_index()?;
+        self.engine.catalog.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id, s.project_bucket, s.working_dir, s.name, s.origin,
+                            s.preferred_model, s.approval_mode, s.turn_count, s.message_count,
+                            s.created_at_ms, s.updated_at_ms, k.value_json
+                     FROM sessions s
+                     LEFT JOIN kv_state k
+                       ON k.namespace = 'catalog_ext' AND k.key = s.id
+                     WHERE s.deleted_at_ms IS NULL
+                     ORDER BY s.updated_at_ms DESC, s.project_bucket, s.id",
+                )
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| {
+                    let ext_json: Option<String> = row.get(11)?;
+                    let ext: CatalogExtMeta = ext_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    Ok(CatalogSessionRow {
+                        id: row.get(0)?,
+                        project_bucket: row.get(1)?,
+                        working_dir: row.get(2)?,
+                        name: row.get(3)?,
+                        origin: row.get(4)?,
+                        preferred_model: row.get(5)?,
+                        approval_mode: row.get(6)?,
+                        turn_count: row.get::<_, i64>(7)?.max(0) as u64,
+                        message_count: row.get::<_, i64>(8)?.max(0) as u64,
+                        created_at_ms: row.get(9)?,
+                        updated_at_ms: row.get(10)?,
+                        fork_root_id: ext.fork_root_id,
+                        reasoning_effort: ext.reasoning_effort,
+                        thinking_budget: ext.thinking_budget,
+                    })
+                })
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            Ok(out)
+        })
     }
 
     pub fn list_all_catalog_metas(&self) -> io::Result<Vec<(String, String)>> {
@@ -2466,6 +2703,11 @@ impl SqliteSessionStore {
             .map_err(io_err)?;
             tx.execute(
                 "DELETE FROM kv_state WHERE namespace = 'inflight_snapshot' AND key = ?1",
+                params![sid_cat],
+            )
+            .map_err(io_err)?;
+            tx.execute(
+                "DELETE FROM kv_state WHERE namespace = 'catalog_ext' AND key = ?1",
                 params![sid_cat],
             )
             .map_err(io_err)?;
@@ -3496,6 +3738,101 @@ mod tests {
             .delete_session_doc("s-present", "snapshot_inflight")
             .unwrap();
         assert!(!store.has_inflight_snapshot_indexed("s-present").unwrap());
+        engine.graceful_shutdown();
+    }
+
+    #[test]
+    fn list_catalog_rows_reads_strictly_from_catalog_after_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let blobs = Arc::new(GlobalBlobStore::open(data_dir.join("blobs")).unwrap());
+        let mk_summary = |id: &str, name: &str| SqliteSessionSummary {
+            id: id.to_string(),
+            shard_id: 0,
+            project_bucket: "bucket-a".to_string(),
+            working_dir: "E:/repo".to_string(),
+            name: name.to_string(),
+            origin: "manual".to_string(),
+            parent_id: None,
+            turn_count: 2,
+            message_count: 5,
+            has_error: false,
+            generation: 1,
+            created_at_ms: 1000,
+            last_sent_at_ms: 2000,
+            updated_at_ms: 2000,
+        };
+        {
+            let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(4)).unwrap());
+            let store = SqliteSessionStore::new(Arc::clone(&engine), Arc::clone(&blobs));
+            let s_ext = mk_summary("s-ext", "Extended");
+            let meta_ext = serde_json::json!({
+                "id": "s-ext",
+                "fork_info": { "root_id": "root-1", "independent": false },
+                "reasoning_effort": "high",
+                "thinking_budget": 4096
+            })
+            .to_string();
+            store
+                .commit_session_aggregate(
+                    &s_ext,
+                    &meta_ext,
+                    None,
+                    None,
+                    Some("m1"),
+                    Some("auto"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let s_indep = mk_summary("s-indep", "Independent Fork");
+            let meta_indep = serde_json::json!({
+                "id": "s-indep",
+                "fork_info": { "root_id": "root-2", "independent": true }
+            })
+            .to_string();
+            store
+                .commit_session_aggregate(&s_indep, &meta_indep, None, None, None, None, None, None)
+                .unwrap();
+            // Simulate pre-upgrade DB missing `catalog_ext_v1` and `catalog_ext`.
+            engine
+                .catalog
+                .write_immediate(|tx| {
+                    tx.execute(
+                        "DELETE FROM kv_state WHERE namespace IN ('app', 'catalog_ext') AND key IN ('catalog_ext_v1', 's-ext')",
+                        [],
+                    )
+                    .map_err(io_err)?;
+                    Ok(())
+                })
+                .unwrap();
+            let rows = store.list_catalog_rows().unwrap();
+            assert_eq!(rows.len(), 2);
+            let ext = rows.iter().find(|r| r.id == "s-ext").unwrap();
+            assert_eq!(ext.fork_root_id.as_deref(), Some("root-1"));
+            assert_eq!(ext.reasoning_effort.as_deref(), Some("high"));
+            assert_eq!(ext.thinking_budget, Some(4096));
+            let indep = rows.iter().find(|r| r.id == "s-indep").unwrap();
+            assert_eq!(indep.fork_root_id, None);
+            engine.graceful_shutdown();
+        }
+        // Reopen fresh: listing entire catalog must open zero shards.
+        let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(4)).unwrap());
+        let store = SqliteSessionStore::new(Arc::clone(&engine), blobs);
+        assert_eq!(engine.open_shard_count(), 0);
+        let rows = store.list_catalog_rows().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            engine.open_shard_count(),
+            0,
+            "cold catalog scan must read strictly from catalog.db"
+        );
+        let ext = rows.iter().find(|r| r.id == "s-ext").unwrap();
+        assert_eq!(ext.preferred_model.as_deref(), Some("m1"));
+        assert_eq!(ext.approval_mode.as_deref(), Some("auto"));
+        assert_eq!(ext.fork_root_id.as_deref(), Some("root-1"));
+        assert_eq!(ext.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(ext.thinking_budget, Some(4096));
         engine.graceful_shutdown();
     }
 }

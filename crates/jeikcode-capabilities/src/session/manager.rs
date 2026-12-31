@@ -5830,25 +5830,33 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
                     }
                 }
                 let mut scan = CatalogScan::default();
-                if let Ok(rows) = store.list_all_catalog_metas() {
-                    for (bucket, json) in rows {
-                        if let Ok(meta) =
-                            deserialize::<SessionMeta>(json.as_bytes(), "session meta")
-                        {
-                            if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
-                                let id = meta.id.clone();
-                                if let Some(entry) = catalog_entry(
-                                    bucket,
-                                    id,
-                                    CatalogAggregate {
-                                        native: Some(meta),
-                                        legacy: None,
-                                    },
-                                ) {
-                                    scan.entries.push(entry);
-                                }
-                            }
-                        }
+                if let Ok(rows) = store.list_catalog_rows() {
+                    for row in rows {
+                        let origin = match row.origin.as_str() {
+                            "scheduled" => SessionOrigin::Scheduled,
+                            "protocol" => SessionOrigin::Protocol,
+                            "subagent" => SessionOrigin::Subagent,
+                            _ => SessionOrigin::Manual,
+                        };
+                        scan.entries.push(CatalogEntry {
+                            id: row.id,
+                            name: row.name,
+                            fork_root_id: row.fork_root_id,
+                            project_bucket: row.project_bucket,
+                            working_dir: crate::pathnorm::strip_verbatim_path(Path::new(
+                                &row.working_dir,
+                            )),
+                            created_at_ms: row.created_at_ms,
+                            updated_at_ms: row.updated_at_ms,
+                            message_count: row.message_count as usize,
+                            turn_count: row.turn_count as usize,
+                            preferred_model: row.preferred_model,
+                            approval_mode: row.approval_mode,
+                            reasoning_effort: row.reasoning_effort,
+                            thinking_budget: row.thinking_budget,
+                            origin,
+                            presence: CatalogPresence::NativeOnly,
+                        });
                     }
                 }
                 scan.entries.sort_by(|a, b| {
