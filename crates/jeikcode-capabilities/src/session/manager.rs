@@ -870,6 +870,10 @@ pub struct ContextBreakdownStats {
     #[serde(default)]
     pub user_prompt: usize,
     #[serde(default)]
+    pub skills_prompt: usize,
+    #[serde(default)]
+    pub mcp_prompt: usize,
+    #[serde(default)]
     pub tool_defs: usize,
     #[serde(default)]
     pub user_request: usize,
@@ -11507,6 +11511,8 @@ mod tests {
                     prompt: 659_934,
                     system_prompt: 3_019,
                     user_prompt: 2_720,
+                    skills_prompt: 420,
+                    mcp_prompt: 680,
                     tool_defs: 3_997,
                     user_request: 16_664,
                     model_output: 107_890,
@@ -11536,6 +11542,8 @@ mod tests {
         assert_eq!(patch["turn_output"], 349);
         assert_eq!(patch["turn_tool"], 148);
         assert_eq!(patch["context_breakdown"]["system_prompt"], 3_019);
+        assert_eq!(patch["context_breakdown"]["skills_prompt"], 420);
+        assert_eq!(patch["context_breakdown"]["mcp_prompt"], 680);
 
         let second = manager
             .update_telemetry("s1", |telemetry| {

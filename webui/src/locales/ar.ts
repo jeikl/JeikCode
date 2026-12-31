@@ -1392,6 +1392,8 @@ export const ar: Record<keyof typeof en, string> = {
   'tokens.estimatedCache': 'الذاكرة المؤقتة الحالية',
   'tokens.breakdownSystemPrompt': 'موجه النظام',
   'tokens.breakdownUserPrompt': 'موجه المستخدم',
+  'tokens.breakdownSkillsPrompt': 'موجه المهارات',
+  'tokens.breakdownMcpPrompt': 'موجه MCP',
   'tokens.breakdownToolDefs': 'أوصاف الأدوات',
   'tokens.breakdownUserRequest': 'طلبات المستخدم',
   'tokens.breakdownModelOutput': 'إخراج النموذج',

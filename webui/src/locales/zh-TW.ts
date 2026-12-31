@@ -1392,6 +1392,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'tokens.estimatedCache': '目前快取',
   'tokens.breakdownSystemPrompt': '系統提示詞',
   'tokens.breakdownUserPrompt': '使用者提示詞',
+  'tokens.breakdownSkillsPrompt': '技能提示詞',
+  'tokens.breakdownMcpPrompt': 'MCP 提示詞',
   'tokens.breakdownToolDefs': '工具描述',
   'tokens.breakdownUserRequest': '使用者請求',
   'tokens.breakdownModelOutput': '模型輸出',

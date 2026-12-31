@@ -596,6 +596,8 @@ fn observe_runtime_telemetry(
                         prompt: normalized.prompt,
                         system_prompt: normalized.system_prompt,
                         user_prompt: normalized.user_prompt,
+                        skills_prompt: normalized.skills_prompt,
+                        mcp_prompt: normalized.mcp_prompt,
                         tool_defs: normalized.tool_defs,
                         user_request: normalized.user_request,
                         model_output: normalized.model_output,

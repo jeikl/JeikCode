@@ -1226,6 +1226,8 @@ export const vi: Record<keyof typeof en, string> = {
   'tokens.cacheFrameTooltip': 'Lượt khung mới nhất trúng bộ nhớ đệm: {cached} / {prompt} ({pct})\nTiết kiệm trong lượt: {loopCached} / {loopPrompt} ({loopPct})',
   'tokens.breakdownSystemPrompt': 'Lời nhắc hệ thống',
   'tokens.breakdownUserPrompt': 'Lời nhắc người dùng',
+  'tokens.breakdownSkillsPrompt': 'Lời nhắc kỹ năng',
+  'tokens.breakdownMcpPrompt': 'Lời nhắc MCP',
   'tokens.breakdownToolDefs': 'Mô tả công cụ',
   'tokens.breakdownUserRequest': 'Yêu cầu người dùng',
   'tokens.breakdownModelOutput': 'Đầu ra mô hình',

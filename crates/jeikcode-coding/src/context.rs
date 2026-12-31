@@ -25,6 +25,8 @@ use crate::runtime::RuntimeContextStats;
 pub struct RequestBreakdownEstimate {
     pub system_prompt: usize,
     pub user_prompt: usize,
+    pub skills_prompt: usize,
+    pub mcp_prompt: usize,
     pub tool_defs: usize,
     pub user_request: usize,
     pub model_output: usize,
@@ -39,6 +41,10 @@ pub struct ContextBreakdown {
     pub prompt: usize,
     pub system_prompt: usize,
     pub user_prompt: usize,
+    #[serde(default)]
+    pub skills_prompt: usize,
+    #[serde(default)]
+    pub mcp_prompt: usize,
     pub tool_defs: usize,
     pub user_request: usize,
     pub model_output: usize,
@@ -103,6 +109,18 @@ fn estimate_tool_defs_tokens(tools: &[ToolDef]) -> usize {
     (byte_count / 4).max(1)
 }
 
+fn is_skills_prompt_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<available_skills>") || trimmed.starts_with("=== AVAILABLE SKILLS")
+}
+
+fn is_mcp_prompt_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<mcp_server_instructions>")
+        || trimmed.starts_with("<mcp-server-instructions>")
+        || trimmed.starts_with("=== MCP SERVER INSTRUCTIONS")
+}
+
 fn estimate_messages_breakdown(
     messages: &[&Message],
     split_frozen_prefix: bool,
@@ -110,7 +128,15 @@ fn estimate_messages_breakdown(
     let mut out = RequestBreakdownEstimate::default();
     let mut idx = 0;
     while idx < messages.len() && messages[idx].role == Role::System {
-        out.system_prompt += messages[idx].estimate_tokens() as usize;
+        let tokens = messages[idx].estimate_tokens() as usize;
+        // 兼容旧版 v1 快照中仍在 System 角色下的 Skills / MCP 块。
+        if is_skills_prompt_text(&messages[idx].text) {
+            out.skills_prompt += tokens;
+        } else if is_mcp_prompt_text(&messages[idx].text) {
+            out.mcp_prompt += tokens;
+        } else {
+            out.system_prompt += tokens;
+        }
         idx += 1;
     }
     if split_frozen_prefix {
@@ -122,7 +148,14 @@ fn estimate_messages_breakdown(
             && messages[idx].synthetic
             && !is_compaction_anchor_text(&messages[idx].text)
         {
-            out.user_prompt += messages[idx].estimate_tokens() as usize;
+            let tokens = messages[idx].estimate_tokens() as usize;
+            if is_skills_prompt_text(&messages[idx].text) {
+                out.skills_prompt += tokens;
+            } else if is_mcp_prompt_text(&messages[idx].text) {
+                out.mcp_prompt += tokens;
+            } else {
+                out.user_prompt += tokens;
+            }
             idx += 1;
         }
     }
@@ -159,6 +192,8 @@ pub fn normalize_breakdown(
 ) -> ContextBreakdown {
     let raw_total = raw.system_prompt
         + raw.user_prompt
+        + raw.skills_prompt
+        + raw.mcp_prompt
         + raw.tool_defs
         + raw.user_request
         + raw.model_output
@@ -169,6 +204,8 @@ pub fn normalize_breakdown(
             prompt: raw_total,
             system_prompt: raw.system_prompt,
             user_prompt: raw.user_prompt,
+            skills_prompt: raw.skills_prompt,
+            mcp_prompt: raw.mcp_prompt,
             tool_defs: raw.tool_defs,
             user_request: raw.user_request,
             model_output: raw.model_output,
@@ -177,16 +214,45 @@ pub fn normalize_breakdown(
             other: 0,
         };
     }
-    let fixed_raw = raw.system_prompt + raw.user_prompt + raw.tool_defs;
-    let (system_prompt, user_prompt, tool_defs) = if fixed_raw > prompt_tokens {
-        let system = prompt_tokens.saturating_mul(raw.system_prompt) / fixed_raw;
-        let user = prompt_tokens.saturating_mul(raw.user_prompt) / fixed_raw;
-        let tools = prompt_tokens.saturating_sub(system).saturating_sub(user);
-        (system, user, tools)
-    } else {
-        (raw.system_prompt, raw.user_prompt, raw.tool_defs)
-    };
-    let fixed = system_prompt + user_prompt + tool_defs;
+    let fixed_raw =
+        raw.system_prompt + raw.user_prompt + raw.skills_prompt + raw.mcp_prompt + raw.tool_defs;
+    let (system_prompt, user_prompt, skills_prompt, mcp_prompt, tool_defs) =
+        if fixed_raw > prompt_tokens {
+            let mut system = prompt_tokens.saturating_mul(raw.system_prompt) / fixed_raw;
+            let mut user = prompt_tokens.saturating_mul(raw.user_prompt) / fixed_raw;
+            let mut skills = prompt_tokens.saturating_mul(raw.skills_prompt) / fixed_raw;
+            let mut mcp = prompt_tokens.saturating_mul(raw.mcp_prompt) / fixed_raw;
+            let mut tools = prompt_tokens.saturating_mul(raw.tool_defs) / fixed_raw;
+            let remainder = prompt_tokens
+                .saturating_sub(system)
+                .saturating_sub(user)
+                .saturating_sub(skills)
+                .saturating_sub(mcp)
+                .saturating_sub(tools);
+            if remainder > 0 {
+                if raw.tool_defs > 0 {
+                    tools += remainder;
+                } else if raw.system_prompt > 0 {
+                    system += remainder;
+                } else if raw.user_prompt > 0 {
+                    user += remainder;
+                } else if raw.mcp_prompt > 0 {
+                    mcp += remainder;
+                } else {
+                    skills += remainder;
+                }
+            }
+            (system, user, skills, mcp, tools)
+        } else {
+            (
+                raw.system_prompt,
+                raw.user_prompt,
+                raw.skills_prompt,
+                raw.mcp_prompt,
+                raw.tool_defs,
+            )
+        };
+    let fixed = system_prompt + user_prompt + skills_prompt + mcp_prompt + tool_defs;
     let remaining = prompt_tokens.saturating_sub(fixed);
     let cold_summary = raw.cold_summary.min(remaining);
     let pool = remaining - cold_summary;
@@ -215,6 +281,8 @@ pub fn normalize_breakdown(
         prompt: prompt_tokens,
         system_prompt,
         user_prompt,
+        skills_prompt,
+        mcp_prompt,
         tool_defs,
         user_request,
         model_output,
@@ -777,9 +845,13 @@ mod tests {
 
         let breakdown = normalize_breakdown(estimate, 1_000);
         assert_eq!(breakdown.prompt, 1_000);
+        assert_eq!(breakdown.skills_prompt, 0);
+        assert_eq!(breakdown.mcp_prompt, 0);
         assert_eq!(
             breakdown.system_prompt
                 + breakdown.user_prompt
+                + breakdown.skills_prompt
+                + breakdown.mcp_prompt
                 + breakdown.tool_defs
                 + breakdown.user_request
                 + breakdown.model_output
@@ -787,6 +859,93 @@ mod tests {
                 + breakdown.cold_summary
                 + breakdown.other,
             1_000
+        );
+    }
+
+    #[test]
+    fn request_breakdown_separates_skills_and_mcp_from_user_prompt() {
+        let sys = Message::system("System persona");
+        let skills =
+            Message::synthetic_user("<available_skills>\n- rust: Rust skill\n</available_skills>");
+        let mcp = Message::synthetic_user(
+            "<mcp_server_instructions>\n- rea: Reverse engineering\n</mcp_server_instructions>",
+        );
+        let prefs = Message::synthetic_user(
+            "<user_preferences>\nPrefer concise answers.\n</user_preferences>",
+        );
+        let first_user = Message::user("Fix it");
+        let messages = vec![sys, skills, mcp, prefs, first_user];
+        let tools = vec![jeikcode_kernel::tool::ToolDef {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+
+        let estimate = estimate_request_breakdown(&messages, &tools);
+        assert_eq!(
+            estimate.system_prompt,
+            messages[0].estimate_tokens() as usize
+        );
+        assert_eq!(
+            estimate.skills_prompt,
+            messages[1].estimate_tokens() as usize
+        );
+        assert_eq!(estimate.mcp_prompt, messages[2].estimate_tokens() as usize);
+        assert_eq!(estimate.user_prompt, messages[3].estimate_tokens() as usize);
+        assert_eq!(
+            estimate.user_request,
+            messages[4].estimate_tokens() as usize
+        );
+
+        let normal = normalize_breakdown(estimate, 1_000);
+        assert_eq!(
+            normal.system_prompt
+                + normal.user_prompt
+                + normal.skills_prompt
+                + normal.mcp_prompt
+                + normal.tool_defs
+                + normal.user_request
+                + normal.model_output
+                + normal.tool_result
+                + normal.cold_summary
+                + normal.other,
+            1_000
+        );
+        assert_eq!(normal.skills_prompt, estimate.skills_prompt);
+        assert_eq!(normal.mcp_prompt, estimate.mcp_prompt);
+
+        let clamped = normalize_breakdown(estimate, 10);
+        assert_eq!(
+            clamped.system_prompt
+                + clamped.user_prompt
+                + clamped.skills_prompt
+                + clamped.mcp_prompt
+                + clamped.tool_defs
+                + clamped.user_request
+                + clamped.model_output
+                + clamped.tool_result
+                + clamped.cold_summary
+                + clamped.other,
+            10
+        );
+
+        let no_skills_no_mcp = super::RequestBreakdownEstimate {
+            system_prompt: 40,
+            user_prompt: 30,
+            skills_prompt: 0,
+            mcp_prompt: 0,
+            tool_defs: 0,
+            user_request: 0,
+            model_output: 0,
+            tool_result: 0,
+            cold_summary: 0,
+        };
+        let clamped_absent = normalize_breakdown(no_skills_no_mcp, 5);
+        assert_eq!(clamped_absent.skills_prompt, 0);
+        assert_eq!(clamped_absent.mcp_prompt, 0);
+        assert_eq!(
+            clamped_absent.system_prompt + clamped_absent.user_prompt + clamped_absent.tool_defs,
+            5
         );
     }
 }

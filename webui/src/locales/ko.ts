@@ -1392,6 +1392,8 @@ export const ko: Record<keyof typeof en, string> = {
   'tokens.estimatedCache': '현재 캐시',
   'tokens.breakdownSystemPrompt': '시스템 프롬프트',
   'tokens.breakdownUserPrompt': '사용자 프롬프트',
+  'tokens.breakdownSkillsPrompt': '스킬 프롬프트',
+  'tokens.breakdownMcpPrompt': 'MCP 프롬프트',
   'tokens.breakdownToolDefs': '도구 정의',
   'tokens.breakdownUserRequest': '사용자 요청',
   'tokens.breakdownModelOutput': '모델 출력',

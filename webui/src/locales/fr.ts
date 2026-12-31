@@ -1392,6 +1392,8 @@ export const fr: Record<keyof typeof en, string> = {
   'tokens.estimatedCache': 'Cache actuel',
   'tokens.breakdownSystemPrompt': 'Prompt système',
   'tokens.breakdownUserPrompt': 'Prompt utilisateur',
+  'tokens.breakdownSkillsPrompt': 'Prompt des compétences',
+  'tokens.breakdownMcpPrompt': 'Prompt MCP',
   'tokens.breakdownToolDefs': 'Définitions d’outils',
   'tokens.breakdownUserRequest': 'Requêtes utilisateur',
   'tokens.breakdownModelOutput': 'Sortie du modèle',

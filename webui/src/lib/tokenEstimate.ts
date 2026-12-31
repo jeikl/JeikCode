@@ -32,6 +32,8 @@ export interface ContextBreakdown {
   prompt: number;
   systemPrompt: number;
   userPrompt: number;
+  skillsPrompt: number;
+  mcpPrompt: number;
   toolDefs: number;
   userRequest: number;
   modelOutput: number;
@@ -46,6 +48,8 @@ export interface ContextBreakdownWire {
   prompt?: number;
   system_prompt?: number;
   user_prompt?: number;
+  skills_prompt?: number;
+  mcp_prompt?: number;
   tool_defs?: number;
   user_request?: number;
   model_output?: number;
@@ -66,6 +70,8 @@ export function contextBreakdownFromWireFields(
     prompt: raw.prompt,
     systemPrompt: num(raw.system_prompt),
     userPrompt: num(raw.user_prompt),
+    skillsPrompt: num(raw.skills_prompt),
+    mcpPrompt: num(raw.mcp_prompt),
     toolDefs: num(raw.tool_defs),
     userRequest: num(raw.user_request),
     modelOutput: num(raw.model_output),

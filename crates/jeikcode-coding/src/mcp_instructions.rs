@@ -10,6 +10,8 @@ use jeikcode_kernel::tool::ToolDef;
 
 pub const MCP_INSTRUCTIONS_HEADER: &str = "<mcp_server_instructions>";
 
+const MCP_INSTRUCTIONS_GUIDANCE: &str = "When no relevant skill applies, infer the tools most relevant to the user's request from the tool names or server descriptions below, and prioritize `mcp_search` and `mcp_call`.";
+
 /// Injects the configured MCP server catalog into the frozen user prefix.
 /// Server summaries come from local configuration and tool names come from
 /// background discovery. Server-provided instructions are not projected.
@@ -48,7 +50,7 @@ impl McpInstructionsHook {
             return None;
         }
         Some(format!(
-            "{MCP_INSTRUCTIONS_HEADER}\n{}\n</mcp_server_instructions>",
+            "{MCP_INSTRUCTIONS_HEADER}\n{MCP_INSTRUCTIONS_GUIDANCE}\n{}\n</mcp_server_instructions>",
             format_server_catalog(&servers)
         ))
     }
@@ -250,6 +252,9 @@ mod tests {
         let hook = McpInstructionsHook::new(vec![Arc::clone(&registry)]);
         let mut convo = convo_with_persona();
         hook.session_start(&mut convo, false).await;
+        assert!(convo.messages[1].text.starts_with(&format!(
+            "{MCP_INSTRUCTIONS_HEADER}\n{MCP_INSTRUCTIONS_GUIDANCE}\n"
+        )));
         hook.on_request(&[], &[], &ChatOptions::default(), &TurnCtx::default())
             .await;
 

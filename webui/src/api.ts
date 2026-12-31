@@ -1056,6 +1056,8 @@ export type SSEEvent =
       prompt: number;
       system_prompt: number;
       user_prompt: number;
+      skills_prompt?: number;
+      mcp_prompt?: number;
       tool_defs: number;
       user_request: number;
       model_output: number;
@@ -2378,6 +2380,8 @@ export interface SessionTokenUsage {
     prompt: number;
     system_prompt: number;
     user_prompt: number;
+    skills_prompt?: number;
+    mcp_prompt?: number;
     tool_defs: number;
     user_request: number;
     model_output: number;

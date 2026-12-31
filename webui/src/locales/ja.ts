@@ -1392,6 +1392,8 @@ export const ja: Record<keyof typeof en, string> = {
   'tokens.estimatedCache': '現在のキャッシュ',
   'tokens.breakdownSystemPrompt': 'システムプロンプト',
   'tokens.breakdownUserPrompt': 'ユーザープロンプト',
+  'tokens.breakdownSkillsPrompt': 'スキルプロンプト',
+  'tokens.breakdownMcpPrompt': 'MCP プロンプト',
   'tokens.breakdownToolDefs': 'ツール定義',
   'tokens.breakdownUserRequest': 'ユーザーリクエスト',
   'tokens.breakdownModelOutput': 'モデル出力',

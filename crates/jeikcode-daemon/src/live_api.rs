@@ -2800,6 +2800,10 @@ pub(crate) enum LiveWireEvent {
         prompt: usize,
         system_prompt: usize,
         user_prompt: usize,
+        #[serde(default)]
+        skills_prompt: usize,
+        #[serde(default)]
+        mcp_prompt: usize,
         tool_defs: usize,
         user_request: usize,
         model_output: usize,
@@ -3579,6 +3583,8 @@ impl NativeLiveWireProjector {
                 prompt: breakdown.prompt,
                 system_prompt: breakdown.system_prompt,
                 user_prompt: breakdown.user_prompt,
+                skills_prompt: breakdown.skills_prompt,
+                mcp_prompt: breakdown.mcp_prompt,
                 tool_defs: breakdown.tool_defs,
                 user_request: breakdown.user_request,
                 model_output: breakdown.model_output,

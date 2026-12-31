@@ -232,6 +232,28 @@ test('压缩与输入构成：context_compacted 重写占用并清空旧 breakdo
   const breakdown = reduceReplayContextBreakdown(frames);
   assert.deepEqual(breakdown, { applied: true, value: null });
 
+  const withSkillsAndMcp: SSEEvent[] = [
+    {
+      type: 'context_breakdown',
+      prompt: 280_000,
+      system_prompt: 1,
+      user_prompt: 2,
+      skills_prompt: 15,
+      mcp_prompt: 25,
+      tool_defs: 3,
+      user_request: 4,
+      model_output: 5,
+      tool_result: 6,
+      cold_summary: 7,
+      other: 8,
+      request_id: 9,
+    },
+  ];
+  const parsedWithSkillsAndMcp = reduceReplayContextBreakdown(withSkillsAndMcp);
+  assert.equal(parsedWithSkillsAndMcp?.applied, true);
+  assert.equal(parsedWithSkillsAndMcp?.value?.skillsPrompt, 15);
+  assert.equal(parsedWithSkillsAndMcp?.value?.mcpPrompt, 25);
+
   const after: SSEEvent[] = [
     ...frames,
     {
@@ -251,6 +273,8 @@ test('压缩与输入构成：context_compacted 重写占用并清空旧 breakdo
   const nextBreakdown = reduceReplayContextBreakdown(after);
   assert.equal(nextBreakdown?.applied, true);
   assert.equal(nextBreakdown?.value?.prompt, 280_000);
+  assert.equal(nextBreakdown?.value?.skillsPrompt, 0);
+  assert.equal(nextBreakdown?.value?.mcpPrompt, 0);
 });
 
 test('session_status 回放取有序末态：sleeping 之后仍输出 running 时解除休眠', () => {

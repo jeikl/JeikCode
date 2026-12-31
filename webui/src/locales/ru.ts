@@ -1392,6 +1392,8 @@ export const ru: Record<keyof typeof en, string> = {
   'tokens.estimatedCache': 'Текущий кэш',
   'tokens.breakdownSystemPrompt': 'Системный промпт',
   'tokens.breakdownUserPrompt': 'Пользовательский промпт',
+  'tokens.breakdownSkillsPrompt': 'Промпт навыков',
+  'tokens.breakdownMcpPrompt': 'Промпт MCP',
   'tokens.breakdownToolDefs': 'Описание инструментов',
   'tokens.breakdownUserRequest': 'Запросы пользователя',
   'tokens.breakdownModelOutput': 'Вывод модели',

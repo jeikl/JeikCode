@@ -1880,6 +1880,8 @@ export function Chat({
       prompt: 0,
       systemPrompt: 0,
       userPrompt: 0,
+      skillsPrompt: 0,
+      mcpPrompt: 0,
       toolDefs: 0,
       userRequest: 0,
       modelOutput: 0,
@@ -17860,6 +17862,12 @@ export function Chat({
                   ? [
                       { key: 'system', color: '#6b7280', label: t('tokens.breakdownSystemPrompt'), value: contextBreakdown.systemPrompt },
                       { key: 'userPrompt', color: '#8b5cf6', label: t('tokens.breakdownUserPrompt'), value: contextBreakdown.userPrompt },
+                      ...(contextBreakdown.skillsPrompt > 0
+                        ? [{ key: 'skillsPrompt', color: '#ec4899', label: t('tokens.breakdownSkillsPrompt'), value: contextBreakdown.skillsPrompt }]
+                        : []),
+                      ...(contextBreakdown.mcpPrompt > 0
+                        ? [{ key: 'mcpPrompt', color: '#14b8a6', label: t('tokens.breakdownMcpPrompt'), value: contextBreakdown.mcpPrompt }]
+                        : []),
                       { key: 'toolDefs', color: '#0ea5e9', label: t('tokens.breakdownToolDefs'), value: contextBreakdown.toolDefs },
                       { key: 'userRequest', color: '#f59e0b', label: t('tokens.breakdownUserRequest'), value: contextBreakdown.userRequest },
                       { key: 'modelOutput', color: '#10a37f', label: t('tokens.breakdownModelOutput'), value: contextBreakdown.modelOutput },
