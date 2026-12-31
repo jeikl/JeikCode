@@ -450,51 +450,21 @@ pub(crate) fn strip_tool_result_diff_for_model(text: &str) -> std::borrow::Cow<'
     std::borrow::Cow::Borrowed(text)
 }
 
-/// Map an HTTP error status to a plain-language headline so the TUI shows the
-/// *cause*, not a bare `HTTP 401:` (which, when the server returns an empty
-/// body, carried no hint at all). Shared by every provider protocol
-/// (openai-compat, Responses, Anthropic/Claude, Gemini) so the wording stays consistent
-/// regardless of which wire format hit the error.
+/// Format an HTTP error status cleanly without rewriting or dropping the raw
+/// upstream detail. Shared by every provider protocol (openai-compat,
+/// Responses, Anthropic/Claude, Gemini) so CLI, TUI, and WebUI surface the exact
+/// status code and provider message.
 ///
-/// 401/402 get a headline, and for those the provider's raw `detail` is
-/// deliberately DROPPED — the headline already says it and this short form folds
-/// cleanly into the interrupted-turn summary (`✗ 已中断：账户余额不足（HTTP 402）`).
-/// 403 and other responses stay raw because JeikCode reuses that status for
-/// session-concurrency conflicts and their structured reason must survive. 429
-/// must keep the literal `HTTP 429: ` prefix the kernel rate-limit path
-/// (`rate_limit_server_message`) strips. Everything else keeps
-/// `HTTP {code}: {detail}` (the detail is the only signal there).
+/// 429 keeps the literal `HTTP 429: ` prefix required by the kernel rate-limit
+/// path (`rate_limit_server_message`), and 403 preserves structured reasons such
+/// as session-concurrency conflicts.
 pub(crate) fn friendly_http_error(code: u16, detail: &str) -> String {
-    let headline = match code {
-        401 => jeikcode_config::i18n::format_agent_status_unauthorized(),
-        402 => jeikcode_config::i18n::format_agent_status_insufficient_balance(),
-        502 | 503 => {
-            let base = jeikcode_config::i18n::format_agent_status_upstream_unavailable();
-            return if detail.trim().is_empty()
-                || detail.trim() == "Bad Gateway"
-                || detail.trim() == "Service Unavailable"
-            {
-                format!("{base} (HTTP {code})")
-            } else {
-                format!("{base} (HTTP {code}): {detail}")
-            };
-        }
-        504 => {
-            let base = jeikcode_config::i18n::format_agent_status_response_timeout();
-            return if detail.trim().is_empty() || detail.trim() == "Gateway Timeout" {
-                format!("{base} (HTTP {code})")
-            } else {
-                format!("{base} (HTTP {code}): {detail}")
-            };
-        }
-        _ => {
-            if code != 429 && detail.trim().is_empty() {
-                return format!("HTTP {code}");
-            }
-            return format!("HTTP {code}: {detail}");
-        }
-    };
-    format!("{headline} (HTTP {code})")
+    let trimmed = detail.trim();
+    if code != 429 && trimmed.is_empty() {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {trimmed}")
+    }
 }
 
 // ---------------------------------------------------------------------------

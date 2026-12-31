@@ -523,13 +523,9 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 self.drop_transient();
                 let color = if self.caps.colors { SGR_RED } else { "" };
                 let reset = if self.caps.colors { SGR_RESET } else { "" };
-                let _ = writeln!(
-                    self.out,
-                    "{}[Error: {}]{}",
-                    color,
-                    scrub_controls(&msg),
-                    reset
-                );
+                let safe = scrub_controls(&msg);
+                let body = crate::i18n::t(crate::i18n::Msg::ErrorPrefix { msg: &safe });
+                let _ = writeln!(self.out, "{color}{body}{reset}");
             }
             UiLine::Warning(msg) => {
                 self.drop_transient();
