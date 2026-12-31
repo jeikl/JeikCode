@@ -21,6 +21,44 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.6 (2027-01-01)
+
+- **[MCP & Skills] Immediate Live Updates & Home-Directory Scope Accuracy**:
+  - Applied MCP and Skills toggles, edits, trust approvals, and reloads to active kept-alive sessions starting on the very next turn (including switching between zero and multiple enabled servers), without restarting unaffected healthy MCP connections.
+  - Preserved MCP server instructions and Skills catalogs reliably after live reloads or provider rebuilds, and fixed global Skills toggles so all active projects refresh consistently.
+  - Detected workspaces that share the global `~/.jeikcode/mcp.json` file (such as opening `~/`), preventing global settings from being mirrored as project overrides and hiding the redundant project toggle in the sidebar menu to match Skills.
+
+- **[WebUI & Auth] Fixed 401 Blank Screen**:
+  - Fixed a race condition where opening WebUI without valid credentials on `127.0.0.1` or other low-latency origins could leave a blank screen with no token prompt; the full-screen token unlock dialog now renders immediately across desktop, remote WebUI, and mobile PWA shortcuts while preserving external-change lock messages.
+
+- **[Providers & Stability] Raw Error Reporting & Fewer Unnecessary Rebuilds**:
+  - Reported concise raw upstream errors (including capped key-redacted response bodies, redirect targets, and DNS resolution details where relevant) for model fetching and chat stream failures without speculative troubleshooting hints, prevented `401` error bodies from being misclassified as blocked redirects, and unified plain-mode error prefixes with localized formatting.
+  - Avoided unnecessary provider rebuilds when unrelated global settings change and skipped redundant `config.toml` rewrites when first-turn defaults are unchanged.
+
+- **[CLI & TUI] AgentRAMBench Headless & Interactive Compatibility**:
+  - Added `-r` / `--resume <ID|latest>` and `-i` / `--initial-prompt <PROMPT>` options with help text localized across all 11 languages.
+  - Added automatic in-memory provider synthesis from `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, or `GOOGLE_GEMINI_BASE_URL` environment variables when unconfigured, plus `JEIKCODE_OFFLINE` to skip remote catalog fetches and update polling.
+  - Disabled interactive `request_user_input` prompts in headless and scheduled runs, added clean `SIGTERM` / `SIGINT` shutdown with bounded flush, printed the session ID on stderr with `-v`, and returned a non-zero exit code when hitting rate limits.
+
+---
+
+- **[MCP 与 Skills] 运行中即时生效与家目录作用域修复**：
+  - MCP 与 Skills 的开关、修改、信任与重载现已在保活会话的下一轮对话即时生效（含从 0 到多个、多个到 0 的切换），且不重启未受影响的健康 MCP 连接。
+  - 确保热重载或重建运行时后，MCP 服务说明与 Skills 目录不再丢失，并修复全局 Skills 开关仅刷新单项目的问题。
+  - 当工作目录与全局 `~/.jeikcode/mcp.json` 指向同一文件（例如在 `~/` 目录下）时，不再把全局禁用误镜像为项目级覆盖，并在侧栏右键菜单中统一隐藏多余的「项目」项以对齐 Skills。
+
+- **[WebUI 与鉴权] 修复 401 白屏问题**：
+  - 修复在 `127.0.0.1` 或其他低延迟地址无凭据访问时可能直接黑屏、不弹出令牌输入框的竞态问题；桌面端、异地 WebUI 与手机 PWA 快捷方式现均会立即展示全屏令牌解锁页，并保留桌面端外部修改锁定提示。
+
+- **[提供商与稳定性] 纯净上游报错与减少无效重建**：
+  - 模型拉取与聊天流式报错统一展示简洁的上游原文（含限长脱敏错误体、重定向目标及域名 DNS 解析结果），去掉猜测性排查提示；避免 `401` 响应体被误判为重定向拦截，并将纯文本模式错误前缀对齐本地化文案。
+  - 修改无关全局配置时不再误触发运行时重建，首轮默认模型参数未变化时跳过冗余的 `config.toml` 写盘。
+
+- **[CLI 与 TUI] AgentRAMBench 无头与交互兼容**：
+  - 新增 `-r` / `--resume <ID|latest>` 与 `-i` / `--initial-prompt <PROMPT>` 参数，并补齐全部 11 种语言的帮助文案。
+  - 支持在未配置提供商时从 `ANTHROPIC_BASE_URL`、`OPENAI_BASE_URL` 或 `GOOGLE_GEMINI_BASE_URL` 环境变量自动合成临时提供商，并新增 `JEIKCODE_OFFLINE` 离线模式跳过远程模型目录拉取与更新检查。
+  - 在无头与定时任务模式下禁用 `request_user_input` 交互提问，完善 `SIGTERM` / `SIGINT` 优雅退出刷盘，`-v` 模式下在 stderr 输出会话 ID，以及触发限流时返回非零退出码。
+
 ## v7.8.0-beta.5 (2026-12-31)
 
 - **[MCP & Skills] Search-and-Call Architecture, Scope Semantics & Memory Optimization**:
