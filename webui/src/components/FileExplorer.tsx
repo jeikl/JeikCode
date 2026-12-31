@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
+import { ChevronRight, LoaderCircle } from 'lucide-react';
 import {
   fetchFsTree,
   fetchFsSearch,
@@ -13,6 +14,7 @@ import {
 import { useSettings } from '../settings';
 import { showToast } from './Toast';
 import { ConfirmDialog } from './ConfirmDialog';
+import { FileTypeIcon } from './FileIcons';
 import { menuPointFromEvent } from '../lib/menuPosition';
 import { isLoopbackHost } from '../lib/displayPath';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -100,35 +102,6 @@ function setCachedTree(cwd: string, tree: TreeNode[]) {
       window.sessionStorage.setItem(STORAGE_PREFIX + cwd, JSON.stringify(tree));
     }
   } catch {}
-}
-
-function getFileIcon(name: string, isDir: boolean, expanded = false) {
-  if (isDir) {
-    return expanded ? '📂' : '📁';
-  }
-  const ext = name.split('.').pop()?.toLowerCase() || '';
-  switch (ext) {
-    case 'rs': return '🦀';
-    case 'ts':
-    case 'tsx': return '🔷';
-    case 'js':
-    case 'jsx': return '🟨';
-    case 'json': return '📋';
-    case 'md':
-    case 'markdown': return '📝';
-    case 'css':
-    case 'scss': return '🎨';
-    case 'html': return '🌐';
-    case 'toml':
-    case 'yaml':
-    case 'yml': return '⚙️';
-    case 'png':
-    case 'jpg':
-    case 'jpeg':
-    case 'gif':
-    case 'svg': return '🖼️';
-    default: return '📄';
-  }
 }
 
 interface GroupedSearchResults {
@@ -843,12 +816,18 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
           title={isIgnored ? `${node.path} (git-ignored)` : node.path}
         >
           {node.is_dir && (
-            <span class="file-tree-caret">
-              {node.loading ? '⏳' : node.expanded ? '▼' : '▶'}
+            <span class={'file-tree-caret' + (node.expanded ? ' expanded' : '')}>
+              {node.loading ? (
+                <LoaderCircle size={12} strokeWidth={2} class="file-tree-spinner" aria-hidden="true" />
+              ) : (
+                <ChevronRight size={12} strokeWidth={2} aria-hidden="true" />
+              )}
             </span>
           )}
           {!node.is_dir && <span class="file-tree-caret-empty" />}
-          <span class="file-tree-icon">{getFileIcon(node.name, node.is_dir, node.expanded)}</span>
+          <span class="file-tree-icon">
+            <FileTypeIcon name={node.name} isDir={node.is_dir} expanded={Boolean(node.expanded)} size={15} />
+          </span>
           <span class="file-tree-name">{node.name}</span>
         </div>
         {node.is_dir && node.expanded && node.children && (
@@ -1018,7 +997,12 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
                 onClick={() => setReplaceOpen((v) => !v)}
                 title="切换替换"
               >
-                {replaceOpen ? '▼' : '▶'}
+                <ChevronRight
+                  size={12}
+                  strokeWidth={2}
+                  class={'explorer-chevron' + (replaceOpen ? ' expanded' : '')}
+                  aria-hidden="true"
+                />
               </button>
               {replaceOpen && (
                 <div class="search-input-wrapper" style={{ flex: 1 }}>
@@ -1091,7 +1075,9 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
                       onClick={() => void handleSelectLocateItem(item)}
                       title={`${item.path} (点击打开并定位)`}
                     >
-                      <span class="file-tree-icon">{getFileIcon(item.name, item.is_dir, false)}</span>
+                      <span class="file-tree-icon">
+                        <FileTypeIcon name={item.name} isDir={item.is_dir} size={15} />
+                      </span>
                       <span class="file-locate-name">{item.name}</span>
                       <span class="file-locate-relpath" title={item.rel_path}>{item.rel_path}</span>
                       <span class="file-locate-badge">{item.is_dir ? 'DIR' : 'FILE'}</span>
@@ -1161,7 +1147,12 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
                         }}
                         onClick={() => toggleGroupExpand(group.file)}
                       >
-                        <span class="group-caret">{group.expanded ? '▼' : '▶'}</span>
+                        <span class={'group-caret' + (group.expanded ? ' expanded' : '')}>
+                          <ChevronRight size={12} strokeWidth={2} aria-hidden="true" />
+                        </span>
+                        <span class="group-file-icon">
+                          <FileTypeIcon name={group.fileName} size={14} />
+                        </span>
                         <span class="group-file-name" title={group.file}>{group.fileName}</span>
                         <span class="group-match-count">{group.items.length}</span>
                       </div>
@@ -1290,7 +1281,7 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
         <ConfirmDialog
           title={renameModal.node.is_dir ? t('explorer.renameFolderTitle') : t('explorer.renameFileTitle')}
           body={t('explorer.renamePrompt')}
-          icon="✏️"
+          icon="edit"
           confirmLabel={t('common.confirm') || '确定'}
           cancelLabel={t('common.cancel') || '取消'}
           danger={false}

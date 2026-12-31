@@ -1,4 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'preact/hooks';
+import { ChevronRight } from 'lucide-react';
 import {
   fetchFsRead,
   fetchFsWrite,
@@ -1956,7 +1957,12 @@ export function CodeEditorTab({
               onClick={() => setReplaceOpen((v) => !v)}
               title={replaceOpen ? t('editor.replaceCollapse') : t('editor.replaceExpand')}
             >
-              {replaceOpen ? '▼' : '▶'}
+              <ChevronRight
+                size={12}
+                strokeWidth={2}
+                class={'explorer-chevron' + (replaceOpen ? ' expanded' : '')}
+                aria-hidden="true"
+              />
             </button>
             <div class="find-input-wrap">
               <input

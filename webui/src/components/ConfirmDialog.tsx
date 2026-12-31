@@ -6,6 +6,8 @@ import { useEffect, useState, useRef } from 'preact/hooks';
 import { useT } from '../settings';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 
+export type ConfirmDialogIcon = 'warning' | 'info' | 'edit' | 'question' | 'reset';
+
 export interface ConfirmDialogCheckbox {
   label: string;
   hint?: string;
@@ -21,8 +23,8 @@ export interface ConfirmDialogProps {
   /** Optional override for confirm button label when checkbox is checked. */
   confirmLabelChecked?: string;
   cancelLabel?: string;
-  /** Header glyph. Defaults to the trash icon. */
-  icon?: string;
+  /** 弹窗标题图标语义类型（统一渲染为 16×16 线性 SVG）。 */
+  icon?: ConfirmDialogIcon;
   /** Style the confirm button as destructive (red). Defaults to true. */
   danger?: boolean;
   /** When true, only show the confirm button (alert modal). */
@@ -50,6 +52,7 @@ export function ConfirmDialog({
   confirmLabel,
   confirmLabelChecked,
   cancelLabel,
+  icon,
   danger = true,
   alertOnly = false,
   defaultFocus = 'confirm',
@@ -62,19 +65,37 @@ export function ConfirmDialog({
   const [checked, setChecked] = useState(Boolean(checkbox?.defaultChecked));
   const effectiveConfirm = (checked && confirmLabelChecked ? confirmLabelChecked : confirmLabel) || t('common.confirm') || 'Confirm';
   const effectiveCancel = cancelLabel || t('common.cancel') || 'Cancel';
-  const modalIcon = danger ? (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M8 2.2l6 10.8H2z" />
-      <path d="M8 6v3.2" />
-      <circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none" />
-    </svg>
-  ) : (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
-      <circle cx="8" cy="8" r="6" />
-      <path d="M8 7v4" />
-      <circle cx="8" cy="4.9" r="0.6" fill="currentColor" stroke="none" />
-    </svg>
-  );
+  const resolvedIcon: ConfirmDialogIcon = icon ?? (danger ? 'warning' : input ? 'edit' : 'info');
+  const modalIcon =
+    resolvedIcon === 'warning' ? (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 2.2l6 10.8H2z" />
+        <path d="M8 6v3.2" />
+        <circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none" />
+      </svg>
+    ) : resolvedIcon === 'edit' ? (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M11.3 2.4a1.4 1.4 0 0 1 2 2L5.5 12.2l-3 .7.7-3 8.1-7.5Z" />
+        <path d="M9.9 3.8l2.3 2.3" />
+      </svg>
+    ) : resolvedIcon === 'question' ? (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="6" />
+        <path d="M6.2 6.3a1.9 1.9 0 0 1 3.7.6c0 1.2-1.9 1.5-1.9 2.7" />
+        <circle cx="8" cy="11.7" r="0.6" fill="currentColor" stroke="none" />
+      </svg>
+    ) : resolvedIcon === 'reset' ? (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2.6 8a5.4 5.4 0 1 0 1.5-3.8" />
+        <path d="M2.6 2.8v3.5h3.5" />
+      </svg>
+    ) : (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="6" />
+        <path d="M8 7v4" />
+        <circle cx="8" cy="4.9" r="0.6" fill="currentColor" stroke="none" />
+      </svg>
+    );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inputValue, setInputValue] = useState(input?.defaultValue ?? '');
@@ -278,7 +299,7 @@ export function ConfirmModalHost() {
 export function modalConfirm(options: {
   title?: string;
   body: string;
-  icon?: string;
+  icon?: ConfirmDialogIcon;
   danger?: boolean;
   confirmLabel?: string;
   cancelLabel?: string;
@@ -292,7 +313,7 @@ export function modalConfirm(options: {
       props: {
         title: options.title || '确认操作',
         body: options.body,
-        icon: options.icon || (options.danger ? '⚠️' : '❓'),
+        icon: options.icon || (options.danger ? 'warning' : 'question'),
         danger: options.danger ?? true,
         confirmLabel: options.confirmLabel,
         cancelLabel: options.cancelLabel,
@@ -313,7 +334,7 @@ export function modalPrompt(options: {
   body?: string;
   defaultValue?: string;
   placeholder?: string;
-  icon?: string;
+  icon?: ConfirmDialogIcon;
   confirmLabel?: string;
   cancelLabel?: string;
 }): Promise<string | null> {
@@ -326,7 +347,7 @@ export function modalPrompt(options: {
       props: {
         title: options.title || '',
         body: options.body || '',
-        icon: options.icon || '✏️',
+        icon: options.icon || 'edit',
         danger: false,
         confirmLabel: options.confirmLabel,
         cancelLabel: options.cancelLabel,
@@ -349,7 +370,7 @@ export function modalPrompt(options: {
 export function modalAlert(options: {
   title?: string;
   body: string;
-  icon?: string;
+  icon?: ConfirmDialogIcon;
   confirmLabel?: string;
 }): Promise<void> {
   return new Promise((resolve) => {
@@ -362,7 +383,7 @@ export function modalAlert(options: {
       props: {
         title: options.title || '提示',
         body: options.body,
-        icon: options.icon || 'ℹ️',
+        icon: options.icon || 'info',
         danger: false,
         alertOnly: true,
         confirmLabel: options.confirmLabel,

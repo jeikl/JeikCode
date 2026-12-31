@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
+import { Pencil } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -1267,7 +1268,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
             onClick={toggleScratchpad}
             title={t('terminal.scratchpad')}
           >
-            ✎
+            <Pencil size={13.5} strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
       </div>

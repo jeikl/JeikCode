@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify';
 import { useState, useEffect, useRef } from 'preact/hooks';
+import { ArrowRight } from 'lucide-react';
 import {
   cancelUpdate,
   checkUpdate,
@@ -1023,7 +1024,9 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
                 {info?.current_version || 'v' + (typeof window !== 'undefined' ? (window as any).__JEIKCODE_VERSION__ || '...' : '...')}
               </span>
             </div>
-            <div class="update-version-arrow">➔</div>
+            <div class="update-version-arrow" aria-hidden="true">
+              <ArrowRight size={15} strokeWidth={1.9} />
+            </div>
             <div class="update-version-row">
               <span class="update-version-label">
                 {isLatestPick ? t('update.latestVersion') : t('update.targetVersion')}
@@ -1044,7 +1047,8 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
                 {(plan.desktopHost.shell_has_update || plan.desktopHost.legacy_shell) &&
                   plan.desktopHost.latest_shell_version && (
                     <span class="update-shell-meta-arrow">
-                      {' ➔ '}v{plan.desktopHost.latest_shell_version.replace(/^v/i, '')}
+                      <ArrowRight size={12} strokeWidth={2} class="update-shell-meta-arrow-icon" aria-hidden="true" />
+                      <span>v{plan.desktopHost.latest_shell_version.replace(/^v/i, '')}</span>
                     </span>
                   )}
               </span>

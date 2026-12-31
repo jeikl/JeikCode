@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
+import { CheckCircle2 } from 'lucide-react';
 import {
   ApprovalMode,
   ModelInfo,
@@ -837,7 +838,10 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                                 {msg.createdTasks.map((ct) => (
                                   <div key={ct.id} class="schedule-ai-created-card">
                                     <div class="schedule-ai-created-head">
-                                      <span>✅ {t('schedules.aiCreatedCardTitle')}</span>
+                                      <span class="schedule-ai-created-title">
+                                        <CheckCircle2 size={13} strokeWidth={2} aria-hidden="true" />
+                                        <span>{t('schedules.aiCreatedCardTitle')}</span>
+                                      </span>
                                       <span class="git-channel-status-badge active">{ct.permission_mode.toUpperCase()}</span>
                                     </div>
                                     <div class="schedule-ai-created-body">

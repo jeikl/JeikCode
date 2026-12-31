@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'preact/hooks';
-import { ScrollText } from 'lucide-react';
+import { Eye, ScrollText } from 'lucide-react';
 import { useT } from '../settings';
 import { modalConfirm } from './ConfirmDialog';
+import { FileTypeIcon } from './FileIcons';
 import { CodeEditorTab } from './CodeEditorTab';
 import { TaskLogPanelView } from './chat/TaskLogDrawer';
 import { showToast } from './Toast';
@@ -575,19 +576,12 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
     } catch {}
   };
 
-  // 获取标签图标（日志标签保留日志图标与前后台色调区分，文件保留类型图标）
+  // 获取标签图标（日志标签保留日志图标与前后台色调区分，文件使用统一矢量图标）
   const getTabIcon = (tab: PreviewTab) => {
     if (tab.kind === 'task_log') {
-      return <ScrollText size={12.5} aria-hidden="true" />;
+      return <ScrollText size={13} strokeWidth={1.8} aria-hidden="true" />;
     }
-    const ext = (tab.filePath.split('.').pop() || '').toLowerCase();
-    if (IMAGE_EXTS.has(ext)) return '🖼️';
-    if (ext === 'md' || ext === 'markdown') return '📖';
-    if (ext === 'rs') return '🦀';
-    if (ext === 'ts' || ext === 'tsx' || ext === 'js' || ext === 'jsx') return '⚡';
-    if (ext === 'json' || ext === 'toml' || ext === 'yaml' || ext === 'yml') return '⚙️';
-    if (ext === 'sh' || ext === 'bash' || ext === 'ps1') return '🐚';
-    return '📄';
+    return <FileTypeIcon name={tab.filePath || tab.fileName} size={14} />;
   };
 
   return (
@@ -826,7 +820,9 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
         {tabs.length === 0 || !activeTab ? (
           <div class="preview-empty-stage">
             <div class="preview-empty-box">
-              <div class="preview-empty-icon" aria-hidden="true">👁️</div>
+              <div class="preview-empty-icon" aria-hidden="true">
+                <Eye size={24} strokeWidth={1.5} />
+              </div>
               <div class="preview-empty-title">
                 {t('preview.emptyTitle')}
               </div>

@@ -151,7 +151,8 @@ import { TaskActionsContext, type OpenTaskLogPayload, type TaskActionsContextVal
 import { backgroundKindToToolStatus } from '../lib/toolRows';
 import { highlightText } from './chat/highlight';
 import { DiffStatBadge, ToolArgPreview, ToolStatusIcon } from './chat/ToolBits';
-import { ConfirmDialog } from './ConfirmDialog';
+import { AlertTriangle } from 'lucide-react';
+import { ConfirmDialog, type ConfirmDialogIcon } from './ConfirmDialog';
 import { showToast } from './Toast';
 import {
   loadComposerDraft,
@@ -3700,7 +3701,7 @@ export function Chat({
     danger?: boolean;
     confirmLabel?: string;
     cancelLabel?: string;
-    icon?: string;
+    icon?: ConfirmDialogIcon;
     onConfirm: () => Promise<void> | void;
   }>({
     open: false,
@@ -19072,7 +19073,7 @@ export function Chat({
       {/* Floating input */}
       {persistenceWarning && (
         <div class="persistence-warning" role="status">
-          <span aria-hidden="true">⚠</span>
+          <AlertTriangle size={14} strokeWidth={1.9} class="persistence-warning-icon" aria-hidden="true" />
           <span>{persistenceWarning}</span>
           <button
             type="button"
@@ -19086,7 +19087,7 @@ export function Chat({
       )}
       {historyHint && (
         <div class="persistence-warning history-hint-warning" role="status">
-          <span aria-hidden="true">⚠</span>
+          <AlertTriangle size={14} strokeWidth={1.9} class="persistence-warning-icon" aria-hidden="true" />
           <span>{historyHint}</span>
           <button
             type="button"

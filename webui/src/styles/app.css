@@ -32620,3 +32620,246 @@ input.task-log-input-field {
 :root[data-theme='light'] .prompt-locked-reminder-head {
   color: #92400e;
 }
+
+/* ============================================================================
+ * 统一文件/文件夹矢量图标色板与界面 SVG 图标排版（VS Code / IDEA 风格）
+ * ============================================================================ */
+:root {
+  --file-icon-folder: #8f9bb0;
+  --file-icon-rust: #e27d58;
+  --file-icon-typescript: #3b82f6;
+  --file-icon-react-ts: #4fc3f7;
+  --file-icon-javascript: #e5b93c;
+  --file-icon-react: #61dafb;
+  --file-icon-markdown: #60a5fa;
+  --file-icon-json: #e5b567;
+  --file-icon-toml: #d9826c;
+  --file-icon-yaml: #e06c75;
+  --file-icon-html: #e47041;
+  --file-icon-css: #569cd6;
+  --file-icon-scss: #d87ca4;
+  --file-icon-java: #e56b55;
+  --file-icon-kotlin: #a78bfa;
+  --file-icon-python-top: #4b8bbe;
+  --file-icon-python-bottom: #f0c446;
+  --file-icon-go: #4cc9e0;
+  --file-icon-c: #659ad2;
+  --file-icon-cpp: #5b9bd5;
+  --file-icon-csharp: #a78bfa;
+  --file-icon-swift: #f06449;
+  --file-icon-ruby: #e05d60;
+  --file-icon-php: #8b93d6;
+  --file-icon-vue: #42b883;
+  --file-icon-svelte: #ff5a36;
+  --file-icon-shell: #6bc48d;
+  --file-icon-powershell: #60a5fa;
+  --file-icon-sql: #a78bfa;
+  --file-icon-docker: #38a3f1;
+  --file-icon-git: #f06449;
+  --file-icon-xml: #5db7c4;
+  --file-icon-svg: #f59e0b;
+  --file-icon-image: #a78bfa;
+  --file-icon-env: #d9a441;
+  --file-icon-lock: #8b949e;
+  --file-icon-config: #94a3b8;
+  --file-icon-pdf: #ef6c6c;
+  --file-icon-table: #4ade80;
+  --file-icon-archive: #d99b4e;
+  --file-icon-audio: #c084fc;
+  --file-icon-video: #a78bfa;
+  --file-icon-text: #94a3b8;
+  --file-icon-file: #8b949e;
+}
+
+:root[data-theme='light'] {
+  --file-icon-folder: #64748b;
+  --file-icon-rust: #c2552d;
+  --file-icon-typescript: #2563eb;
+  --file-icon-react-ts: #0284c7;
+  --file-icon-javascript: #ca8a04;
+  --file-icon-react: #0891b2;
+  --file-icon-markdown: #2563eb;
+  --file-icon-json: #b47d17;
+  --file-icon-toml: #b84a32;
+  --file-icon-yaml: #c53943;
+  --file-icon-html: #c94d1e;
+  --file-icon-css: #1d6fb8;
+  --file-icon-scss: #b54877;
+  --file-icon-java: #c9402a;
+  --file-icon-kotlin: #7c3aed;
+  --file-icon-python-top: #2b6cb0;
+  --file-icon-python-bottom: #ca8a04;
+  --file-icon-go: #0089a7;
+  --file-icon-c: #2c6cb0;
+  --file-icon-cpp: #1e5aa8;
+  --file-icon-csharp: #6d28d9;
+  --file-icon-swift: #d94527;
+  --file-icon-ruby: #be2a2e;
+  --file-icon-php: #5c63a8;
+  --file-icon-vue: #2b9164;
+  --file-icon-svelte: #d93814;
+  --file-icon-shell: #1e824c;
+  --file-icon-powershell: #2563eb;
+  --file-icon-sql: #6d28d9;
+  --file-icon-docker: #1d76bc;
+  --file-icon-git: #d14124;
+  --file-icon-xml: #0e7490;
+  --file-icon-svg: #c26d06;
+  --file-icon-image: #7c3aed;
+  --file-icon-env: #a16207;
+  --file-icon-lock: #64748b;
+  --file-icon-config: #64748b;
+  --file-icon-pdf: #dc2626;
+  --file-icon-table: #15803d;
+  --file-icon-archive: #b45309;
+  --file-icon-audio: #7e22ce;
+  --file-icon-video: #6d28d9;
+  --file-icon-text: #64748b;
+  --file-icon-file: #64748b;
+}
+
+.file-type-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.file-type-folder,
+.file-type-folder_open { color: var(--file-icon-folder); }
+.file-type-rust { color: var(--file-icon-rust); }
+.file-type-typescript { color: var(--file-icon-typescript); }
+.file-type-react_ts { color: var(--file-icon-react-ts); }
+.file-type-javascript { color: var(--file-icon-javascript); }
+.file-type-react { color: var(--file-icon-react); }
+.file-type-markdown { color: var(--file-icon-markdown); }
+.file-type-json { color: var(--file-icon-json); }
+.file-type-toml { color: var(--file-icon-toml); }
+.file-type-yaml { color: var(--file-icon-yaml); }
+.file-type-html { color: var(--file-icon-html); }
+.file-type-css { color: var(--file-icon-css); }
+.file-type-scss { color: var(--file-icon-scss); }
+.file-type-java { color: var(--file-icon-java); }
+.file-type-kotlin { color: var(--file-icon-kotlin); }
+.file-type-go { color: var(--file-icon-go); }
+.file-type-c { color: var(--file-icon-c); }
+.file-type-cpp { color: var(--file-icon-cpp); }
+.file-type-csharp { color: var(--file-icon-csharp); }
+.file-type-swift { color: var(--file-icon-swift); }
+.file-type-ruby { color: var(--file-icon-ruby); }
+.file-type-php { color: var(--file-icon-php); }
+.file-type-vue { color: var(--file-icon-vue); }
+.file-type-svelte { color: var(--file-icon-svelte); }
+.file-type-shell { color: var(--file-icon-shell); }
+.file-type-powershell { color: var(--file-icon-powershell); }
+.file-type-sql { color: var(--file-icon-sql); }
+.file-type-docker { color: var(--file-icon-docker); }
+.file-type-git { color: var(--file-icon-git); }
+.file-type-xml { color: var(--file-icon-xml); }
+.file-type-svg { color: var(--file-icon-svg); }
+.file-type-image { color: var(--file-icon-image); }
+.file-type-env { color: var(--file-icon-env); }
+.file-type-lock { color: var(--file-icon-lock); }
+.file-type-config { color: var(--file-icon-config); }
+.file-type-pdf { color: var(--file-icon-pdf); }
+.file-type-table { color: var(--file-icon-table); }
+.file-type-archive { color: var(--file-icon-archive); }
+.file-type-audio { color: var(--file-icon-audio); }
+.file-type-video { color: var(--file-icon-video); }
+.file-type-text { color: var(--file-icon-text); }
+.file-type-file { color: var(--file-icon-file); }
+
+.file-tree-icon,
+.preview-tab-icon,
+.group-file-icon,
+.at-icon,
+.git-hover-branch-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.group-caret,
+.git-section-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.file-tree-caret svg,
+.explorer-chevron,
+.group-caret svg,
+.git-section-caret svg {
+  display: block;
+  transition: transform 0.14s ease;
+}
+
+.file-tree-caret.expanded svg,
+.explorer-chevron.expanded,
+.group-caret.expanded svg,
+.git-section-caret.expanded svg {
+  transform: rotate(90deg);
+}
+
+@keyframes jeik-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.file-tree-spinner {
+  animation: jeik-spin 0.85s linear infinite;
+}
+
+.preview-empty-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 14px;
+  background: var(--app-fold-bg);
+  border: 1px solid var(--app-border);
+  color: var(--app-secondary-foreground);
+  filter: none;
+}
+
+:root[data-theme='light'] .preview-empty-icon {
+  filter: none;
+}
+
+.schedule-ai-created-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.persistence-warning-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.prompt-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.update-version-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.update-shell-meta-arrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+}
+
+.update-shell-meta-arrow-icon {
+  flex-shrink: 0;
+}
+

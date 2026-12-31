@@ -4,6 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
+import { ArrowRight } from 'lucide-react';
 import {
   adoptActiveWebuiToken,
   getRemoteAccess,
@@ -1552,7 +1553,7 @@ export function RemoteAccessControl() {
           }}
         >
           <span style={{ color: 'var(--text-muted, #9ca3af)' }}>{listenHost}:{listenPort}</span>
-          <span style={{ color: 'var(--accent-color, #3b82f6)' }}>➔</span>
+          <ArrowRight size={14} strokeWidth={2} style={{ color: 'var(--accent-color, #3b82f6)', flexShrink: 0 }} aria-hidden="true" />
           <span style={{ color: '#10b981', fontWeight: 600 }}>
             {host.trim() || '127.0.0.1'}:{port.trim() || '13457'}
           </span>

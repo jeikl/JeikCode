@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { lazy, Suspense } from 'preact/compat';
 import type { ComponentChildren } from 'preact';
+import { Menu } from 'lucide-react';
 import { Chat } from './components/Chat';
 import { Sidebar } from './components/Sidebar';
 import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
@@ -1844,7 +1845,7 @@ export function App() {
             aria-label={t('header.menu')}
             title={t('header.sessionList')}
           >
-            ☰
+            <Menu size={16} strokeWidth={1.8} aria-hidden="true" />
           </button>
 
           {/* 移动端顶部：左上角会话与Diff标签下拉收纳框 */}
