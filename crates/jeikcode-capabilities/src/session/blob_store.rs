@@ -1030,7 +1030,7 @@ impl GlobalBlobStore {
                     );
                 }
                 tx.commit().map_err(io_err_from_sqlite)?;
-                let _ = conn.execute_batch("PRAGMA incremental_vacuum(500);");
+                let _ = super::sqlite_engine::run_incremental_vacuum(&conn, 500);
             }
         }
 

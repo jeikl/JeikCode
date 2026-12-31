@@ -1409,8 +1409,12 @@ fn drain_freelist_bounded(conn: &Connection, force_after_delete: bool) {
         if freelist <= 0 {
             break;
         }
-        let sql = format!("PRAGMA incremental_vacuum({TELEMETRY_VACUUM_BATCH_PAGES});");
-        if conn.execute_batch(&sql).is_err() {
+        let Ok(freed) =
+            super::sqlite_engine::run_incremental_vacuum(conn, TELEMETRY_VACUUM_BATCH_PAGES)
+        else {
+            break;
+        };
+        if freed == 0 {
             break;
         }
         let next: i64 = conn
@@ -3788,9 +3792,9 @@ mod tests {
         let freelist_after: i64 = conn
             .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
             .unwrap();
-        assert!(
-            freelist_after < freelist_before,
-            "freelist should drain without new deletes: before={freelist_before}, after={freelist_after}"
+        assert_eq!(
+            freelist_after, 0,
+            "freelist must drain fully (not 1 page per batch): before={freelist_before}, after={freelist_after}"
         );
     }
 

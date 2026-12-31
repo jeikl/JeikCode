@@ -552,6 +552,22 @@ fn finalize_staging_conn(
     Ok(())
 }
 
+/// Step `PRAGMA incremental_vacuum(max_pages)` until all returned rows are consumed.
+///
+/// `rusqlite::Connection::execute_batch` calls `sqlite3_step` only once per statement,
+/// which frees at most one page per `PRAGMA incremental_vacuum(N)` call instead of `N`.
+pub(crate) fn run_incremental_vacuum(conn: &Connection, max_pages: u32) -> rusqlite::Result<usize> {
+    let pages = max_pages.max(1);
+    let sql = format!("PRAGMA incremental_vacuum({pages});");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut freed = 0usize;
+    while rows.next()?.is_some() {
+        freed += 1;
+    }
+    Ok(freed)
+}
+
 /// Open an isolated staging `catalog.db` with bulk-load PRAGMAs and FTS triggers deferred.
 pub(crate) fn open_staging_catalog_conn(
     path: &Path,
@@ -1596,13 +1612,13 @@ fn run_writer_actor(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
             DbCmd::Maintain { ack } => {
                 flush_group_tasks(&mut conn, &mut group);
                 group_deadline = None;
-                let res = conn
-                    .execute_batch(
-                        "PRAGMA wal_checkpoint(TRUNCATE);
-                         PRAGMA incremental_vacuum(1000);
-                         PRAGMA optimize;",
-                    )
-                    .map_err(io_err);
+                let res = (|| -> io::Result<()> {
+                    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                        .map_err(io_err)?;
+                    run_incremental_vacuum(&conn, 1000).map_err(io_err)?;
+                    conn.execute_batch("PRAGMA optimize;").map_err(io_err)?;
+                    Ok(())
+                })();
                 let _ = ack.send(res);
             }
             DbCmd::VacuumInto { dest, ack } => {
@@ -2073,13 +2089,15 @@ impl ShardedSqliteEngine {
             };
             if let Some(shard) = open_handle {
                 shard.write_immediate(move |tx| {
-                    tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+                    run_incremental_vacuum(tx, pages)
+                        .map(|_| ())
                         .map_err(io_err)
                 })?;
             }
         }
         self.catalog.write_immediate(move |tx| {
-            tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+            run_incremental_vacuum(tx, pages)
+                .map(|_| ())
                 .map_err(io_err)
         })
     }
@@ -2090,12 +2108,14 @@ impl ShardedSqliteEngine {
         for idx in 0..self.shard_count {
             let shard = self.shard_at(idx)?;
             shard.write_immediate(move |tx| {
-                tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+                run_incremental_vacuum(tx, pages)
+                    .map(|_| ())
                     .map_err(io_err)
             })?;
         }
         self.catalog.write_immediate(move |tx| {
-            tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+            run_incremental_vacuum(tx, pages)
+                .map(|_| ())
                 .map_err(io_err)
         })
     }
