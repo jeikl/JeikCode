@@ -470,6 +470,8 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
                 .into(),
         Msg::CtxLabelSkillsPrompt => "Промпт навыков".into(),
         Msg::CtxLabelMcpPrompt => "Промпт MCP".into(),
+        Msg::CliHelpResume => "Возобновить указанный сеанс по ID (или \"latest\")".into(),
+        Msg::CliHelpInitialPrompt => "Запустить интерактивный интерфейс и отправить начальный запрос".into(),
         _ => super::en::en(msg),
     }
 }

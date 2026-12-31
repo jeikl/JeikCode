@@ -1717,6 +1717,8 @@ pub enum Msg<'a> {
     CliAboutMcpLogin,
     CliAboutMcpLogout,
     CliHelpContinue,
+    CliHelpResume,
+    CliHelpInitialPrompt,
     CliHelpProvider,
     CliHelpModel,
     CliHelpLang,

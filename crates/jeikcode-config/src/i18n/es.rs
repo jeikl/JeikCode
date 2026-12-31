@@ -466,6 +466,8 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
                 .into(),
         Msg::CtxLabelSkillsPrompt => "Prompt de habilidades".into(),
         Msg::CtxLabelMcpPrompt => "Prompt MCP".into(),
+        Msg::CliHelpResume => "Reanudar una sesión específica por ID (o \"latest\")".into(),
+        Msg::CliHelpInitialPrompt => "Iniciar la interfaz interactiva y enviar un mensaje inicial".into(),
         _ => super::en::en(msg),
     }
 }

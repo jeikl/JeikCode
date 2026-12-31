@@ -623,11 +623,24 @@ fn db_cache_path() -> PathBuf {
     cache_path().with_file_name("models-dev.db")
 }
 
+/// Returns true when offline mode is requested via `JEIKCODE_OFFLINE`.
+pub fn offline_mode_enabled() -> bool {
+    std::env::var("JEIKCODE_OFFLINE").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 /// Populate the on-disk catalog when absent or older than 12 hours.
 ///
 /// The v2 endpoint is preferred. A v1-compatible mirror or an older server can
 /// still serve `/api.json`; both formats normalize to the same `ModelCatalog`.
 pub async fn ensure_models_dev_catalog() {
+    if offline_mode_enabled() {
+        return;
+    }
     let path = cache_path();
     if cache_is_fresh(&path, SystemTime::now()) {
         return;
@@ -707,6 +720,9 @@ pub async fn ensure_models_dev_catalog() {
 /// Refresh the optional catalog without putting metadata I/O on a caller's
 /// startup critical path.
 pub fn spawn_models_dev_catalog_refresh() {
+    if offline_mode_enabled() {
+        return;
+    }
     tokio::spawn(async {
         ensure_models_dev_catalog().await;
     });

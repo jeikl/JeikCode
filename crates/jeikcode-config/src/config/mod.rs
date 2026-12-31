@@ -1882,6 +1882,32 @@ mod codingplan_prefix_tests {
     use super::*;
 
     #[test]
+    fn env_provider_fallback_synthesizes_only_when_unconfigured() {
+        let mut cfg = Config::default();
+        let applied = cfg.apply_env_provider_fallback_with(None, |key| match key {
+            "ANTHROPIC_BASE_URL" => Some("http://127.0.0.1:8080".into()),
+            "ANTHROPIC_API_KEY" => Some("sk-test".into()),
+            "ANTHROPIC_MODEL" => Some("claude-sonnet-5-5".into()),
+            _ => None,
+        });
+        assert!(applied);
+        let active = cfg.active_provider(None).unwrap();
+        assert_eq!(active.provider_type, "anthropic");
+        assert_eq!(active.base_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(active.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(active.model, "claude-sonnet-5-5");
+        assert!(active.ephemeral);
+
+        // Must never override an already-configured provider.
+        let skipped = cfg.apply_env_provider_fallback_with(None, |key| match key {
+            "OPENAI_BASE_URL" => Some("http://127.0.0.1:9090".into()),
+            _ => None,
+        });
+        assert!(!skipped);
+        assert_eq!(cfg.default_provider, "anthropic");
+    }
+
+    #[test]
     fn codingplan_special_casing_is_disabled() {
         assert!(!is_codingplan_provider_name("JeikCode"));
         assert!(!is_codingplan_provider_name("JeikCode-GLM-5.2"));
@@ -2382,6 +2408,116 @@ impl Config {
             .ok_or_else(|| anyhow::anyhow!("No providers configured — run /provider"))?;
         self.provider_config_for_selection(&name)
             .ok_or_else(|| anyhow::anyhow!("No providers configured — run /provider"))
+    }
+
+    /// Synthesize an in-memory provider from standard endpoint env vars
+    /// (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`)
+    /// when no provider is configured in `config.toml` (or `provider_override`
+    /// selects one of `"anthropic"`, `"openai"`, `"gemini"`).
+    ///
+    /// Never writes to disk and never overrides an existing configured entry.
+    pub fn apply_env_provider_fallback(&mut self, provider_override: Option<&str>) -> bool {
+        self.apply_env_provider_fallback_with(provider_override, |key| std::env::var(key).ok())
+    }
+
+    /// Pure, testable form of [`Self::apply_env_provider_fallback`].
+    pub fn apply_env_provider_fallback_with<F>(
+        &mut self,
+        provider_override: Option<&str>,
+        lookup: F,
+    ) -> bool
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let requested = provider_override.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(req) = requested {
+            if self.selection_exists(req) {
+                return false;
+            }
+        } else if self.active_provider(None).is_ok() {
+            return false;
+        }
+
+        let specs: [(&str, &str, &str, &str, &str, &str); 3] = [
+            (
+                "anthropic",
+                "anthropic",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_MODEL",
+                "claude-sonnet-4-20250514",
+            ),
+            (
+                "openai",
+                "openai",
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "OPENAI_MODEL",
+                "gpt-4o",
+            ),
+            (
+                "gemini",
+                "gemini",
+                "GOOGLE_GEMINI_BASE_URL",
+                "GEMINI_API_KEY",
+                "GEMINI_MODEL",
+                "gemini-2.5-pro",
+            ),
+        ];
+
+        for (name, wire_type, base_url_env, api_key_env, model_env, default_model) in specs {
+            if let Some(req) = requested {
+                if !req.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+            }
+            let Some(base_url) = lookup(base_url_env)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            else {
+                continue;
+            };
+            let api_key = lookup(api_key_env)
+                .or_else(|| lookup("JEIKCODE_API_KEY"))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let model = lookup(model_env)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default_model.to_string());
+            let provider = ProviderConfig {
+                provider_type: wire_type.to_string(),
+                api_key,
+                model,
+                base_url: Some(base_url),
+                system_prompt: None,
+                user_agent: None,
+                context_window: provider::default_context_window_for(wire_type),
+                max_tokens: None,
+                thinking_type: None,
+                thinking_keep: None,
+                reasoning_history: None,
+                reasoning_effort: None,
+                reasoning_levels: None,
+                thinking_enabled: None,
+                thinking_budget: None,
+                skip_tls_verify: false,
+                ephemeral: true,
+                capable_model: None,
+                supports_vision: None,
+                supports_video: None,
+                supports_audio: None,
+                supports_rich_media: None,
+                reasoning_model: None,
+                compat: Default::default(),
+                pricing: None,
+            };
+            self.providers.insert(name.to_string(), provider);
+            self.default_model = Some(name.to_string());
+            self.default_provider = name.to_string();
+            return true;
+        }
+        false
     }
 
     /// Resolve the config dir. Pure function for testability —

@@ -462,6 +462,8 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
                 .into(),
         Msg::CtxLabelSkillsPrompt => "스킬 프롬프트".into(),
         Msg::CtxLabelMcpPrompt => "MCP 프롬프트".into(),
+        Msg::CliHelpResume => "ID로 특정 세션 재개 (또는 \"latest\")".into(),
+        Msg::CliHelpInitialPrompt => "대화형 화면을 시작하고 초기 프롬프트를 전송".into(),
         _ => super::en::en(msg),
     }
 }
