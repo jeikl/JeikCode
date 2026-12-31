@@ -6242,6 +6242,88 @@ export function mockApiPlugin(): Plugin {
           });
         }
 
+        if (pathname === '/fs/pick_dir' && req.method === 'POST') {
+          return sendJson({ path: null, canceled: false, unavailable: true });
+        }
+
+        if (pathname === '/fs/check_path' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const rawPath = String(body.path || '').trim();
+          if (!rawPath) {
+            return sendJson({
+              ok: false,
+              path: '',
+              name: '',
+              is_dir: false,
+              size: 0,
+              code: 'not_found',
+              message: 'path is empty',
+            });
+          }
+          const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '') || rawPath;
+          const name = pathMod.basename(normalized) || normalized;
+          try {
+            const stat = fs.statSync(rawPath);
+            if (stat.isDirectory()) {
+              fs.readdirSync(rawPath);
+            }
+            return sendJson({
+              ok: true,
+              path: normalized,
+              name,
+              is_dir: stat.isDirectory(),
+              size: stat.size,
+            });
+          } catch (e: any) {
+            if (normalized.startsWith('/workspace')) {
+              return sendJson({
+                ok: true,
+                path: normalized,
+                name,
+                is_dir: true,
+                size: 0,
+              });
+            }
+            const code =
+              e?.code === 'EACCES' || e?.code === 'EPERM'
+                ? 'permission_denied'
+                : e?.code === 'ENOENT'
+                  ? 'not_found'
+                  : 'io_error';
+            return sendJson({
+              ok: false,
+              path: normalized,
+              name,
+              is_dir: false,
+              size: 0,
+              code,
+              message: e?.message || String(e),
+            });
+          }
+        }
+
+        if (pathname === '/fs/stage_local' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const wd = String(body.working_dir || '/workspace').replace(/\\/g, '/').replace(/\/+$/, '');
+          const paths: string[] = Array.isArray(body.paths) ? body.paths : [];
+          return sendJson({
+            paths: paths.map((p) => `${wd}/.jeikcode_store/${pathMod.basename(String(p || 'upload.bin'))}`),
+          });
+        }
+
+        if (pathname === '/fs/upload' && req.method === 'POST') {
+          const chunks: Buffer[] = [];
+          await new Promise<void>((resolve) => {
+            req.on('data', (chunk: Buffer) => chunks.push(chunk));
+            req.on('end', () => resolve());
+            req.on('error', () => resolve());
+          });
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const match = raw.match(/filename="([^"]+)"/);
+          const fileName = match?.[1] ? pathMod.basename(match[1]) : 'mock-upload.bin';
+          return sendJson({ paths: [`/workspace/.jeikcode_store/${fileName}`] });
+        }
+
         // FS Search & Replace
         if (pathname === '/fs/search') {
           const q = parsedUrl.searchParams.get('q') || '';

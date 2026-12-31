@@ -35,6 +35,19 @@ const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
 /// 仅当分离的桌面安装/替换器确认启动成功后，桌面壳才优雅退出并交由安装器重启。
 const DESKTOP_INSTALLER_EXIT_CODE: i32 = 76;
 const DESKTOP_RESTART_ENV: &str = "JEIKCODE_DESKTOP_RESTART";
+const MAX_DROPPED_ALLOWLIST: usize = 64;
+const MAX_DESKTOP_DROP_IPC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Recently dropped host paths allowed for `desktop_read_dropped_file`.
+struct DroppedPathsSlot(Arc<Mutex<std::collections::VecDeque<PathBuf>>>);
+
+#[derive(Debug, serde::Serialize)]
+struct DesktopDroppedFilePayload {
+    name: String,
+    mime: String,
+    base64: String,
+    size: u64,
+}
 
 /// 这次桌面壳拉起的 WebUI。端口可能因占用从 13457 顺延。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1449,6 +1462,9 @@ fn main() {
         .manage(ChildSlot(child))
         .manage(WebuiOriginSlot(Arc::clone(&webui_origin_slot)))
         .manage(DesktopTrustSlot(Arc::clone(&desktop_trust_slot)))
+        .manage(DroppedPathsSlot(Arc::new(Mutex::new(
+            std::collections::VecDeque::new(),
+        ))))
         .manage(PendingDesktopUpdate(tokio::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             desktop_shell_info,
@@ -1456,6 +1472,7 @@ fn main() {
             desktop_prepare_token_trust,
             desktop_commit_token_trust,
             desktop_revert_token_trust,
+            desktop_read_dropped_file,
             terminal_check_status,
             terminal_install_cli,
             terminal_uninstall_cli,
@@ -1559,6 +1576,7 @@ fn main() {
             let hide_window = window.clone();
             let app_handle_for_event = app.handle().clone();
             let app_handle_for_close = app.handle().clone();
+            let app_handle_for_drop = app.handle().clone();
 
             let _ = window.listen("jeikcode:desktop:hide_to_tray", move |_| {
                 hide_window_to_tray(&hide_window);
@@ -1614,14 +1632,48 @@ fn main() {
                     }
                 }
                 if let tauri::WindowEvent::DragDrop(drop_event) = event {
-                    if let tauri::DragDropEvent::Drop { paths, .. } = drop_event {
-                        for path in paths {
-                            let p_str = path.to_string_lossy().replace('\\', "/");
-                            let json_path = serde_json::to_string(&p_str).unwrap_or_default();
+                    if let tauri::DragDropEvent::Drop { paths, position } = drop_event {
+                        let slot = app_handle_for_drop.state::<DroppedPathsSlot>();
+                        record_dropped_paths(&slot.0, paths);
+                        let scale = drop_window.scale_factor().unwrap_or(1.0).max(0.5);
+                        let x = position.x / scale;
+                        let y = position.y / scale;
+                        let items: Vec<serde_json::Value> = paths
+                            .iter()
+                            .map(|path| {
+                                let p_str = path.to_string_lossy().replace('\\', "/");
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| p_str.clone());
+                                match std::fs::metadata(path) {
+                                    Ok(meta) => serde_json::json!({
+                                        "path": p_str,
+                                        "name": name,
+                                        "isDir": meta.is_dir(),
+                                        "size": meta.len(),
+                                        "permissionDenied": false,
+                                    }),
+                                    Err(e) => serde_json::json!({
+                                        "path": p_str,
+                                        "name": name,
+                                        "isDir": false,
+                                        "size": 0,
+                                        "permissionDenied": e.kind() == std::io::ErrorKind::PermissionDenied,
+                                    }),
+                                }
+                            })
+                            .collect();
+                        let detail = serde_json::json!({
+                            "x": x,
+                            "y": y,
+                            "items": items,
+                        });
+                        if let Ok(detail_json) = serde_json::to_string(&detail) {
                             let script = format!(
-                                "window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', {{ detail: 'preview' }}));\
-                                 window.dispatchEvent(new CustomEvent('jeikcode:preview:open_file', {{ detail: {{ filePath: {json_path} }} }}));\
-                                 window.dispatchEvent(new CustomEvent('jeikcode:open_file', {{ detail: {{ path: {json_path} }} }}));"
+                                "window.dispatchEvent(new CustomEvent('jeikcode:desktop:drop_paths', {{ detail: {detail_json} }}));"
                             );
                             let _ = drop_window.eval(&script);
                         }
@@ -2259,6 +2311,148 @@ fn configured_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
 
 fn authorized_webview_url(url: &tauri::Url, origin: Option<&WebuiOrigin>) -> bool {
     is_shell_internal_url(url) || origin.is_some_and(|o| is_launched_webui(url, o))
+}
+
+fn normalize_drop_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw
+        .strip_prefix("//?/")
+        .unwrap_or(&raw)
+        .trim_end_matches('/');
+    if stripped.is_empty() {
+        raw
+    } else if cfg!(target_os = "windows") {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn push_allowlist_entry(queue: &mut std::collections::VecDeque<PathBuf>, path: PathBuf) {
+    let key = normalize_drop_key(&path);
+    queue.retain(|existing| normalize_drop_key(existing) != key);
+    queue.push_back(path);
+    while queue.len() > MAX_DROPPED_ALLOWLIST {
+        queue.pop_front();
+    }
+}
+
+fn record_dropped_paths(slot: &Mutex<std::collections::VecDeque<PathBuf>>, paths: &[PathBuf]) {
+    let mut queue = slot.lock().unwrap_or_else(|e| e.into_inner());
+    for path in paths {
+        push_allowlist_entry(&mut queue, path.clone());
+        if let Ok(canon) = path.canonicalize() {
+            push_allowlist_entry(&mut queue, canon);
+        }
+    }
+}
+
+fn is_dropped_path_allowed(
+    slot: &Mutex<std::collections::VecDeque<PathBuf>>,
+    requested: &Path,
+) -> bool {
+    let req_key = normalize_drop_key(requested);
+    let canon_key = requested
+        .canonicalize()
+        .ok()
+        .map(|p| normalize_drop_key(&p));
+    let queue = slot.lock().unwrap_or_else(|e| e.into_inner());
+    queue.iter().any(|entry| {
+        let entry_key = normalize_drop_key(entry);
+        entry_key == req_key || canon_key.as_deref() == Some(entry_key.as_str())
+    })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn guess_mime_from_ext(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log" | "csv") => "text/plain",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+#[tauri::command]
+fn desktop_read_dropped_file(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    path: String,
+) -> Result<DesktopDroppedFilePayload, String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let requested = PathBuf::from(&path);
+    let slot = app.state::<DroppedPathsSlot>();
+    if !is_dropped_path_allowed(&slot.0, &requested) {
+        return Err("not_allowed: path was not dropped in this session".to_string());
+    }
+    let meta = std::fs::metadata(&requested).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("permission_denied: {e}"),
+        std::io::ErrorKind::NotFound => format!("not_found: {e}"),
+        _ => format!("io_error: {e}"),
+    })?;
+    if !meta.is_file() {
+        return Err("not_a_file: path is not a regular file".to_string());
+    }
+    if meta.len() > MAX_DESKTOP_DROP_IPC_BYTES {
+        return Err(format!(
+            "too_large:{}",
+            MAX_DESKTOP_DROP_IPC_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(&requested).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("permission_denied: {e}"),
+        std::io::ErrorKind::NotFound => format!("not_found: {e}"),
+        _ => format!("io_error: {e}"),
+    })?;
+    let name = requested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("upload.bin")
+        .to_string();
+    Ok(DesktopDroppedFilePayload {
+        mime: guess_mime_from_ext(&requested).to_string(),
+        size: bytes.len() as u64,
+        base64: encode_base64(&bytes),
+        name,
+    })
 }
 
 fn ensure_authorized_webview(
@@ -3817,5 +4011,45 @@ mod tests {
         assert!(super::resolve_migration_quit_texts("en")
             .title
             .contains("migration"));
+    }
+
+    #[test]
+    fn encode_base64_matches_rfc4648_vectors() {
+        assert_eq!(super::encode_base64(b""), "");
+        assert_eq!(super::encode_base64(b"f"), "Zg==");
+        assert_eq!(super::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(super::encode_base64(b"foo"), "Zm9v");
+        assert_eq!(super::encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn dropped_paths_allowlist_normalizes_slashes_and_evicts_old_entries() {
+        let slot = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let p = std::path::PathBuf::from("E:\\tmp\\classes.dex");
+        super::record_dropped_paths(&slot, &[p]);
+        assert!(super::is_dropped_path_allowed(
+            &slot,
+            Path::new("E:/tmp/classes.dex")
+        ));
+        assert!(!super::is_dropped_path_allowed(
+            &slot,
+            Path::new("E:/tmp/other.dex")
+        ));
+
+        let overflow: Vec<std::path::PathBuf> = (0..(super::MAX_DROPPED_ALLOWLIST + 5))
+            .map(|i| std::path::PathBuf::from(format!("/tmp/dropped_{i}.bin")))
+            .collect();
+        super::record_dropped_paths(&slot, &overflow);
+        assert!(!super::is_dropped_path_allowed(
+            &slot,
+            Path::new("/tmp/dropped_0.bin")
+        ));
+        assert!(super::is_dropped_path_allowed(
+            &slot,
+            Path::new(&format!(
+                "/tmp/dropped_{}.bin",
+                super::MAX_DROPPED_ALLOWLIST + 4
+            ))
+        ));
     }
 }

@@ -9,7 +9,7 @@
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/inputHistory';
-import { stripExtendedPathPrefix } from '../lib/displayPath';
+import { isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
 import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard, ESC_STOP_CONFIRM_WINDOW_MS, hasModelOutputSinceLastUser, lastUserMessageIsSteer } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
 import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
@@ -78,7 +78,7 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, watchSessionView, SSEEvent, type SessionViewFrame, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, watchSessionView, SSEEvent, type SessionViewFrame, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, pickDirectoryWithFallback, checkFsPath, stageLocalSessionFile, readDesktopDroppedFile, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
 import {
   sessionViewStore,
   type SessionViewSnapshot,
@@ -136,6 +136,7 @@ import { QueuedMessageCard } from './chat/QueuedMessageCard';
 import { StatusRow } from './chat/StatusRow';
 import { NoticeCard } from './chat/NoticeCard';
 import { AttachmentTray } from './chat/AttachmentTray';
+import { CwdPicker } from './CwdPicker';
 import { SlashMenu } from './chat/SlashMenu';
 import { AtMentionMenu } from './chat/AtMentionMenu';
 import { JumpToBottomButton } from './chat/JumpToBottomButton';
@@ -236,7 +237,6 @@ import {
   MAX_IMAGE_MB,
   MAX_TOTAL_IMAGE_BASE64_BYTES,
   MAX_TOTAL_IMAGE_MB,
-  ACCEPTED_IMAGE_INPUT_ACCEPT,
   adaptiveImageBudget,
   appendImagesWithinBudget,
   countPending,
@@ -244,11 +244,14 @@ import {
   formatUserMessageWithAttachments,
   imageBase64Bytes,
   isImageFile,
+  isImageFileName,
   looksLikeHeif,
   normalizeMimeType,
+  partitionDroppedDataTransfer,
   type PendingAttach,
   type PendingFile,
   type PendingImage,
+  type PendingLocalPath,
 } from '../lib/attachments';
 import {
   collectClipboardFiles,
@@ -3690,6 +3693,8 @@ export function Chat({
   const [bubbleEditDraft, setBubbleEditDraft] = useState<BubbleEditDraft | null>(() => initialBubbleDraft);
   const isFirstMountRef = useRef(true);
   const nativeFileInputRef = useRef<HTMLInputElement>(null);
+  const attachFolderPickInFlightRef = useRef(false);
+  const [attachFolderPickerOpen, setAttachFolderPickerOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
@@ -14665,7 +14670,12 @@ export function Chat({
     const attach = pendingAttach;
     const sendSession = activeIdRef.current ?? sessionId;
     const images = pendingImageData(attach);
-    const files = attach.filter((item): item is PendingFile => item.kind === 'file');
+    const pathOrFileItems = attach.filter(
+      (item): item is PendingFile | PendingLocalPath => item.kind === 'file' || item.kind === 'path',
+    );
+    const uploadableCount = pathOrFileItems.filter(
+      (item) => item.kind === 'file' || (item.kind === 'path' && item.mode === 'stage'),
+    ).length;
     if (modeState.pendingMode) return;
     if (uploading) return;
     if (!text && attach.length === 0) return;
@@ -14703,7 +14713,7 @@ export function Chat({
     }
 
     let messageText = text;
-    if (files.length > 0) {
+    if (uploadableCount > 0) {
       if (!effectiveWorkingDir) {
         setAttachError(t('attach.noCwd'));
         return;
@@ -14718,12 +14728,78 @@ export function Chat({
       settleComposerFocusAfterSend(!busy && !isCompacting);
       setUploading(true);
       try {
-        const paths = await uploadSessionFiles(
-          effectiveWorkingDir,
-          files.map((item) => item.file),
-          setUploadProgress,
-        );
-        messageText = formatUserMessageWithAttachments(text, paths);
+        const resolvedPaths: string[] = [];
+        let doneCount = 0;
+        for (const item of pathOrFileItems) {
+          if (item.kind === 'path' && item.mode === 'reference') {
+            resolvedPaths.push(item.path);
+            continue;
+          }
+          if (item.kind === 'file') {
+            const [uploadedPath] = await uploadSessionFiles(
+              effectiveWorkingDir,
+              [item.file],
+              (info) => setUploadProgress({
+                current: doneCount + 1,
+                total: uploadableCount,
+                fileName: info.fileName,
+                percent: info.percent,
+              }),
+            );
+            resolvedPaths.push(uploadedPath);
+            doneCount += 1;
+            continue;
+          }
+          setUploadProgress({
+            current: doneCount + 1,
+            total: uploadableCount,
+            fileName: item.name,
+            percent: 0,
+          });
+          try {
+            const stagedPath = await stageLocalSessionFile(effectiveWorkingDir, item.path);
+            resolvedPaths.push(stagedPath);
+          } catch (stageErr) {
+            // macOS TCC fallback: if the daemon lacks read permission for a Finder-dropped file,
+            // try reading via the allowlisted desktop IPC command and uploading over HTTP.
+            if ((stageErr as { code?: string })?.code === 'permission_denied') {
+              let fallbackFile: File | null = null;
+              try {
+                fallbackFile = await readDesktopDroppedFile(item.path);
+              } catch (ipcErr) {
+                const ipcCode = (ipcErr as { code?: string; limitMb?: string })?.code;
+                if (ipcCode === 'too_large') {
+                  throw new Error(t('attach.desktopReadTooLarge', {
+                    name: item.name,
+                    mb: (ipcErr as { limitMb?: string })?.limitMb || '64',
+                  }));
+                }
+                if (ipcCode === 'permission_denied') {
+                  throw new Error(t('attach.pathPermissionDenied', { name: item.name }));
+                }
+                throw ipcErr;
+              }
+              if (!fallbackFile) {
+                throw new Error(t('attach.pathPermissionDenied', { name: item.name }));
+              }
+              const [uploadedPath] = await uploadSessionFiles(
+                effectiveWorkingDir,
+                [fallbackFile],
+                (info) => setUploadProgress({
+                  current: doneCount + 1,
+                  total: uploadableCount,
+                  fileName: info.fileName,
+                  percent: info.percent,
+                }),
+              );
+              resolvedPaths.push(uploadedPath);
+            } else {
+              throw stageErr;
+            }
+          }
+          doneCount += 1;
+        }
+        messageText = formatUserMessageWithAttachments(text, resolvedPaths);
       } catch (error) {
         if ((activeIdRef.current ?? sessionId) !== sendSession) {
           saveComposerDraft(sendSession, { text, references: referenceLabels, images }, composerDraftScope);
@@ -14750,6 +14826,12 @@ export function Chat({
         return;
       }
     } else {
+      if (pathOrFileItems.length > 0) {
+        messageText = formatUserMessageWithAttachments(
+          text,
+          pathOrFileItems.map((item) => (item.kind === 'path' ? item.path : item.name)),
+        );
+      }
       // 清空输入框（无论立即发送还是排队）。有文件时已在上传开始时清过，避免覆盖用户新输入。
       setInput('');
       setPendingAttach([]);
@@ -14758,7 +14840,7 @@ export function Chat({
       // 桌面端立即发送（非排队）时把焦点还给输入框；移动端发送后稳稳收起软键盘。
       settleComposerFocusAfterSend(!busy && !isCompacting);
     }
-    if (files.length === 0) setHashReferences([]);
+    if (uploadableCount === 0) setHashReferences([]);
     setHistoryHint(null);
 
     if (busy || isCompacting) {
@@ -17287,13 +17369,167 @@ export function Chat({
     setDragOver(false);
   }
 
+  function normalizeAttachPathKey(raw: string): string {
+    const clean = stripExtendedPathPrefix(raw).replace(/\\/g, '/').replace(/\/+$/, '');
+    return /^[A-Za-z]:\//.test(clean) ? clean.toLowerCase() : clean;
+  }
+
+  async function attachVerifiedFolder(rawPath: string) {
+    try {
+      const res = await checkFsPath(rawPath);
+      if (!res.ok) {
+        if (res.code === 'permission_denied') {
+          setAttachError(t('attach.pathPermissionDenied', { name: res.name || rawPath }));
+        } else if (res.code === 'not_found') {
+          setAttachError(t('attach.pathNotFound', { path: rawPath }));
+        } else {
+          setAttachError(t('attach.pathCheckFailed', { msg: res.message || rawPath }));
+        }
+        return;
+      }
+      const nextPath = res.path || stripExtendedPathPrefix(rawPath);
+      const nextKey = normalizeAttachPathKey(nextPath);
+      setAttachError(null);
+      setPendingAttach((prev) => {
+        if (prev.some((item) => item.kind === 'path' && normalizeAttachPathKey(item.path) === nextKey)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: randomUUID(),
+            kind: 'path' as const,
+            name: res.name || nextPath,
+            path: nextPath,
+            isDir: true,
+            mode: 'reference' as const,
+          },
+        ];
+      });
+    } catch (error) {
+      setAttachError(t('attach.pathCheckFailed', { msg: error instanceof Error ? error.message : String(error) }));
+    }
+  }
+
   function handleDrop(e: DragEvent) {
     e.preventDefault();
     e.stopPropagation();
     setDragOver(false);
-    const files = e.dataTransfer?.files;
-    if (files && files.length) void addLocalFiles(files);
+    const { files, skippedDirectories } = partitionDroppedDataTransfer(e.dataTransfer);
+    if (files.length) {
+      void addLocalFiles(files).then(() => {
+        if (skippedDirectories > 0) setAttachError(t('attach.dropFolderBrowserHint'));
+      });
+    } else if (skippedDirectories > 0) {
+      setAttachError(t('attach.dropFolderBrowserHint'));
+    }
   }
+
+  const addLocalFilesRef = useRef(addLocalFiles);
+  addLocalFilesRef.current = addLocalFiles;
+  const attachVerifiedFolderRef = useRef(attachVerifiedFolder);
+  attachVerifiedFolderRef.current = attachVerifiedFolder;
+  const attachTRef = useRef(t);
+  attachTRef.current = t;
+
+  useEffect(() => {
+    const onDesktopDrop = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        x?: number;
+        y?: number;
+        items?: Array<{
+          path: string;
+          name: string;
+          isDir: boolean;
+          size?: number;
+          permissionDenied?: boolean;
+        }>;
+      }>).detail;
+      const items = detail?.items;
+      if (!Array.isArray(items) || items.length === 0) return;
+      const isLocal = isLoopbackHost(window.location.hostname);
+      const hit =
+        typeof detail.x === 'number' && typeof detail.y === 'number'
+          ? document.elementFromPoint(detail.x, detail.y)
+          : null;
+      // Right-panel / editor drop preserves opening non-directory files in preview.
+      if (
+        isLocal
+        && hit?.closest('.right-panel, .preview-panel, .code-editor-tab, .file-explorer')
+        && items.every((it) => !it.isDir)
+      ) {
+        for (const it of items) {
+          window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', { detail: 'preview' }));
+          window.dispatchEvent(new CustomEvent('jeikcode:preview:open_file', { detail: { filePath: it.path } }));
+          window.dispatchEvent(new CustomEvent('jeikcode:open_file', { detail: { path: it.path } }));
+        }
+        return;
+      }
+
+      const tr = attachTRef.current;
+      void (async () => {
+        for (const it of items) {
+          if (it.isDir) {
+            if (!isLocal) {
+              setAttachError(tr('attach.remoteFolderDropUnsupported'));
+              continue;
+            }
+            await attachVerifiedFolderRef.current(it.path);
+            continue;
+          }
+          if (isImageFileName(it.name) || !isLocal || it.permissionDenied) {
+            try {
+              const file = await readDesktopDroppedFile(it.path);
+              if (file) {
+                await addLocalFilesRef.current([file]);
+              } else if (it.permissionDenied) {
+                setAttachError(tr('attach.pathPermissionDenied', { name: it.name }));
+              }
+            } catch (err) {
+              const code = (err as { code?: string; limitMb?: string })?.code;
+              if (code === 'permission_denied') {
+                setAttachError(tr('attach.pathPermissionDenied', { name: it.name }));
+              } else if (code === 'too_large') {
+                setAttachError(
+                  isImageFileName(it.name)
+                    ? tr('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
+                    : tr('attach.desktopReadTooLarge', {
+                        name: it.name,
+                        mb: (err as { limitMb?: string })?.limitMb || '64',
+                      }),
+                );
+              } else {
+                setAttachError(tr('attach.pathCheckFailed', { msg: err instanceof Error ? err.message : String(err) }));
+              }
+            }
+            continue;
+          }
+          const nextPath = stripExtendedPathPrefix(it.path);
+          const nextKey = normalizeAttachPathKey(nextPath);
+          setAttachError(null);
+          setPendingAttach((prev) => {
+            if (prev.some((entry) => entry.kind === 'path' && normalizeAttachPathKey(entry.path) === nextKey)) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                id: randomUUID(),
+                kind: 'path' as const,
+                name: it.name || 'upload.bin',
+                path: nextPath,
+                isDir: false,
+                mode: 'stage' as const,
+                size: it.size,
+              },
+            ];
+          });
+        }
+      })();
+    };
+    window.addEventListener('jeikcode:desktop:drop_paths', onDesktopDrop);
+    return () => window.removeEventListener('jeikcode:desktop:drop_paths', onDesktopDrop);
+  }, []);
 
   const lastIdx = messages.length - 1;
 
@@ -17756,7 +17992,6 @@ export function Chat({
             ref={nativeFileInputRef}
             type="file"
             multiple
-            accept={ACCEPTED_IMAGE_INPUT_ACCEPT}
             style={{ display: 'none' }}
             onChange={(e) => {
               const input = e.target as HTMLInputElement;
@@ -17787,6 +18022,49 @@ export function Chat({
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
           </button>
+          <button
+            type="button"
+            class="btn-native-upload btn-attach-folder"
+            onClick={() => {
+              void pickDirectoryWithFallback({
+                isLoopback: isLoopbackHost(window.location.hostname),
+                inFlightRef: attachFolderPickInFlightRef,
+                onPicked: (picked) => void attachVerifiedFolder(picked),
+                onFallback: () => setAttachFolderPickerOpen(true),
+              });
+            }}
+            title={t('chat.attachFolder')}
+            aria-label={t('chat.attachFolder')}
+          >
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+            </svg>
+          </button>
+          {attachFolderPickerOpen && typeof document !== 'undefined' && createPortal(
+            <CwdPicker
+              current={effectiveWorkingDir || '~'}
+              title={t('attach.pickFolderTitle')}
+              subtitle={t('attach.pickFolderSubtitle')}
+              skipChangeDir
+              includeHidden
+              onPick={(picked) => {
+                setAttachFolderPickerOpen(false);
+                void attachVerifiedFolder(picked);
+              }}
+              onClose={() => setAttachFolderPickerOpen(false)}
+            />,
+            document.body,
+          )}
           <ModelSelector
             value={provider}
             onChange={(p) => switchProvider(p)}

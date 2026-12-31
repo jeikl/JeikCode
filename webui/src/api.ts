@@ -8,6 +8,7 @@ import {
   saveFallbackUpdateSource,
 } from './lib/updateMirrors.ts';
 import { stripExtendedPathPrefix } from './lib/displayPath.ts';
+import { base64ToFile } from './lib/attachments.ts';
 import {
   UserInputRetiredError,
   type PermissionDecisionResult,
@@ -4868,6 +4869,91 @@ function uploadOneFile(
     body.append('files', file, file.name || 'upload.bin');
     xhr.send(body);
   });
+}
+
+export interface FsCheckPathResult {
+  ok: boolean;
+  path: string;
+  name: string;
+  is_dir: boolean;
+  size: number;
+  code?: 'permission_denied' | 'not_found' | 'io_error';
+  message?: string;
+}
+
+/** POST /fs/check_path — verify host readability (including macOS TCC directory enumeration). */
+export async function checkFsPath(path: string): Promise<FsCheckPathResult> {
+  const resp = await apiFetch('/fs/check_path', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ path: stripExtendedPathPrefix(path) }),
+  });
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => ({})) as { error?: string };
+    throw new Error(body.error || `HTTP ${resp.status}`);
+  }
+  return resp.json();
+}
+
+/** POST /fs/stage_local — copy a local host file into `{cwd}/.jeikcode_store` without browser re-upload. */
+export async function stageLocalSessionFile(workingDir: string, sourcePath: string): Promise<string> {
+  const resp = await apiFetch('/fs/stage_local', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      working_dir: stripExtendedPathPrefix(workingDir),
+      paths: [stripExtendedPathPrefix(sourcePath)],
+    }),
+  });
+  const body = await resp.json().catch(() => ({})) as { paths?: unknown; error?: string; code?: string };
+  if (!resp.ok) {
+    const err = new Error(body.error || `stage failed: ${resp.status}`) as Error & { code?: string; status?: number };
+    err.status = resp.status;
+    if (typeof body.code === 'string') err.code = body.code;
+    throw err;
+  }
+  if (Array.isArray(body.paths) && typeof body.paths[0] === 'string') {
+    return body.paths[0];
+  }
+  throw new Error('stage returned an invalid payload');
+}
+
+interface DesktopDroppedFilePayload {
+  name: string;
+  mime: string;
+  base64: string;
+  size: number;
+}
+
+/**
+ * Read a file recently dropped into the Tauri desktop window via the allowlisted
+ * `desktop_read_dropped_file` IPC command. Returns null outside Tauri runtime.
+ */
+export async function readDesktopDroppedFile(path: string): Promise<File | null> {
+  const w = typeof window !== 'undefined'
+    ? (window as unknown as {
+        __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
+        __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+      })
+    : undefined;
+  const invoke = w?.__TAURI__?.core?.invoke ?? w?.__TAURI_INTERNALS__?.invoke;
+  if (!invoke) return null;
+  try {
+    const payload = await invoke<DesktopDroppedFilePayload>('desktop_read_dropped_file', { path });
+    return base64ToFile(payload.base64, payload.name, payload.mime);
+  } catch (raw) {
+    const msg = raw instanceof Error ? raw.message : String(raw);
+    const err = new Error(msg) as Error & { code?: string; limitMb?: string };
+    const sep = msg.indexOf(':');
+    if (sep > 0) {
+      const code = msg.slice(0, sep).trim();
+      err.code = code;
+      if (code === 'too_large') {
+        err.limitMb = msg.slice(sep + 1).trim();
+      }
+    }
+    throw err;
+  }
 }
 
 // --- Change working directory ---

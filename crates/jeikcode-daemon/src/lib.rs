@@ -36055,6 +36055,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/fs/list", get(fs_list))
         .route("/fs/mkdir", post(fs_mkdir))
         .route("/fs/pick_dir", post(fs_pick_dir))
+        .route("/fs/check_path", post(fs_upload::fs_check_path))
+        .route("/fs/stage_local", post(fs_upload::fs_stage_local))
         .route(
             "/fs/upload",
             post(fs_upload::fs_upload).layer(DefaultBodyLimit::disable()),

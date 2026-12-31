@@ -111,6 +111,7 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 - User home: `{user_home}` (`~` expands here in built-in tools).
 - JeikCode data directory: `{jeikcode_data_dir}`{data_dir_suffix}. Before inspecting the data directory, call `jeikcode_config(action=\"guide\", topic=...)` for guidance instead of blind `grep` sweeps.
 - Project working directory: `{working_dir}` (project config under `./` or `./.jeikcode/`).
+- Paths under `.jeikcode_store/` in the conversation represent files manually uploaded by the user and can be accessed directly.
 
 ### Configuration Read Boundary
 Read config files proactively only when explicitly asked to configure or troubleshoot issues:
@@ -2336,6 +2337,8 @@ mod tests {
         assert!(!env.contains("topic=\"session\""));
         assert!(env.contains("- Hardware: "));
         assert!(env.contains("Project working directory: `E:/code/jeikcode` ("));
+        assert!(env.contains(".jeikcode_store/"));
+        assert!(env.contains("manually uploaded by the user"));
         assert!(!env.contains("locate executables with"));
         assert!(!env.contains("Git branch:"));
     }

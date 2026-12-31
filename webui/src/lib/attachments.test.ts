@@ -3,6 +3,9 @@ import assert from 'node:assert';
 import {
   formatUserMessageWithAttachments,
   isImageFile,
+  isImageFileName,
+  partitionDroppedDataTransfer,
+  base64ToFile,
   countPending,
   calculateScaleDimensions,
   normalizeMimeType,
@@ -141,8 +144,64 @@ test('countPending splits images and files', () => {
     { id: '1', kind: 'image', image: { media_type: 'image/png', data: 'QQ==' } },
     { id: '2', kind: 'file', name: 'a.pdf', size: 12, file: new File(['x'], 'a.pdf') },
     { id: '3', kind: 'file', name: 'b.txt', size: 4, file: new File(['y'], 'b.txt') },
+    { id: '4', kind: 'path', name: 'app', path: '/Users/me/app', isDir: true, mode: 'reference' },
   ]);
-  assert.deepEqual(counts, { images: 1, files: 2 });
+  assert.deepEqual(counts, { images: 1, files: 3 });
+});
+
+test('isImageFileName recognizes common image extensions case-insensitively', () => {
+  assert.equal(isImageFileName('shot.PNG'), true);
+  assert.equal(isImageFileName('photo.heic'), true);
+  assert.equal(isImageFileName('classes.dex'), false);
+  assert.equal(isImageFileName('folder'), false);
+});
+
+test('partitionDroppedDataTransfer skips directories and preserves real files', () => {
+  const realFile = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+  const mixed = partitionDroppedDataTransfer({
+    items: [
+      {
+        kind: 'file',
+        getAsFile: () => new File([], 'MyApp'),
+        webkitGetAsEntry: () => ({ isDirectory: true }),
+      },
+      {
+        kind: 'file',
+        getAsFile: () => realFile,
+        webkitGetAsEntry: () => ({ isDirectory: false }),
+      },
+    ],
+    files: [realFile],
+  });
+  assert.equal(mixed.skippedDirectories, 1);
+  assert.equal(mixed.files.length, 1);
+  assert.equal(mixed.files[0], realFile);
+
+  const dirOnly = partitionDroppedDataTransfer({
+    items: [
+      {
+        kind: 'file',
+        getAsFile: () => new File([], 'OnlyDir'),
+        webkitGetAsEntry: () => ({ isDirectory: true }),
+      },
+    ],
+    files: [],
+  });
+  assert.equal(dirOnly.skippedDirectories, 1);
+  assert.equal(dirOnly.files.length, 0);
+
+  const fallback = partitionDroppedDataTransfer({
+    files: [realFile],
+  });
+  assert.equal(fallback.skippedDirectories, 0);
+  assert.deepEqual(fallback.files, [realFile]);
+});
+
+test('base64ToFile restores file content, name, and mime type', async () => {
+  const file = base64ToFile('aGVsbG8=', 'demo.txt', 'text/plain');
+  assert.equal(file.name, 'demo.txt');
+  assert.equal(file.type, 'text/plain');
+  assert.equal(await file.text(), 'hello');
 });
 
 test('MAX_IMAGES is 10 and adaptiveImageBudget tightens per-image caps for large batches', () => {

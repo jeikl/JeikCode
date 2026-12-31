@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use jeikcode_capabilities::tools::USER_UPLOAD_STORE_DIR;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
@@ -25,6 +25,261 @@ const MAX_NAME_CHARS: usize = 180;
 #[derive(Debug, Serialize)]
 pub struct FsUploadResponse {
     pub paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FsCheckPathRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FsCheckPathResponse {
+    pub ok: bool,
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FsStageLocalRequest {
+    pub working_dir: String,
+    pub paths: Vec<String>,
+}
+
+fn path_display_name(path: &Path, fallback: &str) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn check_local_path_sync(raw_path: &str) -> FsCheckPathResponse {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return FsCheckPathResponse {
+            ok: false,
+            path: String::new(),
+            name: String::new(),
+            is_dir: false,
+            size: 0,
+            code: Some("not_found"),
+            message: Some("path is empty".to_string()),
+        };
+    }
+    let target = normalize_dir_arg(trimmed);
+    let fallback_display = jeikcode_capabilities::pathnorm::to_display(&target);
+    let fallback_name = path_display_name(&target, &fallback_display);
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) => m,
+        Err(e) => {
+            let code = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "permission_denied",
+                std::io::ErrorKind::NotFound => "not_found",
+                _ => "io_error",
+            };
+            return FsCheckPathResponse {
+                ok: false,
+                path: fallback_display,
+                name: fallback_name,
+                is_dir: false,
+                size: 0,
+                code: Some(code),
+                message: Some(e.to_string()),
+            };
+        }
+    };
+    let is_dir = meta.is_dir();
+    if is_dir {
+        // On macOS, stat() can succeed on TCC-protected folders (Downloads/Desktop/Documents)
+        // while directory enumeration fails with PermissionDenied. Probe read_dir + first entry.
+        match std::fs::read_dir(&target) {
+            Ok(mut iter) => {
+                if let Some(Err(e)) = iter.next() {
+                    let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        "permission_denied"
+                    } else {
+                        "io_error"
+                    };
+                    return FsCheckPathResponse {
+                        ok: false,
+                        path: fallback_display,
+                        name: fallback_name,
+                        is_dir: true,
+                        size: meta.len(),
+                        code: Some(code),
+                        message: Some(e.to_string()),
+                    };
+                }
+            }
+            Err(e) => {
+                let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "permission_denied"
+                } else {
+                    "io_error"
+                };
+                return FsCheckPathResponse {
+                    ok: false,
+                    path: fallback_display,
+                    name: fallback_name,
+                    is_dir: true,
+                    size: meta.len(),
+                    code: Some(code),
+                    message: Some(e.to_string()),
+                };
+            }
+        }
+    } else if meta.is_file() {
+        if let Err(e) = std::fs::File::open(&target) {
+            let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "io_error"
+            };
+            return FsCheckPathResponse {
+                ok: false,
+                path: fallback_display,
+                name: fallback_name,
+                is_dir: false,
+                size: meta.len(),
+                code: Some(code),
+                message: Some(e.to_string()),
+            };
+        }
+    }
+    let display = display_store_path(target.clone());
+    let name = path_display_name(Path::new(&display), &fallback_name);
+    FsCheckPathResponse {
+        ok: true,
+        path: display,
+        name,
+        is_dir,
+        size: meta.len(),
+        code: None,
+        message: None,
+    }
+}
+
+pub async fn fs_check_path(Json(req): Json<FsCheckPathRequest>) -> impl IntoResponse {
+    let raw = req.path;
+    let res = tokio::task::spawn_blocking(move || check_local_path_sync(&raw))
+        .await
+        .unwrap_or_else(|e| FsCheckPathResponse {
+            ok: false,
+            path: String::new(),
+            name: String::new(),
+            is_dir: false,
+            size: 0,
+            code: Some("io_error"),
+            message: Some(e.to_string()),
+        });
+    Json(res)
+}
+
+fn stage_error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+    path: Option<&str>,
+) -> axum::response::Response {
+    let mut body = serde_json::json!({
+        "error": message.into(),
+        "code": code,
+    });
+    if let (Some(p), Some(obj)) = (path, body.as_object_mut()) {
+        obj.insert("path".to_string(), serde_json::Value::String(p.to_string()));
+    }
+    (status, Json(body)).into_response()
+}
+
+pub async fn fs_stage_local(Json(req): Json<FsStageLocalRequest>) -> impl IntoResponse {
+    if req.paths.is_empty() {
+        return stage_error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_paths",
+            "paths is empty",
+            None,
+        );
+    }
+    let store = match prepare_store(&req.working_dir) {
+        Ok(dir) => dir,
+        Err(e) => return json_error(e.status, e.message).into_response(),
+    };
+    let store_canon = store.canonicalize().unwrap_or_else(|_| store.clone());
+    let mut paths: Vec<String> = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        let src = normalize_dir_arg(raw);
+        let meta = match std::fs::metadata(&src) {
+            Ok(m) => m,
+            Err(e) => {
+                return match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => stage_error_response(
+                        StatusCode::FORBIDDEN,
+                        "permission_denied",
+                        format!("permission denied: {e}"),
+                        Some(raw),
+                    ),
+                    std::io::ErrorKind::NotFound => stage_error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        format!("file not found: {e}"),
+                        Some(raw),
+                    ),
+                    _ => stage_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "io_error",
+                        e.to_string(),
+                        Some(raw),
+                    ),
+                };
+            }
+        };
+        if !meta.is_file() {
+            return stage_error_response(
+                StatusCode::BAD_REQUEST,
+                "not_a_file",
+                "source path is not a regular file",
+                Some(raw),
+            );
+        }
+        if let Ok(src_canon) = src.canonicalize() {
+            if src_canon.parent() == Some(store_canon.as_path()) {
+                paths.push(display_store_path(src_canon));
+                continue;
+            }
+        }
+        let filename = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin");
+        let name = sanitize_upload_filename(filename);
+        let dest = unique_dest_path(&store, &name);
+        if let Err(e) = tokio::fs::copy(&src, &dest).await {
+            let _ = tokio::fs::remove_file(&dest).await;
+            return if e.kind() == std::io::ErrorKind::PermissionDenied {
+                stage_error_response(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    format!("permission denied: {e}"),
+                    Some(raw),
+                )
+            } else {
+                stage_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "io_error",
+                    format!("failed to copy {}: {e}", dest.display()),
+                    Some(raw),
+                )
+            };
+        }
+        paths.push(display_store_path(dest));
+    }
+    Json(FsUploadResponse { paths }).into_response()
 }
 
 pub async fn fs_upload(
@@ -383,5 +638,84 @@ mod tests {
     #[test]
     fn save_uploads_rejects_empty_cwd() {
         assert!(save_uploads("  ", vec![("a.txt".into(), b"x".to_vec())]).is_err());
+    }
+
+    #[test]
+    fn check_local_path_handles_dir_file_and_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("sample.dex");
+        std::fs::write(&file, b"dex").unwrap();
+
+        let dir_res = check_local_path_sync(&d.path().to_string_lossy());
+        assert!(dir_res.ok);
+        assert!(dir_res.is_dir);
+        assert!(dir_res.code.is_none());
+
+        let file_res = check_local_path_sync(&file.to_string_lossy());
+        assert!(file_res.ok);
+        assert!(!file_res.is_dir);
+        assert_eq!(file_res.name, "sample.dex");
+        assert_eq!(file_res.size, 3);
+
+        let missing = d.path().join("does_not_exist_12345");
+        let missing_res = check_local_path_sync(&missing.to_string_lossy());
+        assert!(!missing_res.ok);
+        assert_eq!(missing_res.code, Some("not_found"));
+    }
+
+    #[tokio::test]
+    async fn stage_local_copies_external_rejects_dir_and_deduplicates_store_file() {
+        let ws = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join(".gitignore"), "target/\n").unwrap();
+        let src_file = ext.path().join("classes.dex");
+        std::fs::write(&src_file, b"dex-bytes").unwrap();
+
+        // 1. Copy external file into .jeikcode_store and update .gitignore
+        let resp = fs_stage_local(Json(FsStageLocalRequest {
+            working_dir: ws.path().to_string_lossy().into_owned(),
+            paths: vec![src_file.to_string_lossy().into_owned()],
+        }))
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let staged = parsed["paths"][0].as_str().unwrap().to_string();
+        assert!(staged.contains(".jeikcode_store"));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"dex-bytes");
+        let gi = std::fs::read_to_string(ws.path().join(".gitignore")).unwrap();
+        assert!(gi.contains(".jeikcode_store/"));
+
+        // 2. Staging a file already inside .jeikcode_store returns the same path without duplicating
+        let resp_dup = fs_stage_local(Json(FsStageLocalRequest {
+            working_dir: ws.path().to_string_lossy().into_owned(),
+            paths: vec![staged.clone()],
+        }))
+        .await
+        .into_response();
+        assert_eq!(resp_dup.status(), StatusCode::OK);
+        let bytes_dup = axum::body::to_bytes(resp_dup.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed_dup: serde_json::Value = serde_json::from_slice(&bytes_dup).unwrap();
+        assert_eq!(parsed_dup["paths"][0].as_str().unwrap(), staged);
+        assert!(!ws.path().join(".jeikcode_store/classes_1.dex").exists());
+
+        // 3. Reject directories with not_a_file
+        let resp_dir = fs_stage_local(Json(FsStageLocalRequest {
+            working_dir: ws.path().to_string_lossy().into_owned(),
+            paths: vec![ext.path().to_string_lossy().into_owned()],
+        }))
+        .await
+        .into_response();
+        assert_eq!(resp_dir.status(), StatusCode::BAD_REQUEST);
+        let bytes_dir = axum::body::to_bytes(resp_dir.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed_dir: serde_json::Value = serde_json::from_slice(&bytes_dir).unwrap();
+        assert_eq!(parsed_dir["code"], "not_a_file");
     }
 }

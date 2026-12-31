@@ -18433,6 +18433,9 @@ html[data-keyboard-open] .chat-landing {
     height: 34px !important;
     border-radius: 9999px !important;
   }
+  .input-box.is-mobile-compact .btn-attach-folder {
+    display: none !important;
+  }
   .input-box.is-mobile-compact .message-input {
     order: 2;
     flex: 1 1 auto !important;
@@ -19867,6 +19870,10 @@ html[data-keyboard-open] .chat-landing {
 .input-thumb-file-icon {
   font-size: 20px;
   line-height: 1;
+}
+.input-thumb-dir .input-thumb-file-icon {
+  color: var(--app-brand);
+  font-weight: 600;
 }
 .input-thumb-file-name {
   font-size: 10px;
