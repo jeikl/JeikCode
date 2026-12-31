@@ -482,6 +482,42 @@ pub async fn resolve_via_registry_confirmed(
     Ok(())
 }
 
+fn resolved_model_fingerprint_value(
+    resolved: &jeikcode_config::config::provider::ResolvedModelConfig,
+) -> serde_json::Value {
+    serde_json::json!({
+        "selection_id": resolved.selection_id,
+        "account_id": resolved.account_id,
+        "endpoint_id": resolved.endpoint_id,
+        "provider_id": resolved.provider_id,
+        "provider_type": resolved.provider_type,
+        "base_url": resolved.base_url,
+        "api_key": resolved.api_key,
+        "model": resolved.model,
+        "context_window": resolved.context_window,
+        "context_window_override": resolved.context_window_override,
+        "max_tokens": resolved.max_tokens,
+        "system_prompt": resolved.system_prompt,
+        "user_agent": resolved.user_agent,
+        "skip_tls_verify": resolved.skip_tls_verify,
+        "thinking_type": resolved.thinking_type,
+        "thinking_keep": resolved.thinking_keep,
+        "reasoning_history": resolved.reasoning_history,
+        "reasoning_effort": resolved.reasoning_effort,
+        "reasoning_levels": resolved.reasoning_levels,
+        "thinking_enabled": resolved.thinking_enabled,
+        "thinking_budget": resolved.thinking_budget,
+        "capable_model": resolved.capable_model,
+        "pricing": resolved.pricing,
+        "supports_vision": resolved.accepts_images(),
+        "supports_video": resolved.supports_video,
+        "supports_audio": resolved.supports_audio,
+        "supports_rich_media": resolved.supports_rich_media,
+        "reasoning_model": resolved.reasoning_model,
+        "compat": resolved.compat,
+    })
+}
+
 pub fn provider_fingerprint(
     config: &jeikcode_config::config::Config,
     provider_name: &str,
@@ -491,10 +527,63 @@ pub fn provider_fingerprint(
     if !config.selection_exists(provider_name) {
         return Err(format!("provider {provider_name:?} not found"));
     }
-    let mut normalized = config.clone();
-    normalized.default_provider = provider_name.to_string();
-    let canonical = serde_json::to_value(&normalized)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
+    let resolved = config
+        .resolve_model(Some(provider_name))
+        .map_err(|error| format!("resolve provider {provider_name:?} failed: {error}"))?;
+    // 仅哈希真正影响当前 provider 运行时构建与 assemble 的字段，避免无关全局字段
+    // （如 default_model、default_workdir、auto_update*、无关模型）变动误触发 ReassembleProvider。
+    let evaluator = config
+        .evaluator_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            let resolved_eval = if key == provider_name {
+                None
+            } else {
+                config
+                    .resolve_model(Some(key))
+                    .ok()
+                    .map(|r| resolved_model_fingerprint_value(&r))
+            };
+            serde_json::json!({
+                "key": key,
+                "resolved": resolved_eval,
+            })
+        });
+    let subagent_tiers =
+        jeikcode_coding::subagent_tiers::resolve_tier_keys(config, &resolved.model).map(
+            |(fast_key, capable_key)| {
+                serde_json::json!({
+                    "fast": config
+                        .resolve_model(Some(&fast_key))
+                        .ok()
+                        .map(|r| resolved_model_fingerprint_value(&r)),
+                    "capable": config
+                        .resolve_model(Some(&capable_key))
+                        .ok()
+                        .map(|r| resolved_model_fingerprint_value(&r)),
+                })
+            },
+        );
+    let canonical = serde_json::json!({
+        "provider_name": provider_name,
+        "resolved": resolved_model_fingerprint_value(&resolved),
+        "evaluator": evaluator,
+        "subagent": {
+            "max_rounds": config.subagent.max_rounds,
+            "tiers": subagent_tiers,
+        },
+        "language": config.language,
+        "coding": {
+            "connect_timeout_secs": config.coding.connect_timeout_secs,
+            "open_timeout_secs": config.coding.open_timeout_secs,
+            "ttft_secs": config.coding.ttft_secs,
+            "transition_secs": config.coding.transition_secs,
+            "streaming_sliding_secs": config.coding.streaming_sliding_secs,
+            "first_token_timeout_retries": config.coding.first_token_timeout_retries,
+        },
+    });
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -721,5 +810,79 @@ mod tests {
                 id: "ed6dc9be-9d25-491f-bab3-c62a8a3ed9f4".into(),
             }
         ));
+    }
+
+    #[test]
+    fn provider_fingerprint_ignores_unrelated_global_and_provider_changes() {
+        let mut config: jeikcode_config::config::Config = serde_json::from_value(serde_json::json!({
+            "default_model": "sel",
+            "default_workdir": "/tmp/a",
+            "auto_update": false,
+            "provider_accounts": {
+                "acct": { "provider": "openai", "base_url": "https://example.test/v1", "api_key": "k1" },
+                "other": { "provider": "openai", "base_url": "https://other.test/v1", "api_key": "k2" }
+            },
+            "models": {
+                "sel": { "account": "acct", "model": "gpt-5", "context_window": 128000 },
+                "other/m": { "account": "other", "model": "gpt-4o", "context_window": 64000 }
+            }
+        }))
+        .unwrap();
+
+        let base = super::provider_fingerprint(&config, "sel").unwrap();
+
+        config.default_model = Some("other/m".into());
+        config.default_workdir = Some("/tmp/b".into());
+        config.auto_update = true;
+        config.auto_update_interval_mins = 90;
+        config.update_region = Some("china".into());
+        config.update_mirror = Some("https://mirror.example".into());
+        config.mcp.session.idle_ttl_secs = 123;
+        config.models.get_mut("other/m").unwrap().context_window = Some(32000);
+        config.provider_accounts.get_mut("other").unwrap().base_url =
+            Some("https://changed-other.test/v1".into());
+        assert_eq!(
+            base,
+            super::provider_fingerprint(&config, "sel").unwrap(),
+            "unrelated global and provider edits must not invalidate active provider fingerprint"
+        );
+
+        config.provider_accounts.get_mut("acct").unwrap().api_key = Some("k1-rotated".into());
+        assert_ne!(
+            base,
+            super::provider_fingerprint(&config, "sel").unwrap(),
+            "target account api_key change must invalidate fingerprint"
+        );
+    }
+
+    #[test]
+    fn provider_fingerprint_tracks_target_model_effort_and_timeout_changes() {
+        let mut config: jeikcode_config::config::Config =
+            serde_json::from_value(serde_json::json!({
+                "default_model": "sel",
+                "provider_accounts": {
+                    "acct": { "provider": "openai", "base_url": "https://example.test/v1" }
+                },
+                "models": {
+                    "sel": { "account": "acct", "model": "gpt-5", "context_window": 128000 }
+                }
+            }))
+            .unwrap();
+
+        let base = super::provider_fingerprint(&config, "sel").unwrap();
+
+        let mut effort_changed = config.clone();
+        effort_changed
+            .models
+            .get_mut("sel")
+            .unwrap()
+            .reasoning_effort = Some("max".into());
+        assert_ne!(
+            base,
+            super::provider_fingerprint(&effort_changed, "sel").unwrap()
+        );
+
+        config.coding.open_timeout_secs += 10;
+        assert_ne!(base, super::provider_fingerprint(&config, "sel").unwrap());
     }
 }

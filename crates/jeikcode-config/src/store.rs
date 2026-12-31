@@ -80,6 +80,24 @@ impl ConfigStore {
         })
     }
 
+    /// 仅在回调返回 `Ok(true)`（确有字段变化）时写盘，避免无变化事务触发无效落盘与 `mtime` 抖动。
+    pub fn update_if_changed<F>(&self, mutate: F) -> Result<Option<ConfigCommit>>
+    where
+        F: FnOnce(&mut Config) -> Result<bool>,
+    {
+        self.with_lock(false, |disk| {
+            let mut next = disk
+                .as_ref()
+                .map(|snapshot| snapshot.config.clone())
+                .unwrap_or_default();
+            if !mutate(&mut next)? {
+                return Ok(None);
+            }
+            let snapshot = self.persist_locked(&next, disk.as_ref().map(|s| &s.config))?;
+            Ok(Some(ConfigCommit { snapshot }))
+        })
+    }
+
     /// Apply a delta only when the file still has `expected_revision`.
     ///
     /// This is intended for compensating writes after a later operation fails:

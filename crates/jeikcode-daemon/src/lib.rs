@@ -25238,21 +25238,34 @@ fn promote_first_turn_defaults(
     effort_override: Option<(Option<String>, Option<u32>)>,
     request_override: Option<&SessionRequestParamSeed>,
 ) {
-    let mut promoted_valid = false;
     let mut effort_wire: Option<ModelEffortWire> = None;
-    let updated = jeikcode_config::ConfigStore::default_store()
-        .update(|cfg| {
+    let changed = jeikcode_config::ConfigStore::default_store()
+        .update_if_changed(|cfg| {
             if !cfg.selection_exists(provider_name) {
-                return Ok(());
+                return Ok(false);
             }
-            promoted_valid = true;
-            cfg.default_model = Some(provider_name.to_string());
-            cfg.default_provider = provider_name.to_string();
+            let mut dirty = false;
+            let next_default_model = Some(provider_name.to_string());
+            if cfg.default_model != next_default_model {
+                cfg.default_model = next_default_model;
+                dirty = true;
+            }
+            if cfg.default_provider != provider_name {
+                cfg.default_provider = provider_name.to_string();
+                dirty = true;
+            }
             if let Some((effort_opt, budget_opt)) = effort_override.as_ref() {
                 let raw = effort_opt.as_deref().map(str::trim);
                 let mut next_effort: Option<String> = None;
                 let mut next_budget: Option<u32> = None;
+                let mut reasoning_changed = false;
                 let updated_reasoning = cfg.update_selection_reasoning(provider_name, |r| {
+                    let before = (
+                        r.reasoning_effort.clone(),
+                        *r.thinking_enabled,
+                        r.thinking_type.clone(),
+                        *r.thinking_budget,
+                    );
                     match raw {
                         Some(v) if !v.is_empty() => {
                             let lower = v.to_ascii_lowercase();
@@ -25281,10 +25294,18 @@ fn promote_first_turn_defaults(
                             }
                         }
                     }
+                    let after = (
+                        r.reasoning_effort.clone(),
+                        *r.thinking_enabled,
+                        r.thinking_type.clone(),
+                        *r.thinking_budget,
+                    );
+                    reasoning_changed = after != before;
                     next_effort = r.reasoning_effort.clone();
                     next_budget = *r.thinking_budget;
                 });
-                if updated_reasoning {
+                if updated_reasoning && reasoning_changed {
+                    dirty = true;
                     effort_wire = Some(ModelEffortWire {
                         reasoning_effort: next_effort,
                         thinking_budget: next_budget,
@@ -25299,20 +25320,29 @@ fn promote_first_turn_defaults(
                     .filter(|v| matches!(*v, "include" | "exclude"))
                     .map(str::to_string);
                 if context_window.is_some() || reasoning_history.is_some() {
-                    cfg.update_selection_request_params(provider_name, |cw, rh| {
-                        if let Some(w) = context_window {
-                            *cw = w as usize;
-                        }
-                        if let Some(h) = reasoning_history.clone() {
-                            *rh = Some(h);
-                        }
-                    });
+                    let mut request_changed = false;
+                    let updated_request =
+                        cfg.update_selection_request_params(provider_name, |cw, rh| {
+                            let before = (*cw, rh.clone());
+                            if let Some(w) = context_window {
+                                *cw = w as usize;
+                            }
+                            if let Some(h) = reasoning_history.clone() {
+                                *rh = Some(h);
+                            }
+                            request_changed = (*cw, rh.clone()) != before;
+                        });
+                    if updated_request && request_changed {
+                        dirty = true;
+                    }
                 }
             }
-            Ok(())
+            Ok(dirty)
         })
-        .is_ok();
-    if updated && promoted_valid {
+        .ok()
+        .flatten()
+        .is_some();
+    if changed {
         if effort_wire.is_some() {
             publish_model_config(None, Some(provider_name), effort_wire, false);
         }
@@ -38069,6 +38099,20 @@ mod tests {
         assert_eq!(other.reasoning_effort.as_deref(), Some("off"));
         assert_eq!(other.thinking_enabled, Some(false));
         assert_eq!(other.thinking_budget, Some(0));
+
+        // 重复写入相同的默认配置时不应再次落盘或刷新 mtime。
+        let config_path = Config::default_path();
+        let before_mtime = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+        let before_bytes = std::fs::read(&config_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        promote_first_turn_defaults("other", Some((Some("off".into()), None)), None);
+        let after_mtime = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+        let after_bytes = std::fs::read(&config_path).unwrap();
+        assert_eq!(
+            before_mtime, after_mtime,
+            "no-op promote must not rewrite config.toml"
+        );
+        assert_eq!(before_bytes, after_bytes);
         let _ = home;
     }
 
