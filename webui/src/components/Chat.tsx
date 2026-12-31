@@ -12,7 +12,16 @@ import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/i
 import { isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
 import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard, ESC_STOP_CONFIRM_WINDOW_MS, hasModelOutputSinceLastUser, lastUserMessageIsSteer } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
-import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
+import {
+  collapseComposerTextarea,
+  doesDraftExceedSingleLine,
+  estimateCompactSingleLineCapacity,
+  isTouchSoftKeyboardDevice,
+  measureElementTextWidth,
+  resizeComposerTextarea,
+  shouldMobileComposerBeCompact,
+} from '../lib/composerLayout';
+import { isSoftKeyboardOpen, subscribeSoftKeyboardOpen } from '../lib/viewport';
 
 /** First paint / page size for long transcripts. Older messages load on demand.
  *  Hard cap: a tail must not grow past this when the cut falls mid-turn.
@@ -1858,6 +1867,34 @@ export function Chat({
   const lastUserTokensRef = useRef(0);
   const [showTokenDetails, setShowTokenDetails] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
+  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(() => isSoftKeyboardOpen());
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const inputBoxRef = useRef<HTMLDivElement>(null);
+  const [composerBoxWidth, setComposerBoxWidth] = useState(0);
+  const prevSoftKeyboardOpenRef = useRef(softKeyboardOpen);
+  useEffect(() => {
+    setSoftKeyboardOpen(isSoftKeyboardOpen());
+    return subscribeSoftKeyboardOpen((open) => {
+      setSoftKeyboardOpen(open);
+    });
+  }, []);
+  // 移动端手动收起软键盘时（如 Android 返回键/收起键）浏览器往往不会 blur textarea；
+  // 视觉上已立即随 softKeyboardOpen=false 收缩，这里延迟一拍确认键盘确实收起后清除残留焦点，
+  // 避免收起态遗留闪烁光标与 focus-within 高亮环，同时不误伤输入法面板瞬时切换。
+  useEffect(() => {
+    const wasOpen = prevSoftKeyboardOpenRef.current;
+    prevSoftKeyboardOpenRef.current = softKeyboardOpen;
+    if (!wasOpen || softKeyboardOpen || !isMobileComposer()) return;
+    const timer = window.setTimeout(() => {
+      if (isSoftKeyboardOpen()) return;
+      const ta = textareaRef.current;
+      if (ta && document.activeElement === ta) {
+        ta.blur();
+      }
+      setComposerFocused(false);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [softKeyboardOpen]);
   const tokenPopoverRef = useRef<HTMLDivElement>(null);
   const tokenTriggerRef = useRef<HTMLButtonElement>(null);
   const [tokenPopoverPos, setTokenPopoverPos] = useState<Record<string, string> | null>(null);
@@ -17866,19 +17903,75 @@ export function Chat({
   // 输入框只渲染一份，按落地/常规两处择一挂载（避免两个 textarea 抢同一 ref）。
   // 用函数返回新 VNode：两个分支切换时绝不能复用同一个 VNode 实例，
   // 否则 Preact 可能把旧 DOM 节点搬到新父节点，造成输入区透明/内容重叠。
-  const isMobileComposerCompact =
-    !composerFocused &&
-    !input &&
-    pendingAttach.length === 0 &&
-    !uploading &&
-    !dragOver &&
-    !attachError &&
-    !slashOpen &&
-    !atOpen &&
-    !hashOpen;
+  const hasContextRing =
+    Boolean(tokens) ||
+    (contextLimit != null && Number.isFinite(contextLimit) && contextLimit > 0);
+  const showDualTurnControls =
+    (busy || isCompacting || recoveryPolicy.allowStop) &&
+    recoveryPolicy.allowSend &&
+    Boolean(input.trim() || pendingAttach.length > 0);
+  const compactSingleLineCapacity = estimateCompactSingleLineCapacity({
+    boxWidth:
+      composerBoxWidth ||
+      (typeof window !== 'undefined' ? Math.max(0, window.innerWidth - 18) : 0),
+    hasContextRing,
+    turnControlCount: showDualTurnControls ? 2 : 1,
+  });
+  const draftExceedsSingleLine = doesDraftExceedSingleLine(
+    input,
+    compactSingleLineCapacity,
+    textareaRef.current
+      ? (sample) => measureElementTextWidth(textareaRef.current!, sample)
+      : undefined,
+  );
+  const isMobileComposerCompact = shouldMobileComposerBeCompact({
+    usesSoftKeyboard: isTouchSoftKeyboardDevice(),
+    softKeyboardOpen,
+    composerFocused,
+    draftExceedsSingleLine,
+    hasAttachments: pendingAttach.length > 0,
+    uploading,
+    dragOver,
+    hasAttachError: Boolean(attachError),
+    hasInlineMenuOpen: slashOpen || atOpen || hashOpen || modeMenuOpen,
+  });
+
+  useLayoutEffect(() => {
+    const box = inputBoxRef.current;
+    if (!box) return;
+    const syncWidth = () => {
+      const next = box.clientWidth;
+      if (next > 0) {
+        setComposerBoxWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(syncWidth);
+      observer.observe(box);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', syncWidth);
+    return () => window.removeEventListener('resize', syncWidth);
+  }, [landing, activeMainTabId]);
+
+  // 移动端单行胶囊 ↔ 多行卡片切换时同步 textarea 滚动与高度，
+  // 避免短草稿缩回胶囊时偏移不可见或展开后停在旧高度。
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    if (isMobileComposerCompact) {
+      ta.scrollTop = 0;
+      ta.scrollLeft = 0;
+      return;
+    }
+    if (input) resizeComposer(ta);
+    else collapseComposer(ta);
+  }, [isMobileComposerCompact]);
 
   const renderInputBox = () => (
     <div
+      ref={inputBoxRef}
       class={'input-box' + (dragOver ? ' drag-over' : '') + (isMobileComposerCompact ? ' is-mobile-compact' : '')}
       onFocusCapture={(e) => {
         const target = e.target;
@@ -18431,6 +18524,7 @@ export function Chat({
             globalEnabled={globalModeEnabled}
             onToggleGlobal={toggleGlobalMode}
             onOpenModeSettings={onOpenModeSettings}
+            onOpenChange={setModeMenuOpen}
             onChange={(m) => switchMode(m)}
           />
           <div class="input-turn-controls">

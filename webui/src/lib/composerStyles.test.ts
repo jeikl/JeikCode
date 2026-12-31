@@ -83,10 +83,12 @@ test('mobile composer collapses to a compact single-row pill when idle without r
   const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
   const css = readFileSync(join(root, 'src/styles/app.css'), 'utf8');
 
+  assert.match(chat, /subscribeSoftKeyboardOpen\(/);
   assert.match(
     chat,
-    /const isMobileComposerCompact =\s*!composerFocused &&\s*!input &&\s*pendingAttach\.length === 0 &&\s*!uploading &&\s*!dragOver &&\s*!attachError &&\s*!slashOpen &&\s*!atOpen &&\s*!hashOpen;/,
+    /const isMobileComposerCompact = shouldMobileComposerBeCompact\(\{[\s\S]*?usesSoftKeyboard:\s*isTouchSoftKeyboardDevice\(\),[\s\S]*?softKeyboardOpen,[\s\S]*?composerFocused,[\s\S]*?draftExceedsSingleLine,[\s\S]*?hasAttachments:\s*pendingAttach\.length > 0,[\s\S]*?uploading,[\s\S]*?dragOver,[\s\S]*?hasAttachError:\s*Boolean\(attachError\),[\s\S]*?hasInlineMenuOpen:\s*slashOpen \|\| atOpen \|\| hashOpen \|\| modeMenuOpen,[\s\S]*?\}\);/,
   );
+  assert.match(chat, /onOpenChange=\{setModeMenuOpen\}/);
   assert.match(chat, /isMobileComposerCompact \? ' is-mobile-compact' : ''/);
   assert.match(chat, /target\.closest\('\.btn-native-upload, \.btn-stop, \.btn-send, \.composer-compact-tokens'\)/);
   assert.match(chat, /class=\{'composer-tokens-anchor' \+ \(hasData \? '' : ' is-empty'\)\}/);

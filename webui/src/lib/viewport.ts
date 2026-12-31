@@ -60,8 +60,36 @@ export interface ViewportLayout {
   layoutResized: boolean;
 }
 
-/** 键盘/浏览器控件至少遮住这么多才按“键盘弹起”处理，避免把地址栏伸缩误判。 */
-const KEYBOARD_MIN_INSET = 80;
+/** 键盘/浏览器控件至少遮住这么多才按“键盘弹起”处理：移动端上下双工具栏可达 ~104–112px，而真实软键盘通常 ≥ 160px。 */
+const KEYBOARD_MIN_INSET = 120;
+
+let currentKeyboardOpen = false;
+const keyboardOpenListeners = new Set<(open: boolean) => void>();
+
+function setSoftKeyboardOpenState(open: boolean): void {
+  if (currentKeyboardOpen === open) return;
+  currentKeyboardOpen = open;
+  for (const listener of keyboardOpenListeners) {
+    listener(open);
+  }
+}
+
+/** 当前是否检测到软键盘弹起（由 `installViewportSync` 实时同步）。 */
+export function isSoftKeyboardOpen(): boolean {
+  if (currentKeyboardOpen) return true;
+  if (typeof document !== 'undefined') {
+    return document.documentElement.hasAttribute('data-keyboard-open');
+  }
+  return false;
+}
+
+/** 订阅软键盘弹起/收起状态变化，返回取消订阅函数。 */
+export function subscribeSoftKeyboardOpen(listener: (open: boolean) => void): () => void {
+  keyboardOpenListeners.add(listener);
+  return () => {
+    keyboardOpenListeners.delete(listener);
+  };
+}
 
 /**
  * 计算 `#app` 应贴合的可见矩形。
@@ -166,6 +194,7 @@ export function installViewportSync(): () => void {
     root.style.setProperty('--app-vv-top', `${layout.offsetTop}px`);
     // 键盘占住底部时，安全区留白会变成输入框与键盘之间的空隙。
     root.toggleAttribute('data-keyboard-open', layout.keyboardOpen);
+    setSoftKeyboardOpenState(layout.keyboardOpen);
 
     if (
       viewport &&
@@ -200,6 +229,7 @@ export function installViewportSync(): () => void {
   window.addEventListener('focusout', schedule);
   viewport?.addEventListener('resize', schedule);
   viewport?.addEventListener('scroll', schedule);
+  document.addEventListener('visibilitychange', schedule);
 
   return () => {
     if (frame) window.cancelAnimationFrame(frame);
@@ -209,5 +239,8 @@ export function installViewportSync(): () => void {
     window.removeEventListener('focusout', schedule);
     viewport?.removeEventListener('resize', schedule);
     viewport?.removeEventListener('scroll', schedule);
+    document.removeEventListener('visibilitychange', schedule);
+    root.removeAttribute('data-keyboard-open');
+    setSoftKeyboardOpenState(false);
   };
 }
