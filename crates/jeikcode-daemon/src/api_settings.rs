@@ -3,8 +3,8 @@
 
 use crate::{
     build_global_mcp_status, build_mcp_status_for, expand_tilde_path, publish_global,
-    reload_skills_and_live_runtime, resolve_capability_project, skills_project_scope_shared,
-    AppState, GlobalWireEvent,
+    reload_capabilities_and_live_runtime_status, resolve_capability_project,
+    skills_project_scope_shared, AppState, GlobalWireEvent,
 };
 use axum::{
     extract::{Query, State},
@@ -1248,7 +1248,13 @@ pub(crate) async fn put_skills_config(
         return internal_error(e).into_response();
     }
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -1342,7 +1348,13 @@ async fn save_skill_file_inner(
         }
     }
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -1443,7 +1455,13 @@ pub(crate) async fn delete_skill_file(
         &existing.name,
     );
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -1595,7 +1613,13 @@ pub(crate) async fn post_skill_import(
         .into_response();
     }
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });

@@ -32625,6 +32625,7 @@ async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&s
     if target_dir == daemon_dir.as_path() {
         *state.mcp_registry.write().await = registry;
     }
+    let _ = sync_live_runtimes_for_capabilities(None).await;
 }
 
 /// 构建纯全局 MCP 状态快照（仅读取 `$JEIKCODE_HOME/mcp.json`，不绑定工作目录，
@@ -32910,6 +32911,212 @@ async fn reload_mcp_and_live_runtime_status(
     reload_capabilities_and_live_runtime_status(state, true, all_projects, target).await
 }
 
+#[derive(Default)]
+struct CapabilityRevisionTracker {
+    next_seq: u64,
+    global_rev: u64,
+    project_revs: std::collections::HashMap<String, u64>,
+    runtime_revs: std::collections::HashMap<String, (String, u64)>,
+}
+
+fn capability_project_key(path: &std::path::Path) -> String {
+    let normalized = jeikcode_capabilities::pathnorm::canonicalize(path)
+        .unwrap_or_else(|_| jeikcode_capabilities::pathnorm::lexical_normalize(path));
+    let display = jeikcode_capabilities::pathnorm::to_display(&normalized);
+    let trimmed = if display.len() > 1 {
+        display.trim_end_matches('/')
+    } else {
+        display.as_str()
+    };
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+impl CapabilityRevisionTracker {
+    fn bump(&mut self, target: Option<&std::path::Path>) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        match target {
+            None => self.global_rev = self.next_seq,
+            Some(dir) => {
+                self.project_revs
+                    .insert(capability_project_key(dir), self.next_seq);
+            }
+        }
+        self.next_seq
+    }
+
+    fn effective_rev(&self, working_dir: &std::path::Path) -> u64 {
+        let project_rev = self
+            .project_revs
+            .get(&capability_project_key(working_dir))
+            .copied()
+            .unwrap_or(0);
+        self.global_rev.max(project_rev)
+    }
+
+    fn record_runtime(&mut self, session_id: &str, runtime_instance_id: &str, rev: u64) {
+        match self.runtime_revs.get_mut(session_id) {
+            Some((existing_id, existing_rev)) if existing_id == runtime_instance_id => {
+                *existing_rev = (*existing_rev).max(rev);
+            }
+            _ => {
+                self.runtime_revs.insert(
+                    session_id.to_string(),
+                    (runtime_instance_id.to_string(), rev),
+                );
+            }
+        }
+    }
+
+    fn stale_target_rev(
+        &self,
+        session_id: &str,
+        runtime_instance_id: &str,
+        working_dir: &std::path::Path,
+    ) -> Option<u64> {
+        let effective = self.effective_rev(working_dir);
+        let recorded = match self.runtime_revs.get(session_id) {
+            Some((existing_id, rev)) if existing_id == runtime_instance_id => *rev,
+            _ => 0,
+        };
+        (recorded < effective).then_some(effective)
+    }
+
+    fn prune_dead(&mut self, live_session_ids: &std::collections::HashSet<String>) {
+        if self.runtime_revs.len() > live_session_ids.len() {
+            self.runtime_revs
+                .retain(|session_id, _| live_session_ids.contains(session_id));
+        }
+    }
+}
+
+fn capability_revision_tracker() -> &'static std::sync::Mutex<CapabilityRevisionTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<CapabilityRevisionTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(CapabilityRevisionTracker::default()))
+}
+
+pub(crate) fn capabilities_revision_for(working_dir: &std::path::Path) -> u64 {
+    capability_revision_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .effective_rev(working_dir)
+}
+
+pub(crate) fn record_runtime_capabilities_revision(
+    session_id: &str,
+    runtime_instance_id: &str,
+    rev: u64,
+) {
+    capability_revision_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_runtime(session_id, runtime_instance_id, rev);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityReloadDeferred {
+    Deferred,
+    Failed,
+}
+
+/// 若保活运行时的能力版本落后且当前处于空闲态，执行与 TUI 一致的
+/// `reload_capabilities_with_plugin_skills`（不重启共享池里未受影响的健康 MCP 子进程）。
+pub(crate) async fn reload_runtime_capabilities_if_stale(
+    session_id: &str,
+    working_dir: &std::path::Path,
+    handle: &jeikcode_coding::CodingRuntimeHandle,
+) -> Result<bool, CapabilityReloadDeferred> {
+    let instance_id = handle.instance_id();
+    let target_rev = {
+        capability_revision_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stale_target_rev(session_id, instance_id, working_dir)
+    };
+    let Some(target_rev) = target_rev else {
+        return Ok(false);
+    };
+    match handle.status().phase {
+        jeikcode_coding::RuntimePhase::Ready => {}
+        jeikcode_coding::RuntimePhase::InTurn
+        | jeikcode_coding::RuntimePhase::WaitingApproval
+        | jeikcode_coding::RuntimePhase::Reconfiguring => {
+            return Err(CapabilityReloadDeferred::Deferred);
+        }
+        _ => return Ok(false),
+    }
+    let plugin_skill_dirs =
+        jeikcode_capabilities::plugin::loader::installed_plugin_skill_dirs(working_dir);
+    match handle
+        .reload_capabilities_with_plugin_skills(Some(plugin_skill_dirs))
+        .await
+    {
+        Ok(_) => {
+            record_runtime_capabilities_revision(session_id, instance_id, target_rev);
+            Ok(true)
+        }
+        Err(jeikcode_coding::RuntimeError::Busy) => Err(CapabilityReloadDeferred::Deferred),
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session_id,
+                working_dir = %working_dir.display(),
+                error = %error,
+                "live runtime capability reload failed"
+            );
+            Err(CapabilityReloadDeferred::Failed)
+        }
+    }
+}
+
+/// 递增全局或指定工作区能力版本，并立即刷新所有匹配的空闲保活运行时；
+/// 活跃回合中的运行时保持不打断，会在下一轮复用前自动补做重载。
+pub(crate) async fn sync_live_runtimes_for_capabilities(
+    target: Option<&std::path::Path>,
+) -> (bool, bool) {
+    let target_key = target.map(capability_project_key);
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let entries = reg.list_all();
+    let live_ids: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|entry| entry.session_id.clone())
+        .collect();
+    {
+        let mut tracker = capability_revision_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.bump(target);
+        tracker.prune_dead(&live_ids);
+    }
+
+    let mut deferred_any = false;
+    let mut failed_any = false;
+    for entry in entries {
+        if let Some(expected_key) = target_key.as_deref() {
+            if capability_project_key(&entry.working_dir) != expected_key {
+                continue;
+            }
+        }
+        let Some(handle) = reg.handle(&entry.session_id) else {
+            continue;
+        };
+        match reload_runtime_capabilities_if_stale(&entry.session_id, &entry.working_dir, &handle)
+            .await
+        {
+            Ok(_) => {}
+            Err(CapabilityReloadDeferred::Deferred) => deferred_any = true,
+            Err(CapabilityReloadDeferred::Failed) => failed_any = true,
+        }
+    }
+    (!deferred_any && !failed_any, deferred_any)
+}
+
 pub(crate) async fn reload_capabilities_and_live_runtime_status(
     state: &AppState,
     reload_mcp: bool,
@@ -32917,15 +33124,10 @@ pub(crate) async fn reload_capabilities_and_live_runtime_status(
     target: Option<PathBuf>,
 ) -> (bool, bool) {
     if reload_mcp {
-        let _ = reconcile_mcp_change(state, all_projects, target, None).await;
+        return reconcile_mcp_change_status(state, all_projects, target, None).await;
     }
-    (true, false)
-}
-
-pub(crate) async fn reload_skills_and_live_runtime(state: &AppState) -> bool {
-    reload_capabilities_and_live_runtime_status(state, false, false, None)
-        .await
-        .0
+    let sync_target = (!all_projects).then_some(target.as_deref()).flatten();
+    sync_live_runtimes_for_capabilities(sync_target).await
 }
 
 pub(crate) async fn reconcile_mcp_change(
@@ -32934,16 +33136,28 @@ pub(crate) async fn reconcile_mcp_change(
     target: Option<PathBuf>,
     invalidate_server: Option<&str>,
 ) -> bool {
-    reconcile_mcp_change_with_retry(state, all_projects, target, invalidate_server, false).await
+    reconcile_mcp_change_with_retry_status(state, all_projects, target, invalidate_server, false)
+        .await
+        .0
 }
 
-pub(crate) async fn reconcile_mcp_change_with_retry(
+pub(crate) async fn reconcile_mcp_change_status(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+    invalidate_server: Option<&str>,
+) -> (bool, bool) {
+    reconcile_mcp_change_with_retry_status(state, all_projects, target, invalidate_server, false)
+        .await
+}
+
+pub(crate) async fn reconcile_mcp_change_with_retry_status(
     state: &AppState,
     all_projects: bool,
     target: Option<PathBuf>,
     invalidate_server: Option<&str>,
     retry_failed: bool,
-) -> bool {
+) -> (bool, bool) {
     let daemon_dir = { state.project.read().await.working_dir.clone() };
     let project_dir = target
         .filter(|path| path.is_dir())
@@ -32962,7 +33176,8 @@ pub(crate) async fn reconcile_mcp_change_with_retry(
     if project_dir == daemon_dir {
         *state.mcp_registry.write().await = registry;
     }
-    true
+    let sync_target = (!all_projects).then_some(project_dir.as_path());
+    sync_live_runtimes_for_capabilities(sync_target).await
 }
 
 pub(crate) async fn reload_mcp_and_live_runtime(
@@ -32998,9 +33213,8 @@ async fn mcp_reload(
     let working_dir_wire = target
         .as_ref()
         .map(|p| jeikcode_capabilities::pathnorm::to_display(p));
-    let runtime_reloaded =
-        reconcile_mcp_change_with_retry(&state, all_projects, target, None, true).await;
-    let deferred = false;
+    let (runtime_reloaded, deferred) =
+        reconcile_mcp_change_with_retry_status(&state, all_projects, target, None, true).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: working_dir_wire,
     });
@@ -33509,10 +33723,14 @@ async fn capabilities_toggle(
             reconcile_mcp_change(&state, all_projects, Some(working_dir.clone()), None).await
         }
         jeikcode_capabilities::control::CapKind::Skill => {
+            let all_projects = matches!(
+                effective_scope,
+                jeikcode_capabilities::control::CapScope::Global
+            );
             reload_capabilities_and_live_runtime_status(
                 &state,
                 false,
-                false,
+                all_projects,
                 Some(working_dir.clone()),
             )
             .await
@@ -38044,6 +38262,41 @@ mod tests {
             .is_ok(),
             "an explicitly replaced registry must cancel its pending work"
         );
+    }
+
+    #[test]
+    fn capability_revision_tracker_scopes_global_project_and_instance_updates() {
+        let mut tracker = CapabilityRevisionTracker::default();
+        let proj_a = std::path::Path::new("/tmp/proj-a");
+        let proj_b = std::path::Path::new("/tmp/proj-b");
+        assert_eq!(tracker.effective_rev(proj_a), 0);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), None);
+
+        // 项目级变更仅使对应工作区的运行时过期。
+        let rev_a = tracker.bump(Some(proj_a));
+        assert_eq!(rev_a, 1);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), Some(1));
+        assert_eq!(tracker.stale_target_rev("s2", "inst-2", proj_b), None);
+
+        tracker.record_runtime("s1", "inst-1", 1);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), None);
+        // 同一会话更换运行时实例后，旧实例版本不能掩盖新实例。
+        assert_eq!(tracker.stale_target_rev("s1", "inst-new", proj_a), Some(1));
+
+        // 全局变更使所有项目都过期，且乱序回写较旧版本不会回退。
+        let rev_g = tracker.bump(None);
+        assert_eq!(rev_g, 2);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), Some(2));
+        assert_eq!(tracker.stale_target_rev("s2", "inst-2", proj_b), Some(2));
+        tracker.record_runtime("s1", "inst-1", 2);
+        tracker.record_runtime("s1", "inst-1", 1);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), None);
+
+        let live: std::collections::HashSet<String> = ["s1".to_string()].into_iter().collect();
+        tracker.record_runtime("s2", "inst-2", 2);
+        tracker.prune_dead(&live);
+        assert!(tracker.runtime_revs.contains_key("s1"));
+        assert!(!tracker.runtime_revs.contains_key("s2"));
     }
 
     #[tokio::test]

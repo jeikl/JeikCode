@@ -597,6 +597,7 @@ struct PreparedChatTurn {
     events: ChatTurnEventSource,
     coding_cfg: jeikcode_coding::CodingAgentConfig,
     owned_task: Option<tokio::task::JoinHandle<jeikcode_coding::RuntimeExit>>,
+    start_capabilities_rev: u64,
 }
 
 /// Cache the freshly started owned runtime's provider/session fingerprint so the
@@ -646,6 +647,7 @@ fn observe_existing_chat_turn(
         events: ChatTurnEventSource::observed(session_id.to_string(), rx, &replay),
         coding_cfg,
         owned_task: None,
+        start_capabilities_rev: 0,
     })
 }
 
@@ -706,10 +708,14 @@ async fn prepare_chat_turn_runtime(
     let coding_cfg = crate::kernel_runtime::coding_config_from_runtime(&runtime_cfg);
     let working_dir = runtime_cfg.working_dir.clone();
     if let Some(handle) = crate::native_live::existing_runner_handle(session_id) {
+        let _ =
+            crate::reload_runtime_capabilities_if_stale(session_id, &working_dir, &handle).await;
         reassemble_observed_provider_if_needed(session_id, &handle, &coding_cfg).await?;
         return observe_existing_chat_turn(session_id, working_dir, handle, coding_cfg);
     }
 
+    // 在构建新运行时前采集能力版本，确保启动或首轮期间的开关变更会在下一轮触发重载。
+    let start_capabilities_rev = crate::capabilities_revision_for(&working_dir);
     match crate::start_native_runtime_with_session(
         runtime_cfg,
         jeikcode_coding::SessionMode::ExternalSnapshot {
@@ -731,6 +737,7 @@ async fn prepare_chat_turn_runtime(
                 events: ChatTurnEventSource::Owned(events),
                 coding_cfg: started_cfg,
                 owned_task: Some(task),
+                start_capabilities_rev,
             })
         }
         Err(error) if crate::native_live::runtime_start_is_session_in_use(&error) => {
@@ -753,6 +760,8 @@ async fn prepare_chat_turn_runtime(
                         )
                     }
                 })?;
+            let _ = crate::reload_runtime_capabilities_if_stale(session_id, &working_dir, &handle)
+                .await;
             reassemble_observed_provider_if_needed(session_id, &handle, &coding_cfg).await?;
             observe_existing_chat_turn(session_id, working_dir, handle, coding_cfg)
         }
@@ -1702,11 +1711,17 @@ pub(crate) async fn run_chat_turn_v2(
         mut events,
         coding_cfg,
         owned_task,
+        start_capabilities_rev,
     } = prepared;
     // Every runtime is discoverable by session id: TUI / other views attach as
     // observers instead of colliding on the exclusive storage lease.
     crate::native_live::register_runtime_handle(&session_id, &runtime_working_dir, handle.clone());
     if owned_task.is_some() {
+        crate::record_runtime_capabilities_revision(
+            &session_id,
+            handle.instance_id(),
+            start_capabilities_rev,
+        );
         cache_owned_runtime_provider_fingerprint(
             &session_id,
             &runtime_working_dir,
@@ -5650,9 +5665,10 @@ pub(crate) async fn live_mcp_trust(
     };
     match jeikcode_capabilities::mcp::trust::trust_project(&working_dir) {
         Ok(()) => {
-            let _ =
-                crate::reconcile_mcp_change(&state, false, Some(working_dir.clone()), None).await;
-            let (reloaded, deferred, ok) = (true, false, true);
+            let (reloaded, deferred) =
+                crate::reconcile_mcp_change_status(&state, false, Some(working_dir.clone()), None)
+                    .await;
+            let ok = reloaded || deferred;
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
                 working_dir: Some(jeikcode_capabilities::pathnorm::to_display(&working_dir)),
             });

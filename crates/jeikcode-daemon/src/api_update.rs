@@ -1872,6 +1872,9 @@ pub async fn apply_diffs(
         }
         if mcp_touched {
             let _ = crate::reconcile_mcp_change(&state, true, None, None).await;
+        } else if skills_touched {
+            let _ =
+                crate::reload_capabilities_and_live_runtime_status(&state, false, true, None).await;
         }
         if mcp_touched || skills_touched {
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
