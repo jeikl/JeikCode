@@ -27,6 +27,7 @@
   - Replaced mounting all third-party MCP tools directly with on-demand `mcp_search` and `mcp_call` wrappers, guided by catalog usage instructions, bilingual thesaurus retrieval, and compaction summary preservation.
   - Switched MCP and Skills enable/disable resolution to project-over-global precedence, defaulted user-level `~/.jeikcode/mcp.json` entries to `global` scope, and enabled incremental MCP reloads so toggling or editing one server no longer tears down healthy connections or resets schema caches.
   - Unified lazy connections, 20-second minimum cold-start wait, idle server reclamation, and offline workspace catalog reconciliation when forking or moving sessions across workspaces.
+  - Fixed `session`-scoped MCP servers getting stuck in a `connecting` state and eliminated transient status flashes when switching workspaces or loading global servers by synchronously hydrating cached statuses.
 
 - **[Edit Tool] Higher First-Try Accuracy & Clearer Diagnostics**:
   - Added caret-centered context windows on miss errors, partial hunk application for batch edits while preserving intentional duplicate hunks, consistent 0-based `edits[N]` indices in skipped hunk reports, and stricter overlap/boundary handling to reduce wasted model round-trips.
@@ -37,8 +38,8 @@
   - Replaced native emojis and letter toolbar buttons across WebUI with IDE-style vector SVG icons, added folder reference attachments with macOS permission pre-checks and desktop drag-and-drop target routing, improved mobile composer collapsing from live soft-keyboard state, and refined maskable PWA icon padding.
 
 - **[Session Storage & Performance] Lazy SQLite Shards & Telemetry Pruning**:
-  - Opened session SQLite shards lazily on demand and evicted idle shards to reduce background memory and thread usage, without waking cold shards during startup session listing.
-  - Bounded `eval_round_deltas` retention in `telemetry.db` to 2 days / 64 MiB and enabled incremental vacuuming to reclaim freed disk space.
+  - Opened session SQLite shards lazily on demand and served full catalog listings strictly from `catalog.db`, eliminating cold shard wakeups on startup while evicting idle shards to reduce background memory and thread usage.
+  - Bounded `eval_round_deltas` retention in `telemetry.db` to 2 days / 64 MiB and fixed `PRAGMA incremental_vacuum` row draining so freed freelist pages are actually reclaimed to disk.
 
 ---
 
@@ -46,6 +47,7 @@
   - 将全量直挂第三方 MCP 工具重构为按需挂载 `mcp_search` 与 `mcp_call` 包装器，结合目录引导、双语词表检索与上下文压缩摘要保留，大幅降低上下文占用。
   - 将 MCP 与 Skills 启停合并逻辑修正为项目级优先于全局级，用户级 `~/.jeikcode/mcp.json` 默认归属 `global` 作用域，并改为增量热重载，单服务变更不再断开健康连接或清空缓存。
   - 统一懒连接、20 秒最小冷启动等待、空闲服务自动回收，以及跨工作区分叉/迁移会话时的零进程离线目录合成。
+  - 修复 `session` 作用域 MCP 服务永久卡在连接中以及切换工作区或加载全局服务时状态灯假闪黄的问题，改为同步水合已缓存状态。
 
 - **[文件编辑] 提升首次命中率与诊断清晰度**：
   - 未命中报错新增带 `^` 指示符的居中上下文窗口，支持批量编辑部分成功应用并保留合法重复修改块，统一 `skipped hunks` 的 0-based `edits[N]` 下标与边界重叠处理，显著减少模型无效往返与错误率。
@@ -56,8 +58,8 @@
   - 全站图标重构为 IDE 风格矢量 SVG，新增文件夹引用附件与 macOS 权限预检、桌面端拖放落点分流与权限回退、移动端基于实时软键盘状态的输入框自动收起，以及 PWA 图标安全区留白修复。
 
 - **[会话存储与性能] SQLite 分片懒加载与遥测磁盘回收**：
-  - 会话 SQLite 分片改为按需懒打开并在空闲后自动驱逐释放，启动列表不再唤醒冷分片，降低后台常驻内存与线程数。
-  - 将 `telemetry.db` 中 `eval_round_deltas` 默认保留收敛至 2 天 / 64 MiB 上限，并启用增量空间回收以释放磁盘空间。
+  - 会话 SQLite 分片改为按需懒打开并在空闲后自动驱逐释放，同时会话目录列表改为严格只读 `catalog.db`，彻底避免启动阶段唤醒冷分片，降低后台常驻内存与线程数。
+  - 将 `telemetry.db` 中 `eval_round_deltas` 默认保留收敛至 2 天 / 64 MiB 上限，并修复 `PRAGMA incremental_vacuum` 结果行未消费导致空闲页未真正归还磁盘的问题。
 
 ## v7.8.0-beta.4 (2026-12-30)
 
