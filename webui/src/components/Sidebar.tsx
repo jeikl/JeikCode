@@ -3981,8 +3981,7 @@ export function Sidebar({
   const renderCapContextMenu = () => {
     if (!capContextMenu) return null;
     const { kind, top, left, targets } = capContextMenu;
-    const hideProject =
-      kind === 'skill' && targets.every((item) => item.project_scope_shared);
+    const hideProject = targets.every((item) => item.project_scope_shared);
     const shouldDisableProject = targets.some((item) => !effectiveProjectDisabled(item));
     const shouldDisableGlobal = targets.some((item) => !item.global_disabled);
     const deletableTargets =

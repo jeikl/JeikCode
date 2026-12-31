@@ -40,7 +40,7 @@ mod util;
 pub use client::{McpClient, McpToolInfo};
 pub use config::{
     collect_merged_mcp_server_maps, default_scope_for_source, entry_timestamp_ms, global_mcp_path,
-    load_all_mcp_configs, load_global_mcp_config, load_mcp_config,
+    load_all_mcp_configs, load_global_mcp_config, load_mcp_config, mcp_project_scope_shared,
     merge_http_mcp_server_into_json_file, merge_http_mcp_server_with_options_into_json_file,
     merge_http_oauth_mcp_server_into_json_file, merge_stdio_mcp_server_into_json_file,
     merge_stdio_mcp_server_with_options_into_json_file, read_raw_servers,

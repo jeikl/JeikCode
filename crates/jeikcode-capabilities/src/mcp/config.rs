@@ -236,6 +236,31 @@ pub fn resolve_project_mcp_path(project_dir: &Path) -> PathBuf {
     }
 }
 
+fn mcp_paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    if crate::pathnorm::path_case_key(left) == crate::pathnorm::path_case_key(right) {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(l), Ok(r)) => l == r,
+        _ => match (
+            left.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            right.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+        ) {
+            (Some(lp), Some(rp)) => lp == rp && left.file_name() == right.file_name(),
+            _ => false,
+        },
+    }
+}
+
+/// True when the resolved project MCP config file IS the global MCP config file
+/// (for example when the active project directory is the user's home directory `~`).
+pub fn mcp_project_scope_shared(project_dir: &Path) -> bool {
+    mcp_paths_match(&resolve_project_mcp_path(project_dir), &global_mcp_path())
+}
+
 /// Load all configured MCP servers from project and user levels, including disabled servers.
 ///
 /// Disabled status follows local-over-global precedence: a project entry (definition or
@@ -244,19 +269,28 @@ pub fn resolve_project_mcp_path(project_dir: &Path) -> PathBuf {
 pub fn load_all_mcp_configs(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
     let global_path = global_mcp_path();
     let project_path = resolve_project_mcp_path(project_dir);
+    let shared = mcp_paths_match(&project_path, &global_path);
     let global_disabled: std::collections::BTreeSet<String> = read_raw_servers(&global_path)
         .into_iter()
         .filter(|(_, entry)| entry_is_disabled(entry))
         .map(|(name, _)| name)
         .collect();
-    let project_overrides: BTreeMap<String, bool> = read_raw_servers(&project_path)
-        .into_iter()
-        .filter_map(|(name, entry)| entry_disabled_override(&entry).map(|d| (name, d)))
-        .collect();
+    let project_overrides: BTreeMap<String, bool> = if shared {
+        BTreeMap::new()
+    } else {
+        read_raw_servers(&project_path)
+            .into_iter()
+            .filter_map(|(name, entry)| entry_disabled_override(&entry).map(|d| (name, d)))
+            .collect()
+    };
 
     let user_config = load_config_file(&global_path, McpConfigSource::User)?;
 
-    let project_config = load_config_file(&project_path, McpConfigSource::Project)?;
+    let project_config = if shared {
+        Vec::new()
+    } else {
+        load_config_file(&project_path, McpConfigSource::Project)?
+    };
 
     let mut merged: BTreeMap<String, McpServerConfig> = BTreeMap::new();
 
@@ -1133,8 +1167,15 @@ fn describe_entry(entry: &Value) -> String {
 /// Enumerate every configured MCP server (GLOBAL + PROJECT) with its per-scope
 /// disabled state, sorted by name.
 pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
-    let global = read_raw_servers(&global_mcp_path());
-    let project = read_raw_servers(&resolve_project_mcp_path(project_dir));
+    let global_path = global_mcp_path();
+    let project_path = resolve_project_mcp_path(project_dir);
+    let shared = mcp_paths_match(&project_path, &global_path);
+    let global = read_raw_servers(&global_path);
+    let project = if shared {
+        Map::new()
+    } else {
+        read_raw_servers(&project_path)
+    };
     let mut names: BTreeMap<String, ()> = BTreeMap::new();
     for name in global.keys().chain(project.keys()) {
         names.insert(name.clone(), ());
@@ -1227,7 +1268,9 @@ pub fn set_mcp_server_disabled(
     }
     let user_path = global_mcp_path();
     let project_path = resolve_project_mcp_path(project_dir);
-    let (target, other) = if global {
+    let shared = mcp_paths_match(&project_path, &user_path);
+    let effective_global = global || shared;
+    let (target, other) = if effective_global {
         (user_path, project_path)
     } else {
         (project_path, user_path)
@@ -1245,8 +1288,13 @@ pub fn set_mcp_server_disabled(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
 
-    let other_entry = read_raw_server_entry(&other, server)?;
-    let global_is_disabled = !global && other_entry.as_ref().is_some_and(entry_is_disabled);
+    let other_entry = if shared {
+        None
+    } else {
+        read_raw_server_entry(&other, server)?
+    };
+    let global_is_disabled =
+        !effective_global && other_entry.as_ref().is_some_and(entry_is_disabled);
 
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     if !servers.contains_key(server) {
@@ -2267,5 +2315,49 @@ mod capability_tests {
         assert!(global_only.iter().any(|c| c.name == "chrome-devtools"));
         assert!(!global_only.iter().any(|c| c.name == "disabled-global"));
         assert!(!global_only.iter().any(|c| c.name == "workspace-only"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn home_dir_project_shares_global_mcp_file_without_mirroring_override() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let jeikcode_home = fake_home.path().join(".jeikcode");
+        std::fs::create_dir_all(&jeikcode_home).unwrap();
+        let _iso = jeikcode_config::test_util::IsolatedHome::at(&jeikcode_home);
+
+        std::fs::write(
+            jeikcode_home.join("mcp.json"),
+            r#"{
+              "mcpServers": {
+                "rea": { "command": "npx", "args": ["-y", "rea-agents@latest", "mcp"], "disabled": true }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        assert!(mcp_project_scope_shared(fake_home.path()));
+        let states = list_mcp_server_states(fake_home.path());
+        assert_eq!(states.len(), 1);
+        assert!(states[0].defined_global);
+        assert!(!states[0].defined_project);
+        assert!(states[0].global_disabled);
+        assert!(!states[0].project_disabled);
+        assert_eq!(states[0].project_override, None);
+        assert!(states[0].effective_disabled);
+
+        // User-scope default must stay Global (not overwritten to Project by reading the same file twice).
+        let all = load_all_mcp_configs(fake_home.path()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].source, McpConfigSource::User);
+        assert_eq!(all[0].scope, McpScope::Global);
+        assert!(all[0].disabled);
+
+        // Even a direct project-scope toggle on `~` must cleanly update the shared global file.
+        set_mcp_server_disabled(fake_home.path(), "rea", false, false).unwrap();
+        let after = list_mcp_server_states(fake_home.path());
+        assert!(!after[0].global_disabled);
+        assert!(!after[0].project_disabled);
+        assert_eq!(after[0].project_override, None);
+        assert!(!after[0].effective_disabled);
     }
 }

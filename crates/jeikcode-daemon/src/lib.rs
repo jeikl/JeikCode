@@ -33355,6 +33355,7 @@ async fn capabilities(
 
     // MCP: disable state from mcp.json (global + project), enriched with live status.
     let mcp_status = build_mcp_status_for(&state, working_dir.clone()).await;
+    let mcp_scope_shared = jeikcode_capabilities::mcp::mcp_project_scope_shared(&working_dir);
     let mut mcp_rows: Vec<CapItemResponse> = Vec::new();
     for item in jeikcode_capabilities::control::mcp_items(&working_dir) {
         let row = mcp_status
@@ -33378,7 +33379,7 @@ async fn capabilities(
             source_scope: item.source_scope,
             editable: Some(true),
             updated_at: item.updated_at,
-            project_scope_shared: false,
+            project_scope_shared: mcp_scope_shared,
         });
     }
     mcp_rows.sort_by(|a, b| match (b.updated_at, a.updated_at) {
@@ -33476,11 +33477,21 @@ async fn capabilities_toggle(
     Json(req): Json<CapToggleRequest>,
 ) -> axum::response::Response {
     let working_dir = resolve_capability_project(&state, req.working_dir.as_deref()).await;
+    // When the active project shares the global MCP file (e.g. `~/`), treat toggles
+    // as global so all project slots reconcile and broadcast consistently.
+    let effective_scope = match req.kind {
+        jeikcode_capabilities::control::CapKind::Mcp
+            if jeikcode_capabilities::mcp::mcp_project_scope_shared(&working_dir) =>
+        {
+            jeikcode_capabilities::control::CapScope::Global
+        }
+        _ => req.scope,
+    };
     if let Err(error) = jeikcode_capabilities::control::set_disabled(
         &working_dir,
         req.kind,
         &req.id,
-        req.scope,
+        effective_scope,
         req.disabled,
     ) {
         return (
@@ -33491,8 +33502,10 @@ async fn capabilities_toggle(
     }
     let runtime_reloaded = match req.kind {
         jeikcode_capabilities::control::CapKind::Mcp => {
-            let all_projects =
-                matches!(req.scope, jeikcode_capabilities::control::CapScope::Global);
+            let all_projects = matches!(
+                effective_scope,
+                jeikcode_capabilities::control::CapScope::Global
+            );
             reconcile_mcp_change(&state, all_projects, Some(working_dir.clone()), None).await
         }
         jeikcode_capabilities::control::CapKind::Skill => {
@@ -33507,8 +33520,11 @@ async fn capabilities_toggle(
         }
     };
     // 能力开关是持久化设置：全局开关向全端广播，项目开关按工作区广播。
-    let event_wd = matches!(req.scope, jeikcode_capabilities::control::CapScope::Project)
-        .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));
+    let event_wd = matches!(
+        effective_scope,
+        jeikcode_capabilities::control::CapScope::Project
+    )
+    .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: event_wd,
     });
