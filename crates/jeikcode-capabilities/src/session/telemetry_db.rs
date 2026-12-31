@@ -9,8 +9,10 @@
 //! - Readers open short-lived `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` connections
 //!   with `busy_timeout = 5000`; `flush_if_dirty()` does a single atomic compare when idle
 //!   and guarantees read-your-own-writes consistency when writes are in flight.
-//! - Default 14-day TTL pruning removes expired rows from `trace_spans`, `eval_round_deltas`,
-//!   `trace_errors_fts`, and `model_switches`, followed by `PRAGMA incremental_vacuum(1000)`.
+//! - Default TTL pruning keeps `trace_spans`, `trace_errors_fts`, and `model_switches` for
+//!   14 days and `eval_round_deltas` for 2 days capped at 64 MiB (oldest rows first; pause
+//!   automatic pruning with `JEIKCODE_TELEMETRY_DISABLE_PRUNE=1`), then drains freed pages
+//!   via bounded `PRAGMA incremental_vacuum` passes.
 //!   Durable KV tables (`session_telemetry_kv` and `provider_activity`) are never TTL-pruned.
 
 use std::collections::HashMap;
@@ -38,11 +40,32 @@ use super::tool_metrics::{ToolMetricRecord, ToolMetricStatus, TOOL_METRIC_VERSIO
 
 /// Default TTL for high-volume observability rows (14 days).
 pub const DEFAULT_TELEMETRY_TTL_MS: u64 = 14 * 24 * 3600 * 1000;
+/// Default TTL for heavy per-round lossless replay rows in `eval_round_deltas` (2 days).
+pub const DEFAULT_EVAL_ROUND_DELTA_TTL_MS: u64 = 2 * 24 * 3600 * 1000;
+/// Default payload cap for `eval_round_deltas` (64 MiB), pruning oldest rows first when exceeded.
+pub const DEFAULT_EVAL_ROUND_DELTA_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Env var to temporarily disable automatic `telemetry.db` TTL pruning during ops/diagnostics.
+pub const TELEMETRY_DISABLE_PRUNE_ENV: &str = "JEIKCODE_TELEMETRY_DISABLE_PRUNE";
+const TELEMETRY_VACUUM_FREELIST_THRESHOLD: i64 = 1_000;
+const TELEMETRY_VACUUM_BATCH_PAGES: u32 = 4_000;
+const TELEMETRY_VACUUM_MAX_BATCHES: usize = 32;
 const WRITER_QUEUE_CAPACITY: usize = 1_024;
 const BATCH_WINDOW: Duration = Duration::from_millis(10);
 const MAX_BATCH_SIZE: usize = 256;
 const AUTO_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const DROP_WARN_EVERY: u64 = 256;
+
+/// Returns `true` when automatic `telemetry.db` TTL pruning is paused via env var.
+pub fn telemetry_prune_disabled() -> bool {
+    std::env::var(TELEMETRY_DISABLE_PRUNE_ENV)
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
 
 static SHARED_TELEMETRY_DBS: OnceLock<Mutex<HashMap<PathBuf, Arc<TelemetryDb>>>> = OnceLock::new();
 
@@ -369,6 +392,8 @@ enum TelemetryWriteCmd {
     },
     Prune {
         max_age_ms: u64,
+        eval_max_age_ms: u64,
+        eval_max_bytes: Option<u64>,
         ack: SyncSender<usize>,
     },
     ShrinkMemory,
@@ -1373,15 +1398,42 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
     }
 }
 
+fn drain_freelist_bounded(conn: &Connection, force_after_delete: bool) {
+    let mut freelist: i64 = conn
+        .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+        .unwrap_or(0);
+    if !force_after_delete && freelist < TELEMETRY_VACUUM_FREELIST_THRESHOLD {
+        return;
+    }
+    for _ in 0..TELEMETRY_VACUUM_MAX_BATCHES {
+        if freelist <= 0 {
+            break;
+        }
+        let sql = format!("PRAGMA incremental_vacuum({TELEMETRY_VACUUM_BATCH_PAGES});");
+        if conn.execute_batch(&sql).is_err() {
+            break;
+        }
+        let next: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+            .unwrap_or(0);
+        if next >= freelist {
+            break;
+        }
+        freelist = next;
+    }
+}
+
 fn prune_conn(
     db_path: &Path,
     conn: &mut Connection,
     max_age_ms: u64,
+    eval_max_age_ms: u64,
+    eval_max_bytes: Option<u64>,
 ) -> Result<usize, rusqlite::Error> {
-    let cutoff = now_ms()
-        .max(0)
-        .saturating_sub(i64::try_from(max_age_ms).unwrap_or(i64::MAX));
-    let expired_eval_owners: Vec<String>;
+    let now = now_ms().max(0);
+    let cutoff = now.saturating_sub(i64::try_from(max_age_ms).unwrap_or(i64::MAX));
+    let eval_cutoff = now.saturating_sub(i64::try_from(eval_max_age_ms).unwrap_or(i64::MAX));
+    let mut expired_eval_owners: Vec<String>;
     let mut removed = 0usize;
     {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1389,7 +1441,7 @@ fn prune_conn(
             let mut stmt = tx.prepare(
                 "SELECT session_id, eval_seq FROM eval_round_deltas WHERE created_at_ms < ?1",
             )?;
-            let rows = stmt.query_map(params![cutoff], |row| {
+            let rows = stmt.query_map(params![eval_cutoff], |row| {
                 Ok(format!(
                     "{}:{}",
                     row.get::<_, String>(0)?,
@@ -1409,12 +1461,54 @@ fn prune_conn(
         )?;
         removed += tx.execute(
             "DELETE FROM eval_round_deltas WHERE created_at_ms < ?1",
-            params![cutoff],
+            params![eval_cutoff],
         )?;
         removed += tx.execute(
             "DELETE FROM model_switches WHERE requested_at < ?1",
             params![cutoff],
         )?;
+        // Enforce byte cap on remaining `eval_round_deltas` rows (oldest first).
+        if let Some(max_bytes) = eval_max_bytes {
+            let max_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            let mut total_bytes: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(COALESCE(LENGTH(messages_delta_blob), 0) + COALESCE(LENGTH(response_msg_blob), 0)), 0)
+                     FROM eval_round_deltas",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if total_bytes > max_i64 {
+                let mut overflow_ids: Vec<i64> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, session_id, eval_seq,
+                                COALESCE(LENGTH(messages_delta_blob), 0) + COALESCE(LENGTH(response_msg_blob), 0)
+                         FROM eval_round_deltas
+                         ORDER BY created_at_ms ASC, id ASC",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while total_bytes > max_i64 {
+                        let Some(row) = rows.next()? else {
+                            break;
+                        };
+                        let id: i64 = row.get(0)?;
+                        let sid: String = row.get(1)?;
+                        let eval_seq: i64 = row.get(2)?;
+                        let row_bytes: i64 = row.get(3)?;
+                        overflow_ids.push(id);
+                        expired_eval_owners.push(format!("{sid}:{eval_seq}"));
+                        total_bytes = total_bytes.saturating_sub(row_bytes);
+                    }
+                }
+                if !overflow_ids.is_empty() {
+                    let mut del = tx.prepare("DELETE FROM eval_round_deltas WHERE id = ?1")?;
+                    for id in overflow_ids {
+                        removed += del.execute(params![id])?;
+                    }
+                }
+            }
+        }
         tx.commit()?;
     }
     if !expired_eval_owners.is_empty() {
@@ -1428,9 +1522,8 @@ fn prune_conn(
             }
         }
     }
-    if removed > 0 {
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum(1000);");
-    }
+    // Even when `removed == 0`, keep draining large existing freelists so file size shrinks.
+    drain_freelist_bounded(conn, removed > 0);
     Ok(removed)
 }
 
@@ -1440,7 +1533,7 @@ fn flush_batch(
     batch: &mut Vec<TelemetryWriteCmd>,
     committed_seq: &AtomicU64,
     flush_acks: &mut Vec<SyncSender<()>>,
-    prune_reqs: &mut Vec<(u64, SyncSender<usize>)>,
+    prune_reqs: &mut Vec<(u64, u64, Option<u64>, SyncSender<usize>)>,
 ) {
     let mut max_seq = committed_seq.load(Ordering::Relaxed);
     if !batch.is_empty() {
@@ -1490,15 +1583,16 @@ fn flush_batch(
         committed_seq.store(max_seq, Ordering::Release);
     }
 
-    for (max_age_ms, ack) in prune_reqs.drain(..) {
-        let removed = prune_conn(db_path, conn, max_age_ms).unwrap_or_else(|error| {
-            tracing::warn!(
-                target: "jeikcode::telemetry_db",
-                %error,
-                "telemetry TTL prune failed"
-            );
-            0
-        });
+    for (max_age_ms, eval_max_age_ms, eval_max_bytes, ack) in prune_reqs.drain(..) {
+        let removed = prune_conn(db_path, conn, max_age_ms, eval_max_age_ms, eval_max_bytes)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    target: "jeikcode::telemetry_db",
+                    %error,
+                    "telemetry TTL prune failed"
+                );
+                0
+            });
         let _ = ack.send(removed);
     }
     for ack in flush_acks.drain(..) {
@@ -1540,7 +1634,7 @@ fn run_writer_loop(
 
     let mut batch: Vec<TelemetryWriteCmd> = Vec::with_capacity(MAX_BATCH_SIZE);
     let mut flush_acks: Vec<SyncSender<()>> = Vec::new();
-    let mut prune_reqs: Vec<(u64, SyncSender<usize>)> = Vec::new();
+    let mut prune_reqs: Vec<(u64, u64, Option<u64>, SyncSender<usize>)> = Vec::new();
     let mut shrink_requested = false;
     let mut last_prune = Instant::now();
 
@@ -1555,8 +1649,13 @@ fn run_writer_loop(
                 flush_acks.push(ack);
                 commit_now = true;
             }
-            TelemetryWriteCmd::Prune { max_age_ms, ack } => {
-                prune_reqs.push((max_age_ms, ack));
+            TelemetryWriteCmd::Prune {
+                max_age_ms,
+                eval_max_age_ms,
+                eval_max_bytes,
+                ack,
+            } => {
+                prune_reqs.push((max_age_ms, eval_max_age_ms, eval_max_bytes, ack));
                 commit_now = true;
             }
             TelemetryWriteCmd::ShrinkMemory => {
@@ -1577,8 +1676,13 @@ fn run_writer_loop(
                         flush_acks.push(ack);
                         break;
                     }
-                    Ok(TelemetryWriteCmd::Prune { max_age_ms, ack }) => {
-                        prune_reqs.push((max_age_ms, ack));
+                    Ok(TelemetryWriteCmd::Prune {
+                        max_age_ms,
+                        eval_max_age_ms,
+                        eval_max_bytes,
+                        ack,
+                    }) => {
+                        prune_reqs.push((max_age_ms, eval_max_age_ms, eval_max_bytes, ack));
                         break;
                     }
                     Ok(TelemetryWriteCmd::ShrinkMemory) => {
@@ -1610,7 +1714,15 @@ fn run_writer_loop(
 
         if last_prune.elapsed() >= AUTO_PRUNE_INTERVAL {
             last_prune = Instant::now();
-            let _ = prune_conn(&db_path, &mut conn, DEFAULT_TELEMETRY_TTL_MS);
+            if !telemetry_prune_disabled() {
+                let _ = prune_conn(
+                    &db_path,
+                    &mut conn,
+                    DEFAULT_TELEMETRY_TTL_MS,
+                    DEFAULT_EVAL_ROUND_DELTA_TTL_MS,
+                    Some(DEFAULT_EVAL_ROUND_DELTA_MAX_BYTES),
+                );
+            }
         }
     }
 }
@@ -1717,13 +1829,32 @@ impl TelemetryDb {
         let _ = self.tx.try_send(TelemetryWriteCmd::ShrinkMemory);
     }
 
-    /// Run TTL pruning synchronously via the writer actor and return deleted row count.
+    /// Run TTL pruning synchronously via the writer actor using the same cutoff for
+    /// spans, model switches, and `eval_round_deltas`, returning deleted row count.
     pub fn prune_older_than(&self, max_age_ms: u64) -> usize {
+        self.prune_with_eval_ttl(max_age_ms, max_age_ms)
+    }
+
+    /// Run TTL pruning with separate cutoffs for general telemetry rows and heavy
+    /// `eval_round_deltas` replay rows (without a byte cap).
+    pub fn prune_with_eval_ttl(&self, max_age_ms: u64, eval_max_age_ms: u64) -> usize {
+        self.prune_with_eval_limits(max_age_ms, eval_max_age_ms, None)
+    }
+
+    /// Run TTL pruning with separate cutoffs plus an optional `eval_round_deltas` byte cap.
+    pub fn prune_with_eval_limits(
+        &self,
+        max_age_ms: u64,
+        eval_max_age_ms: u64,
+        eval_max_bytes: Option<u64>,
+    ) -> usize {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if self
             .tx
             .send(TelemetryWriteCmd::Prune {
                 max_age_ms,
+                eval_max_age_ms,
+                eval_max_bytes,
                 ack: ack_tx,
             })
             .is_err()
@@ -1731,6 +1862,19 @@ impl TelemetryDb {
             return 0;
         }
         ack_rx.recv().unwrap_or(0)
+    }
+
+    /// Run default automatic pruning (14d spans/switches, 2d & 64 MiB cap on
+    /// `eval_round_deltas`) unless paused via `JEIKCODE_TELEMETRY_DISABLE_PRUNE=1`.
+    pub fn prune_default_if_enabled(&self) -> usize {
+        if telemetry_prune_disabled() {
+            return 0;
+        }
+        self.prune_with_eval_limits(
+            DEFAULT_TELEMETRY_TTL_MS,
+            DEFAULT_EVAL_ROUND_DELTA_TTL_MS,
+            Some(DEFAULT_EVAL_ROUND_DELTA_MAX_BYTES),
+        )
     }
 
     pub fn record_span(&self, span: SpanWrite) {
@@ -3507,5 +3651,184 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pty_cnt, 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn eval_round_deltas_prune_at_2d_keeping_spans_and_honoring_disable_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TelemetryDb::open(dir.path().join("telemetry.db")).unwrap();
+        db.flush();
+        let now = now_ms().max(0);
+        let three_days_ago = now - (3 * 24 * 3600 * 1000);
+        let one_day_ago = now - (24 * 3600 * 1000);
+
+        db.record_span(SpanWrite {
+            span_id: "span-3d".to_string(),
+            parent_span_id: None,
+            root_session_id: "s-ttl".to_string(),
+            agent_run_id: "s-ttl".to_string(),
+            parent_call_id: None,
+            turn_id: 1,
+            round_index: 1,
+            part_id: None,
+            event_id: None,
+            call_id: None,
+            kind: "compaction".to_string(),
+            name: "tier1_cold_fold".to_string(),
+            started_at_ms: three_days_ago as u64,
+            first_token_ms: None,
+            reasoning_elapsed_ms: None,
+            ended_at_ms: Some(three_days_ago as u64),
+            duration_ms: Some(100),
+            switch_ms: 0,
+            approval_wait_ms: 0,
+            status: "ok".to_string(),
+            error_kind: None,
+            error_message: None,
+            http_status: None,
+            retry_attempt: 0,
+            backoff_ms: 0,
+            target_resource: None,
+            args_hash: None,
+            result_hash: None,
+            repaired_args: false,
+            truncated: false,
+            result_bytes: None,
+            is_repeat_failure: false,
+            utilization: Some(0.5),
+            stop_reason: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cached: 0,
+            detail_json: None,
+        });
+        db.flush_if_dirty();
+        {
+            let conn = Connection::open(dir.path().join("telemetry.db")).unwrap();
+            conn.execute(
+                "INSERT INTO eval_round_deltas (
+                    session_id, eval_seq, turn_id, round_index, request_id, cache_epoch,
+                    provider, model, context_bundle_sha256, options_json,
+                    total_non_sys_msgs, prefix_keep, messages_delta_blob,
+                    rewound, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?2, 0, 'p', 'm', 'sha', '{}', 1, 0, X'01', 0, ?5)",
+                params!["s-ttl", 1, 1, 1, three_days_ago],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO eval_round_deltas (
+                    session_id, eval_seq, turn_id, round_index, request_id, cache_epoch,
+                    provider, model, context_bundle_sha256, options_json,
+                    total_non_sys_msgs, prefix_keep, messages_delta_blob,
+                    rewound, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?2, 0, 'p', 'm', 'sha', '{}', 1, 0, X'02', 0, ?5)",
+                params!["s-ttl", 2, 2, 1, one_day_ago],
+            )
+            .unwrap();
+        }
+
+        // Disable env var pauses automatic pruning completely.
+        std::env::set_var(TELEMETRY_DISABLE_PRUNE_ENV, "1");
+        assert!(telemetry_prune_disabled());
+        assert_eq!(db.prune_default_if_enabled(), 0);
+        std::env::remove_var(TELEMETRY_DISABLE_PRUNE_ENV);
+        assert!(!telemetry_prune_disabled());
+
+        // Default auto-prune drops 3d eval_round_deltas while preserving 1d delta and 3d trace_spans.
+        let removed = db.prune_default_if_enabled();
+        assert_eq!(removed, 1);
+        let conn = db.open_reader().unwrap();
+        let deltas_left: Vec<i64> = conn
+            .prepare("SELECT eval_seq FROM eval_round_deltas WHERE session_id = 's-ttl' ORDER BY eval_seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(deltas_left, vec![2]);
+        let spans_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_spans WHERE span_id = 'span-3d'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(spans_left, 1);
+    }
+
+    #[test]
+    fn drain_freelist_bounded_reclaims_pages_even_without_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("freelist.db");
+        let conn = open_writer_conn(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO eval_round_deltas (
+                session_id, eval_seq, turn_id, round_index, request_id, cache_epoch,
+                provider, model, context_bundle_sha256, options_json,
+                total_non_sys_msgs, prefix_keep, messages_delta_blob,
+                rewound, created_at_ms
+             ) VALUES ('s-fl', 1, 1, 1, 1, 0, 'p', 'm', 'sha', '{}', 1, 0, zeroblob(5242880), 0, ?1)",
+            params![now_ms().max(0)],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM eval_round_deltas WHERE session_id = 's-fl'",
+            [],
+        )
+        .unwrap();
+        let freelist_before: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            freelist_before >= TELEMETRY_VACUUM_FREELIST_THRESHOLD,
+            "expected large freelist, got {freelist_before}"
+        );
+        drain_freelist_bounded(&conn, false);
+        let freelist_after: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            freelist_after < freelist_before,
+            "freelist should drain without new deletes: before={freelist_before}, after={freelist_after}"
+        );
+    }
+
+    #[test]
+    fn eval_round_deltas_byte_cap_prunes_oldest_rows_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TelemetryDb::open(dir.path().join("telemetry.db")).unwrap();
+        db.flush();
+        let now = now_ms().max(0);
+        {
+            let conn = Connection::open(dir.path().join("telemetry.db")).unwrap();
+            for (seq, age_secs) in [(1_i64, 300_i64), (2, 200), (3, 100)] {
+                conn.execute(
+                    "INSERT INTO eval_round_deltas (
+                        session_id, eval_seq, turn_id, round_index, request_id, cache_epoch,
+                        provider, model, context_bundle_sha256, options_json,
+                        total_non_sys_msgs, prefix_keep, messages_delta_blob,
+                        rewound, created_at_ms
+                     ) VALUES ('s-cap', ?1, ?1, 1, ?1, 0, 'p', 'm', 'sha', '{}', 1, 0, zeroblob(1000), 0, ?2)",
+                    params![seq, now - age_secs * 1000],
+                )
+                .unwrap();
+            }
+        }
+        let removed = db.prune_with_eval_limits(
+            DEFAULT_TELEMETRY_TTL_MS,
+            DEFAULT_EVAL_ROUND_DELTA_TTL_MS,
+            Some(1500),
+        );
+        assert_eq!(removed, 2);
+        let conn = db.open_reader().unwrap();
+        let remaining: Vec<i64> = conn
+            .prepare("SELECT eval_seq FROM eval_round_deltas WHERE session_id = 's-cap' ORDER BY eval_seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(remaining, vec![3]);
     }
 }

@@ -1114,6 +1114,9 @@ impl SqliteSessionStore {
             Ok(())
         });
         if res.is_ok() {
+            if doc_kind == "snapshot_inflight" {
+                let _ = self.set_inflight_snapshot_marker(session_id, true);
+            }
             invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
         }
         record_doc_trace(
@@ -1225,6 +1228,9 @@ impl SqliteSessionStore {
             Ok(())
         });
         if res.is_ok() {
+            if doc_kind == "snapshot_inflight" {
+                let _ = self.set_inflight_snapshot_marker(session_id, false);
+            }
             invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
         }
         record_doc_trace("doc_delete", doc_kind, session_id, 0, trace_start);
@@ -1972,6 +1978,106 @@ impl SqliteSessionStore {
         })
     }
 
+    /// Mirror `snapshot_inflight` presence in `catalog.db` (`kv_state`) so sidebar
+    /// visibility checks for zero-message sessions never wake cold shard DBs.
+    pub fn set_inflight_snapshot_marker(&self, session_id: &str, present: bool) -> io::Result<()> {
+        let sid = session_id.to_string();
+        let ts = now_ms().max(0);
+        self.engine.catalog.write_immediate(move |tx| {
+            if present {
+                tx.execute(
+                    "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                     VALUES ('inflight_snapshot', ?1, '1', ?2)
+                     ON CONFLICT(namespace, key) DO UPDATE SET
+                         value_json = '1',
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![sid, ts],
+                )
+                .map_err(io_err)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM kv_state WHERE namespace = 'inflight_snapshot' AND key = ?1",
+                    params![sid],
+                )
+                .map_err(io_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn inflight_snapshot_index_ready(&self) -> io::Result<bool> {
+        self.engine.catalog.with_reader(|conn| {
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM kv_state WHERE namespace = 'app' AND key = 'inflight_index_v1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(io_err)?;
+            Ok(val.is_some())
+        })
+    }
+
+    /// One-time backfill populating `kv_state('inflight_snapshot', session_id)` from shards
+    /// so every subsequent boot checks `catalog.db` with zero cold-shard opens.
+    fn ensure_inflight_snapshot_index(&self) -> io::Result<()> {
+        if self.inflight_snapshot_index_ready()? {
+            return Ok(());
+        }
+        static BACKFILL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = BACKFILL_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inflight_snapshot_index_ready()? {
+            return Ok(());
+        }
+        let sids = self.list_doc_session_ids("snapshot_inflight")?;
+        let ts = now_ms().max(0);
+        self.engine.catalog.write_immediate(move |tx| {
+            for sid in sids {
+                tx.execute(
+                    "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                     VALUES ('inflight_snapshot', ?1, '1', ?2)
+                     ON CONFLICT(namespace, key) DO UPDATE SET
+                         value_json = '1',
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![sid, ts],
+                )
+                .map_err(io_err)?;
+            }
+            tx.execute(
+                "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                 VALUES ('app', 'inflight_index_v1', '1', ?1)
+                 ON CONFLICT(namespace, key) DO UPDATE SET
+                     value_json = '1',
+                     updated_at_ms = excluded.updated_at_ms",
+                params![ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    /// Check whether `session_id` has a `snapshot_inflight` doc using `catalog.db` alone
+    /// once the one-time index backfill has completed.
+    pub fn has_inflight_snapshot_indexed(&self, session_id: &str) -> io::Result<bool> {
+        self.ensure_inflight_snapshot_index()?;
+        self.engine.catalog.with_reader(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM kv_state WHERE namespace = 'inflight_snapshot' AND key = ?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(io_err)?;
+            Ok(found.is_some())
+        })
+    }
+
     pub fn list_doc_session_ids(&self, doc_kind: &str) -> io::Result<Vec<String>> {
         let mut ids = std::collections::BTreeSet::new();
         for idx in 0..self.engine.shard_count() {
@@ -2355,6 +2461,11 @@ impl SqliteSessionStore {
             .map_err(io_err)?;
             tx.execute(
                 "DELETE FROM session_leases WHERE session_id = ?1",
+                params![sid_cat],
+            )
+            .map_err(io_err)?;
+            tx.execute(
+                "DELETE FROM kv_state WHERE namespace = 'inflight_snapshot' AND key = ?1",
                 params![sid_cat],
             )
             .map_err(io_err)?;
@@ -3342,6 +3453,49 @@ mod tests {
             store.load_session_doc("s-inline", "display_log").unwrap(),
             Some(l0.to_vec())
         );
+        engine.graceful_shutdown();
+    }
+
+    #[test]
+    fn inflight_snapshot_index_avoids_waking_cold_shards_after_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let blobs = Arc::new(GlobalBlobStore::open(data_dir.join("blobs")).unwrap());
+        {
+            let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(4)).unwrap());
+            let store = SqliteSessionStore::new(Arc::clone(&engine), Arc::clone(&blobs));
+            store
+                .save_session_doc("s-present", "snapshot_inflight", b"{}")
+                .unwrap();
+            // Simulate a pre-upgrade DB before the sentinel is recorded.
+            engine
+                .catalog
+                .write_immediate(|tx| {
+                    tx.execute("DELETE FROM kv_state WHERE namespace IN ('app', 'inflight_snapshot') AND key IN ('inflight_index_v1', 's-present')", [])
+                        .map_err(io_err)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.has_inflight_snapshot_indexed("s-present").unwrap());
+            assert!(!store.has_inflight_snapshot_indexed("s-absent").unwrap());
+            engine.graceful_shutdown();
+        }
+        // Reopen fresh: checking absent and present markers must open zero shards.
+        let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(4)).unwrap());
+        let store = SqliteSessionStore::new(Arc::clone(&engine), blobs);
+        assert_eq!(engine.open_shard_count(), 0);
+        assert!(!store.has_inflight_snapshot_indexed("s-absent").unwrap());
+        assert!(store.has_inflight_snapshot_indexed("s-present").unwrap());
+        assert_eq!(
+            engine.open_shard_count(),
+            0,
+            "indexed inflight lookups must stay strictly inside catalog.db"
+        );
+        // Deleting the inflight doc clears the marker too.
+        store
+            .delete_session_doc("s-present", "snapshot_inflight")
+            .unwrap();
+        assert!(!store.has_inflight_snapshot_indexed("s-present").unwrap());
         engine.graceful_shutdown();
     }
 }

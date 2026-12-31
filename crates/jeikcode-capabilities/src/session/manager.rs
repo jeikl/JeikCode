@@ -2567,7 +2567,31 @@ impl SessionManager {
                 }
             }
             let epoch = inflight_cache_epoch().load(std::sync::atomic::Ordering::Acquire);
-            let valid = matches!(self.load_inflight_snapshot(id), Ok(Some(_)));
+            let indexed = super::sqlite_engine::sqlite_context_for_bucket(&self.root).and_then(
+                |(data_dir, _)| {
+                    super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                        .ok()
+                        .and_then(|store| {
+                            store
+                                .has_inflight_snapshot_indexed(id)
+                                .ok()
+                                .map(|present| (store, present))
+                        })
+                },
+            );
+            let valid = match indexed {
+                Some((_, false)) => false,
+                Some((store, true)) => match self.load_inflight_snapshot(id) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => {
+                        // Self-heal stale index entries left by rare concurrent backfill/delete races.
+                        let _ = store.set_inflight_snapshot_marker(id, false);
+                        false
+                    }
+                    Err(_) => false,
+                },
+                None => matches!(self.load_inflight_snapshot(id), Ok(Some(_))),
+            };
             if inflight_cache_epoch().load(std::sync::atomic::Ordering::Acquire) == epoch {
                 let mut cache = inflight_validity_cache()
                     .lock()

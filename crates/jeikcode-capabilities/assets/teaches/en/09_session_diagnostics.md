@@ -37,3 +37,4 @@ Shard lookup: `jeikcode storage inspect <session_id_or_keyword>`
 - Open SQLite read-only (`{ readOnly: true }` / `?mode=ro`); never recursively scan `data/blobs/00..ff/`.
 - `trace_spans.kind`: `tool_call`, `llm_request`, `compaction`, `compaction_event`, `system_notice`, `turn_complete`, `permission`, `steer`, `cancel`, `pty_input`, `pty_lifecycle`, `task_ctl`, `session_action`, `goal_eval`, `error`; pre-upgrade compaction timelines remain in `logs/jeikcode-daemon.log` under `lifecycle=`.
 - `trace_spans` filters by `root_session_id` (or `agent_run_id`), not `session_id`.
+- `eval_round_deltas` auto-prunes after 2 days or when exceeding 64 MiB, oldest rows first (`trace_spans` and `model_switches` stay for 14 days); set `JEIKCODE_TELEMETRY_DISABLE_PRUNE=1` to temporarily disable automatic pruning during ops/diagnostics.

@@ -158,8 +158,9 @@ pub use task_ledger::{
 };
 #[cfg(feature = "codeintel")]
 pub use telemetry_db::{
-    EvalRoundDeltaRow, LoopSuspect, ProviderActivityRow, SpanWrite, TelemetryDb, TraceErrorHit,
-    TraceSpanRow, DEFAULT_TELEMETRY_TTL_MS,
+    telemetry_prune_disabled, EvalRoundDeltaRow, LoopSuspect, ProviderActivityRow, SpanWrite,
+    TelemetryDb, TraceErrorHit, TraceSpanRow, DEFAULT_EVAL_ROUND_DELTA_MAX_BYTES,
+    DEFAULT_EVAL_ROUND_DELTA_TTL_MS, DEFAULT_TELEMETRY_TTL_MS, TELEMETRY_DISABLE_PRUNE_ENV,
 };
 pub use tool_metrics::{ToolMetricRecord, ToolMetricStatus};
 pub use transcript::{ToolRecord, TranscriptHook, TurnRecord, UsageRecord};

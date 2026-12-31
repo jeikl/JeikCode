@@ -35512,9 +35512,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                 }
                 if data_dir.join("telemetry.db").exists() {
                     if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
-                        let _ = db.prune_older_than(
-                            jeikcode_capabilities::session::DEFAULT_TELEMETRY_TTL_MS,
-                        );
+                        let _ = db.prune_default_if_enabled();
                     }
                 }
             })

@@ -37,3 +37,4 @@
 - 只读打开 SQLite（`{ readOnly: true }` / `?mode=ro`）；勿递归扫描 `data/blobs/00..ff/`。
 - `trace_spans.kind`：`tool_call`、`llm_request`、`compaction`、`compaction_event`、`system_notice`、`turn_complete`、`permission`、`steer`、`cancel`、`pty_input`、`pty_lifecycle`、`task_ctl`、`session_action`、`goal_eval`、`error`；旧版升级前的压缩时间线在 `logs/jeikcode-daemon.log` 中搜 `lifecycle=`。
 - `trace_spans` 按 `root_session_id`（或 `agent_run_id`）过滤，不是 `session_id`。
+- `eval_round_deltas` 默认保留 2 天且上限 64 MiB，超期或超限自动按最旧记录清理（`trace_spans`、`model_switches` 保留 14 天）；运维排查期间可设环境变量 `JEIKCODE_TELEMETRY_DISABLE_PRUNE=1` 临时关闭自动清理。
