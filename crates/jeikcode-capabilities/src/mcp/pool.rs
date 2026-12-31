@@ -75,7 +75,12 @@ impl ProjectMcpPool {
         let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
             configs, None, None,
         ));
-        spawn_non_session_schema_hydration(registry.clone(), false);
+        hydrate_cached_and_spawn_missing(
+            registry.clone(),
+            registry.pending_configs_snapshot(),
+            false,
+        )
+        .await;
         spawn_mcp_registry_warmup(registry.clone());
         tokio::spawn(async {
             let _ = super::schema_cache::ensure_global_session_mcp_schema().await;
@@ -167,7 +172,12 @@ impl ProjectMcpPool {
         let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
             uncovered, None, None,
         ));
-        spawn_non_session_schema_hydration(registry.clone(), false);
+        hydrate_cached_and_spawn_missing(
+            registry.clone(),
+            registry.pending_configs_snapshot(),
+            false,
+        )
+        .await;
         spawn_mcp_registry_warmup(registry.clone());
         let stale = {
             let mut slot = self.global_slot.write().await;
@@ -201,7 +211,11 @@ impl ProjectMcpPool {
         let registry = Arc::new(McpRegistry::from_non_session_configs_lazy(
             configs, None, None,
         ));
-        spawn_non_session_schema_hydration(registry.clone(), true);
+        spawn_non_session_schema_hydration_for_configs(
+            registry.clone(),
+            registry.pending_configs_snapshot(),
+            true,
+        );
         spawn_mcp_registry_warmup(registry.clone());
         let stale = {
             let mut slot = self.global_slot.write().await;
@@ -287,7 +301,7 @@ impl ProjectMcpPool {
                 )
                 .await;
             if !to_hydrate.is_empty() {
-                spawn_non_session_schema_hydration_for_configs(registry.clone(), to_hydrate, false);
+                hydrate_cached_and_spawn_missing(registry.clone(), to_hydrate, false).await;
             }
             if changed_any {
                 let next = (*generation.borrow()).saturating_add(1);
@@ -346,11 +360,7 @@ impl ProjectMcpPool {
                     )
                     .await;
                 if !to_hydrate.is_empty() {
-                    spawn_non_session_schema_hydration_for_configs(
-                        registry.clone(),
-                        to_hydrate,
-                        false,
-                    );
+                    hydrate_cached_and_spawn_missing(registry.clone(), to_hydrate, false).await;
                 }
                 if changed_any {
                     let next = (*generation.borrow()).saturating_add(1);
@@ -377,7 +387,7 @@ impl ProjectMcpPool {
                 .reconcile_non_session_configs_with_options(configs, Some(dir), retry_failed)
                 .await;
             if !to_hydrate.is_empty() {
-                spawn_non_session_schema_hydration_for_configs(registry.clone(), to_hydrate, false);
+                hydrate_cached_and_spawn_missing(registry.clone(), to_hydrate, false).await;
             }
             if changed_any {
                 let next = (*generation.borrow()).saturating_add(1);
@@ -398,7 +408,7 @@ impl ProjectMcpPool {
                 .reconcile_non_session_configs_with_options(uncovered, None, retry_failed)
                 .await;
             if !to_hydrate.is_empty() {
-                spawn_non_session_schema_hydration_for_configs(global_reg, to_hydrate, false);
+                hydrate_cached_and_spawn_missing(global_reg, to_hydrate, false).await;
             }
         }
 
@@ -449,7 +459,11 @@ impl ProjectMcpPool {
             Some(&project_dir),
             None,
         ));
-        spawn_non_session_schema_hydration(registry.clone(), true);
+        spawn_non_session_schema_hydration_for_configs(
+            registry.clone(),
+            registry.pending_configs_snapshot(),
+            true,
+        );
         spawn_mcp_registry_warmup(registry.clone());
         let (stale, evicted) = {
             let mut slots = self.slots.write().await;
@@ -567,14 +581,23 @@ impl ProjectMcpPool {
             Some(project_dir),
             None,
         ));
-        spawn_non_session_schema_hydration(registry.clone(), false);
+        hydrate_cached_and_spawn_missing(
+            registry.clone(),
+            registry.pending_configs_snapshot(),
+            false,
+        )
+        .await;
         spawn_mcp_registry_warmup(registry.clone());
-        tokio::spawn({
-            let project_dir = project_dir.to_path_buf();
-            async move {
-                let _ = super::schema_cache::ensure_session_mcp_schema(&project_dir).await;
-            }
-        });
+        let (_session_snapshot, session_complete) =
+            super::schema_cache::cached_session_mcp_schema_status(project_dir).await;
+        if !session_complete {
+            tokio::spawn({
+                let project_dir = project_dir.to_path_buf();
+                async move {
+                    let _ = super::schema_cache::ensure_session_mcp_schema(&project_dir).await;
+                }
+            });
+        }
         let evicted = {
             let mut slots = self.slots.write().await;
             let evicted = evict_oldest_if_needed(&mut slots, project_dir);
@@ -712,9 +735,29 @@ async fn shutdown_distinct(stale: Option<ProjectMcpSlot>, current: &Arc<McpRegis
     }
 }
 
-fn spawn_non_session_schema_hydration(registry: Arc<McpRegistry>, force_refresh: bool) {
-    let configs = registry.pending_configs_snapshot();
-    spawn_non_session_schema_hydration_for_configs(registry, configs, force_refresh);
+async fn hydrate_cached_and_spawn_missing(
+    registry: Arc<McpRegistry>,
+    configs: Vec<super::config::McpServerConfig>,
+    force_refresh: bool,
+) {
+    if configs.is_empty() {
+        registry.mark_initial_connections_done();
+        return;
+    }
+    if force_refresh {
+        spawn_non_session_schema_hydration_for_configs(registry, configs, true);
+        return;
+    }
+    let (cached_snapshot, missing_configs) =
+        super::schema_cache::split_cached_non_session_schema(configs).await;
+    if !cached_snapshot.statuses.is_empty() {
+        registry.hydrate_session_schema(&cached_snapshot).await;
+    }
+    if missing_configs.is_empty() {
+        registry.mark_initial_connections_done();
+    } else {
+        spawn_non_session_schema_hydration_for_configs(registry, missing_configs, false);
+    }
 }
 
 fn spawn_non_session_schema_hydration_for_configs(
@@ -788,6 +831,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn reload_all_rebuilds_current_and_evicts_others() {
         let pool = Arc::new(ProjectMcpPool::new());
         let first_project = tempfile::tempdir().unwrap();
@@ -822,6 +866,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn reload_all_registers_an_uncached_current_project() {
         let pool = Arc::new(ProjectMcpPool::new());
         let project = tempfile::tempdir().unwrap();
@@ -848,6 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn reload_global_replaces_cached_global_registry() {
         let pool = Arc::new(ProjectMcpPool::new());
         let first = pool.global_registry().await;
@@ -919,5 +965,71 @@ mod tests {
             Arc::ptr_eq(&second_before, &second_after),
             "reconcile_all must not evict or rebuild unrelated project registries"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switching_workspace_hydrates_cached_non_session_status_synchronously() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        std::fs::write(
+            home.path().join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "rea": {
+                        "command": "jeikcode-nonexistent-rea-test-bin",
+                        "scope": "global"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::super::schema_cache::invalidate_global_session_mcp_schema().await;
+
+        let cfg = super::super::config::load_global_mcp_config()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "rea")
+            .unwrap();
+        super::super::schema_cache::seed_identity_probe_for_test(
+            &cfg.name,
+            &cfg.spawn_identity(),
+            vec![super::super::client::McpToolInfo {
+                server_name: "rea".into(),
+                tool_name: "inspect".into(),
+                description: "Inspect binary".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                read_only: true,
+            }],
+            super::super::types::ServerStatus::Connected,
+        )
+        .await;
+
+        let pool = Arc::new(ProjectMcpPool::new());
+        let reg = pool.registry(project.path()).await;
+        // Very first status lookup on a cold project slot must already be Connected (no yellow flash).
+        let statuses = reg.server_statuses().await;
+        assert!(
+            statuses.iter().any(|(name, s)| name == "rea"
+                && matches!(s, super::super::types::ServerStatus::Connected)),
+            "expected rea to be immediately Connected from by_identity cache, got {:?}",
+            statuses
+        );
+        assert_eq!(reg.list_all_tools_cached().await.len(), 1);
+        assert!(reg.initial_connections_complete());
+
+        // Same guarantee for build_global_mcp_status's ensure_global_uncovered_registry path.
+        let global_uncovered = pool.ensure_global_uncovered_registry(vec![cfg]).await;
+        let global_statuses = global_uncovered.server_statuses().await;
+        assert!(
+            global_statuses.iter().any(|(name, s)| name == "rea"
+                && matches!(s, super::super::types::ServerStatus::Connected)),
+            "expected uncovered global registry to be immediately Connected, got {:?}",
+            global_statuses
+        );
+
+        super::super::schema_cache::invalidate_global_session_mcp_schema().await;
     }
 }

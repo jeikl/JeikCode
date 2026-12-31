@@ -63,7 +63,7 @@ pub use schema_cache::{
     reconcile_global_session_mcp_schema, reconcile_global_session_mcp_schema_nonblocking,
     reconcile_session_mcp_schema, reconcile_session_mcp_schema_nonblocking,
     refresh_global_session_mcp_schema, refresh_non_session_mcp_schema, refresh_session_mcp_schema,
-    SessionMcpSchemaSnapshot,
+    split_cached_non_session_schema, SessionMcpSchemaSnapshot,
 };
 pub use search_tool::{
     approval_display_identity, approval_persist_target, unwrap_mcp_call_event_for_display,

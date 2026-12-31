@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::registry::McpRegistry;
 use super::schema_cache::{
-    cached_session_mcp_schema, ensure_session_mcp_schema, SessionMcpSchemaSnapshot,
+    cached_session_mcp_schema_status, ensure_session_mcp_schema, SessionMcpSchemaSnapshot,
 };
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -123,7 +123,7 @@ impl SessionMcpPool {
         project_dir: &Path,
         session_id: &str,
     ) -> SessionMcpLease {
-        let cached = cached_session_mcp_schema(project_dir).await;
+        let (snapshot, complete) = cached_session_mcp_schema_status(project_dir).await;
         let key = SessionMcpKey {
             project_dir: project_key(project_dir),
             session_id: session_id.to_string(),
@@ -154,12 +154,13 @@ impl SessionMcpPool {
             }
         };
         drop(_lifecycle);
-        if let Some(snapshot) = cached {
+        if !snapshot.configs.is_empty() || complete {
             generation
                 .registry
                 .apply_session_config_diff(&snapshot)
                 .await;
-        } else {
+        }
+        if !complete {
             // Trigger asynchronous background probe without blocking interactive boot
             let bg_dir = project_dir.to_path_buf();
             tokio::spawn(async move {

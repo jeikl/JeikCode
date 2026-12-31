@@ -104,8 +104,53 @@ pub async fn cached_probe_tool_aliases(name: &str, spawn_identity: &str) -> Vec<
     aliases
 }
 
+/// Split non-session (`project` / `global`) configs into a synchronously hydrated
+/// snapshot for every `(name, spawn_identity)` hit in `by_identity`, plus the
+/// remaining configs that still need background probing.
+pub async fn split_cached_non_session_schema(
+    configs: Vec<McpServerConfig>,
+) -> (SessionMcpSchemaSnapshot, Vec<McpServerConfig>) {
+    let by_identity = cache().by_identity.read().await;
+    let mut hits = Vec::new();
+    let mut missing = Vec::new();
+    for config in configs {
+        let id_key = (config.name.clone(), config.spawn_identity());
+        if let Some(entry) = by_identity.get(&id_key) {
+            hits.push((config, entry.clone()));
+        } else {
+            missing.push(config);
+        }
+    }
+    drop(by_identity);
+    (assemble_session_snapshot(hits), missing)
+}
+
+fn prev_failed_status_for_config(
+    prev: Option<&SessionMcpSchemaSnapshot>,
+    config: &McpServerConfig,
+) -> Option<ServerStatus> {
+    let snapshot = prev?;
+    let expected_id = config.spawn_identity();
+    let matches_identity = snapshot
+        .configs
+        .iter()
+        .any(|prev_cfg| prev_cfg.name == config.name && prev_cfg.spawn_identity() == expected_id);
+    if !matches_identity {
+        return None;
+    }
+    snapshot
+        .statuses
+        .iter()
+        .find(|(name, _)| name == &config.name)
+        .and_then(|(_, status)| match status {
+            ServerStatus::Failed(_) => Some(status.clone()),
+            _ => None,
+        })
+}
+
 /// 返回项目 `scope = "session"` 当前可复用的快照以及是否已覆盖全部允许的会话服务。
-/// 命中的 `(name, spawn_identity)` 直接 0ms 拼装并同步 `by_project` 与 `SessionMcpPool`。
+/// 命中的 `(name, spawn_identity)` 直接 0ms 拼装；未完成（仍含 `Connecting` 占位）时
+/// 绝不写入 `by_project`，避免后续 `ensure_session_mcp_schema` 被占位快照短路导致永远卡黄。
 pub async fn cached_session_mcp_schema_status(
     project_dir: &Path,
 ) -> (SessionMcpSchemaSnapshot, bool) {
@@ -131,6 +176,7 @@ pub async fn cached_session_mcp_schema_status(
             .await;
         return (snapshot, true);
     }
+    let prev_snapshot = cache().by_project.read().await.get(&key).cloned();
     let by_identity = cache().by_identity.read().await;
     let mut entries = Vec::with_capacity(configs.len());
     let mut missing = 0usize;
@@ -138,6 +184,19 @@ pub async fn cached_session_mcp_schema_status(
         let id_key = (config.name.clone(), config.spawn_identity());
         if let Some(entry) = by_identity.get(&id_key) {
             entries.push((config.clone(), entry.clone()));
+        } else if let Some(failed_status) =
+            prev_failed_status_for_config(prev_snapshot.as_ref(), config)
+        {
+            // Keep terminal failures for the same spawn identity so polling never
+            // resets a broken server back to yellow `connecting` or respawns endlessly.
+            entries.push((
+                config.clone(),
+                CachedServerProbe {
+                    tools: Vec::new(),
+                    instructions: None,
+                    status: failed_status,
+                },
+            ));
         } else {
             missing += 1;
             entries.push((
@@ -153,11 +212,13 @@ pub async fn cached_session_mcp_schema_status(
     drop(by_identity);
     let complete = missing == 0;
     let snapshot = assemble_session_snapshot(entries);
-    cache()
-        .by_project
-        .write()
-        .await
-        .insert(key.clone(), snapshot.clone());
+    if complete {
+        cache()
+            .by_project
+            .write()
+            .await
+            .insert(key.clone(), snapshot.clone());
+    }
     super::session_pool::SessionMcpPool::global()
         .hydrate_project(&key, &snapshot)
         .await;
@@ -233,6 +294,16 @@ pub async fn invalidate_server_probe_cache(server_name: &str) {
         .write()
         .await
         .retain(|(name, _), _| name != server_name);
+    let mut by_project = cache().by_project.write().await;
+    for snapshot in by_project.values_mut() {
+        snapshot.statuses.retain(|(name, _)| name != server_name);
+        snapshot.configs.retain(|cfg| cfg.name != server_name);
+        snapshot
+            .tools
+            .retain(|tool| tool.server_name != server_name);
+        snapshot.instructions.remove(server_name);
+        snapshot.descriptions.remove(server_name);
+    }
 }
 
 async fn identity_probe_lock(name: &str, spawn_identity: &str) -> Arc<Mutex<()>> {
@@ -464,24 +535,74 @@ async fn refresh_global_session_mcp_schema_locked(force_refresh: bool) -> Sessio
     snapshot
 }
 
-/// Return the cached snapshot, probing once if this project has never been
-/// probed in the current process. Uses double-checked locking so concurrent callers
+/// Return the cached complete snapshot, probing once for any missing servers
+/// (while preserving cached healthy entries and terminal failures matching the
+/// current spawn identity). Uses double-checked locking so concurrent callers
 /// only trigger a single probe pass.
 pub async fn ensure_session_mcp_schema(project_dir: &Path) -> SessionMcpSchemaSnapshot {
-    if let Some(snapshot) = cached_session_mcp_schema(project_dir).await {
+    let (snapshot, complete) = cached_session_mcp_schema_status(project_dir).await;
+    if complete {
         return snapshot;
     }
     let key = project_key(project_dir);
     let lock = probe_lock(project_dir).await;
     let _guard = lock.lock().await;
-    if let Some(snapshot) = cached_session_mcp_schema(project_dir).await {
+    let (snapshot, complete) = cached_session_mcp_schema_status(project_dir).await;
+    if complete {
         return snapshot;
     }
+    let prev_snapshot = cache().by_project.read().await.get(&key).cloned();
     let configs = match load_mcp_config(project_dir) {
         Ok(_) => allowed_session_configs(project_dir),
         Err(_) => Vec::new(),
     };
-    let snapshot = probe_or_reuse_session_configs(configs, false).await;
+    let mut retained_entries: Vec<(McpServerConfig, CachedServerProbe)> = Vec::new();
+    let mut to_probe: Vec<McpServerConfig> = Vec::new();
+    for config in configs {
+        if let Some(failed_status) = prev_failed_status_for_config(prev_snapshot.as_ref(), &config)
+        {
+            retained_entries.push((
+                config,
+                CachedServerProbe {
+                    tools: Vec::new(),
+                    instructions: None,
+                    status: failed_status,
+                },
+            ));
+        } else {
+            to_probe.push(config);
+        }
+    }
+    let probed = probe_or_reuse_session_configs(to_probe, false).await;
+    let snapshot = if retained_entries.is_empty() {
+        probed
+    } else {
+        let mut combined = retained_entries;
+        for config in probed.configs {
+            let status = probed
+                .statuses
+                .iter()
+                .find(|(name, _)| name == &config.name)
+                .map(|(_, status)| status.clone())
+                .unwrap_or(ServerStatus::Disconnected);
+            let tools = probed
+                .tools
+                .iter()
+                .filter(|tool| tool.server_name == config.name)
+                .cloned()
+                .collect();
+            let instructions = probed.instructions.get(&config.name).cloned();
+            combined.push((
+                config,
+                CachedServerProbe {
+                    tools,
+                    instructions,
+                    status,
+                },
+            ));
+        }
+        assemble_session_snapshot(combined)
+    };
     cache()
         .by_project
         .write()
@@ -523,6 +644,23 @@ fn allowed_session_configs(project_dir: &Path) -> Vec<McpServerConfig> {
         }
         Err(_) => Vec::new(),
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn seed_identity_probe_for_test(
+    name: &str,
+    spawn_identity: &str,
+    tools: Vec<McpToolInfo>,
+    status: ServerStatus,
+) {
+    cache().by_identity.write().await.insert(
+        (name.to_string(), spawn_identity.to_string()),
+        CachedServerProbe {
+            tools,
+            instructions: None,
+            status,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -606,5 +744,104 @@ mod tests {
         invalidate_global_session_mcp_schema().await;
         assert!(cache().global_session.read().await.is_none());
         assert!(cache().by_identity.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn session_status_placeholder_never_blocks_probe_and_preserves_terminal_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "broken-session": {
+                        "command": "jeikcode-nonexistent-session-mcp-test-bin",
+                        "scope": "session"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::mcp::trust::trust_project(project.path()).unwrap();
+        invalidate_global_session_mcp_schema().await;
+        cache()
+            .by_project
+            .write()
+            .await
+            .remove(&project_key(project.path()));
+
+        // First status read reports Connecting + incomplete and must NOT poison by_project.
+        let (initial, complete) = cached_session_mcp_schema_status(project.path()).await;
+        assert!(!complete);
+        assert!(matches!(
+            initial.statuses.first().map(|(_, s)| s),
+            Some(ServerStatus::Connecting)
+        ));
+        assert!(
+            cached_session_mcp_schema(project.path()).await.is_none(),
+            "incomplete Connecting placeholder must not be persisted into by_project"
+        );
+
+        // ensure_session_mcp_schema must actually run the probe and reach Failed, not deadlock on Connecting.
+        let probed = ensure_session_mcp_schema(project.path()).await;
+        assert!(
+            matches!(
+                probed.statuses.first().map(|(_, s)| s),
+                Some(ServerStatus::Failed(_))
+            ),
+            "expected Failed after probe, got {:?}",
+            probed.statuses
+        );
+
+        // Subsequent status polls must preserve terminal Failed for the same spawn identity (no yellow reset / probe loop).
+        let (after_poll, complete_after) = cached_session_mcp_schema_status(project.path()).await;
+        assert!(complete_after);
+        assert!(matches!(
+            after_poll.statuses.first().map(|(_, s)| s),
+            Some(ServerStatus::Failed(_))
+        ));
+
+        // Explicit server invalidation clears its cached failure so retry/refresh probes again.
+        invalidate_server_probe_cache("broken-session").await;
+        let (after_invalidate, complete_invalidated) =
+            cached_session_mcp_schema_status(project.path()).await;
+        assert!(!complete_invalidated);
+        assert!(matches!(
+            after_invalidate.statuses.first().map(|(_, s)| s),
+            Some(ServerStatus::Connecting)
+        ));
+
+        // Editing the server config (changing spawn_identity) also drops stale Failed state.
+        let _ = ensure_session_mcp_schema(project.path()).await;
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "broken-session": {
+                        "command": "jeikcode-nonexistent-session-mcp-test-bin-v2",
+                        "scope": "session"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (after_edit, complete_after_edit) =
+            cached_session_mcp_schema_status(project.path()).await;
+        assert!(!complete_after_edit);
+        assert!(matches!(
+            after_edit.statuses.first().map(|(_, s)| s),
+            Some(ServerStatus::Connecting)
+        ));
+
+        cache()
+            .by_project
+            .write()
+            .await
+            .remove(&project_key(project.path()));
+        invalidate_global_session_mcp_schema().await;
     }
 }
