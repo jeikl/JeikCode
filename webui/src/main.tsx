@@ -1,7 +1,6 @@
 import { render } from 'preact';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { App } from './app';
-import { AuthExpiredDialog } from './components/AuthExpiredDialog';
 import { SettingsProvider } from './settings';
 import { ensureRandomUUIDPolyfill } from './lib/randomId';
 import { initPageZoom, initEditorFontSize } from './lib/pageZoom';
@@ -73,7 +72,6 @@ render(
   <ErrorBoundary scope="app">
     <SettingsProvider>
       <App />
-      <AuthExpiredDialog />
     </SettingsProvider>
   </ErrorBoundary>,
   document.getElementById('app')!,

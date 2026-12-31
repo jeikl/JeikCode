@@ -21,6 +21,7 @@ import { onGlobalEvent, startGlobalEventStream } from './lib/globalEvents';
 import { notificationLocaleForLang } from './lib/notifications';
 import { clearCompletedBadgeIds, isUserDrivenScroll, nextCompletedBadgeIds } from './lib/completedBadge';
 import { RemoteAccessControl } from './components/RemoteAccessControl';
+import { AuthExpiredDialog } from './components/AuthExpiredDialog';
 import { isAuthExpired, onAuthExpiredChange } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { ToastHost, showToast } from './components/Toast';
@@ -1770,11 +1771,15 @@ export function App() {
         : undefined;
 
   const [authLocked, setAuthLocked] = useState(isAuthExpired);
-  useEffect(() => onAuthExpiredChange(setAuthLocked), []);
+  useEffect(() => {
+    const unsubscribe = onAuthExpiredChange(setAuthLocked);
+    if (isAuthExpired()) setAuthLocked(true);
+    return unsubscribe;
+  }, []);
 
-  // 认证失效后彻底卸载主工作区，避免会话标题、列表与消息正文残留在 DOM 中。
+  // 认证失效后彻底卸载主工作区并直接内联渲染全屏令牌解锁页，避免解耦兄弟节点 Portal 异常造成空屏。
   if (authLocked) {
-    return null;
+    return <AuthExpiredDialog forceOpen />;
   }
 
   return (

@@ -342,8 +342,8 @@ function setAuthExpired(next: boolean, reason: AuthLockReason = null) {
   for (const listener of [...authExpiredListeners]) {
     try {
       listener(next);
-    } catch {
-      /* isolate subscriber failures */
+    } catch (err) {
+      console.error('[Auth] authExpired listener failed:', err);
     }
   }
 }

@@ -1,12 +1,16 @@
 // 认证失效全屏锁定页：服务端已作废旧 token / 登录态过期后，彻底卸载业务视图
 // （会话列表、标题与消息均不在 DOM 中），且不可取消或点击遮罩绕过。
 
-import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useT } from '../settings';
 import { applyWebuiToken, getAuthLockReason, isAuthExpired, onAuthExpiredChange } from '../api';
 
-export function AuthExpiredDialog() {
+export interface AuthExpiredDialogProps {
+  /** 由 App 的 authLocked 分支直接挂载时传 true，保证首帧即渲染解锁页。 */
+  forceOpen?: boolean;
+}
+
+export function AuthExpiredDialog({ forceOpen = false }: AuthExpiredDialogProps = {}) {
   const t = useT();
   const [expired, setExpired] = useState(isAuthExpired);
   const [lockReason, setLockReason] = useState(getAuthLockReason);
@@ -14,25 +18,30 @@ export function AuthExpiredDialog() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(
-    () =>
-      onAuthExpiredChange((next) => {
-        setExpired(next);
-        setLockReason(getAuthLockReason());
-        if (next) {
-          setBusy(false);
-          setError(null);
-        }
-      }),
-    [],
-  );
+  const visible = forceOpen || expired;
 
   useEffect(() => {
-    if (expired) inputRef.current?.focus();
-  }, [expired]);
+    const unsubscribe = onAuthExpiredChange((next) => {
+      setExpired(next);
+      setLockReason(getAuthLockReason());
+      if (next) {
+        setBusy(false);
+        setError(null);
+      }
+    });
+    // 订阅后补同步一次，防止 401 在首帧渲染与 useEffect 挂载之间到达而漏通知。
+    if (isAuthExpired()) {
+      setExpired(true);
+      setLockReason(getAuthLockReason());
+    }
+    return unsubscribe;
+  }, []);
 
-  if (!expired) return null;
+  useEffect(() => {
+    if (visible) inputRef.current?.focus();
+  }, [visible]);
+
+  if (!visible) return null;
 
   const submit = async () => {
     if (busy) return;
@@ -96,5 +105,6 @@ export function AuthExpiredDialog() {
     </div>
   );
 
-  return typeof document === 'undefined' ? lockScreen : createPortal(lockScreen, document.body);
+  // 直接内联渲染（CSS 已为 position: fixed; inset: 0; z-index: 200000），避免依赖 document.body Portal。
+  return lockScreen;
 }
