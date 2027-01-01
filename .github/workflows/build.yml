@@ -708,12 +708,21 @@ jobs:
           mkdir -p existing-manifest
           gh release upload "$TAG_NAME" dist/jeikcode-* --clobber
           for attempt in 1 2 3 4 5; do
-            gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
+            rm -f existing-manifest/latest.json
+            if ! gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber || [ ! -f existing-manifest/latest.json ]; then
+              echo "latest.json download failed (attempt $attempt); retrying..."
+              sleep $((2 + RANDOM % 4))
+              continue
+            fi
             node scripts/publish-release.js --tag "$TAG_NAME" --dist dist --root . --require-targets windows-arm64 --merge-manifest existing-manifest/latest.json
-            gh release upload "$TAG_NAME" dist/latest.json --clobber
+            if ! gh release upload "$TAG_NAME" dist/latest.json --clobber; then
+              echo "latest.json upload failed (attempt $attempt); retrying..."
+              sleep $((2 + RANDOM % 4))
+              continue
+            fi
             sleep $((2 + RANDOM % 4))
-            gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
-            if node -e "const m=require('./existing-manifest/latest.json'); process.exit(m.binaries && m.binaries['windows-arm64'] ? 0 : 1)"; then
+            rm -f existing-manifest/latest.json
+            if gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber && [ -f existing-manifest/latest.json ] && node -e "const m=require('./existing-manifest/latest.json'); process.exit(m.binaries && m.binaries['windows-arm64'] ? 0 : 1)"; then
               exit 0
             fi
             echo "latest.json lost windows-arm64 due to concurrent update (attempt $attempt); retrying..."
@@ -723,7 +732,9 @@ jobs:
 
   publish-macos-arm64:
     name: Publish secondary (darwin-arm64)
-    needs: [publish, build-macos-arm64]
+    # 通过 needs 串行化 3 个 Stage 2 发布任务（windows-arm64 -> darwin-x64 -> darwin-arm64），
+    # 既避免同一 concurrency 组超过 2 个任务触发 GitHub Actions 排队取消，也避免并发 --clobber 覆盖 latest.json。
+    needs: [publish, build-macos-arm64, publish-macos-secondary]
     if: always() && needs.publish.result == 'success' && needs.build-macos-arm64.result == 'success' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -760,18 +771,32 @@ jobs:
           set -euo pipefail
           mkdir -p existing-manifest
           gh release upload "$TAG_NAME" dist/jeikcode-* --clobber
+          latest_ok=0
           for attempt in 1 2 3 4 5; do
-            gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
+            rm -f existing-manifest/latest.json
+            if ! gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber || [ ! -f existing-manifest/latest.json ]; then
+              echo "latest.json download failed (attempt $attempt); retrying..."
+              sleep $((2 + RANDOM % 4))
+              continue
+            fi
             node scripts/publish-release.js --tag "$TAG_NAME" --dist dist --root . --require-targets darwin-arm64 --merge-manifest existing-manifest/latest.json
-            gh release upload "$TAG_NAME" dist/latest.json --clobber
+            if ! gh release upload "$TAG_NAME" dist/latest.json --clobber; then
+              echo "latest.json upload failed (attempt $attempt); retrying..."
+              sleep $((2 + RANDOM % 4))
+              continue
+            fi
             sleep $((2 + RANDOM % 4))
-            gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
-            if node -e "const m=require('./existing-manifest/latest.json'); process.exit(m.binaries && m.binaries['darwin-arm64'] ? 0 : 1)"; then
+            rm -f existing-manifest/latest.json
+            if gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber && [ -f existing-manifest/latest.json ] && node -e "const m=require('./existing-manifest/latest.json'); process.exit(m.binaries && m.binaries['darwin-arm64'] ? 0 : 1)"; then
+              latest_ok=1
               break
             fi
             echo "latest.json lost darwin-arm64 due to concurrent update (attempt $attempt); retrying..."
-            if [ "$attempt" -eq 5 ]; then exit 1; fi
           done
+          if [ "$latest_ok" -ne 1 ]; then
+            echo "Failed to persist darwin-arm64 into latest.json after retries" >&2
+            exit 1
+          fi
           if find desktop-dist -maxdepth 1 -type f 2>/dev/null | grep -q .; then
             gh release upload "$TAG_NAME" desktop-dist/* --clobber
             for attempt in 1 2 3 4 5; do
@@ -783,7 +808,11 @@ jobs:
                 node scripts/publish-desktop-manifest.js --tag "$TAG_NAME" --dist desktop-dist --repo "$REPO"
               fi
               cat desktop-dist/desktop-updater.json
-              gh release upload "$TAG_NAME" desktop-dist/desktop-updater.json --clobber
+              if ! gh release upload "$TAG_NAME" desktop-dist/desktop-updater.json --clobber; then
+                echo "desktop-updater.json upload failed (attempt $attempt); retrying..."
+                sleep $((2 + RANDOM % 4))
+                continue
+              fi
               sleep $((2 + RANDOM % 4))
               rm -f existing-manifest/desktop-updater.json
               gh release download "$TAG_NAME" --pattern "desktop-updater.json" --dir existing-manifest --clobber || true
@@ -906,7 +935,8 @@ jobs:
 
   publish-macos-secondary:
     name: Publish secondary (darwin-x64)
-    needs: [publish, build-macos-secondary]
+    # 排在 publish-windows-secondary 之后，保证同一时间只有一个任务更新 Release 清单文件。
+    needs: [publish, build-macos-secondary, publish-windows-secondary]
     if: always() && needs.publish.result == 'success' && needs.build-macos-secondary.result == 'success' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -943,18 +973,32 @@ jobs:
           set -euo pipefail
           mkdir -p existing-manifest
           gh release upload "$TAG_NAME" dist/jeikcode-* --clobber
+          latest_ok=0
           for attempt in 1 2 3 4 5; do
-            gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
+            rm -f existing-manifest/latest.json
+            if ! gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber || [ ! -f existing-manifest/latest.json ]; then
+              echo "latest.json download failed (attempt $attempt); retrying..."
+              sleep $((2 + RANDOM % 4))
+              continue
+            fi
             node scripts/publish-release.js --tag "$TAG_NAME" --dist dist --root . --require-targets darwin-x64 --merge-manifest existing-manifest/latest.json
-            gh release upload "$TAG_NAME" dist/latest.json --clobber
+            if ! gh release upload "$TAG_NAME" dist/latest.json --clobber; then
+              echo "latest.json upload failed (attempt $attempt); retrying..."
+              sleep $((2 + RANDOM % 4))
+              continue
+            fi
             sleep $((2 + RANDOM % 4))
-            gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
-            if node -e "const m=require('./existing-manifest/latest.json'); process.exit(m.binaries && m.binaries['darwin-x64'] ? 0 : 1)"; then
+            rm -f existing-manifest/latest.json
+            if gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber && [ -f existing-manifest/latest.json ] && node -e "const m=require('./existing-manifest/latest.json'); process.exit(m.binaries && m.binaries['darwin-x64'] ? 0 : 1)"; then
+              latest_ok=1
               break
             fi
             echo "latest.json lost darwin-x64 due to concurrent update (attempt $attempt); retrying..."
-            if [ "$attempt" -eq 5 ]; then exit 1; fi
           done
+          if [ "$latest_ok" -ne 1 ]; then
+            echo "Failed to persist darwin-x64 into latest.json after retries" >&2
+            exit 1
+          fi
           if find desktop-dist -maxdepth 1 -type f 2>/dev/null | grep -q .; then
             gh release upload "$TAG_NAME" desktop-dist/* --clobber
             for attempt in 1 2 3 4 5; do
@@ -966,7 +1010,11 @@ jobs:
                 node scripts/publish-desktop-manifest.js --tag "$TAG_NAME" --dist desktop-dist --repo "$REPO"
               fi
               cat desktop-dist/desktop-updater.json
-              gh release upload "$TAG_NAME" desktop-dist/desktop-updater.json --clobber
+              if ! gh release upload "$TAG_NAME" desktop-dist/desktop-updater.json --clobber; then
+                echo "desktop-updater.json upload failed (attempt $attempt); retrying..."
+                sleep $((2 + RANDOM % 4))
+                continue
+              fi
               sleep $((2 + RANDOM % 4))
               rm -f existing-manifest/desktop-updater.json
               gh release download "$TAG_NAME" --pattern "desktop-updater.json" --dir existing-manifest --clobber || true
