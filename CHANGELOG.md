@@ -21,6 +21,88 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0 (2027-01-01)
+
+**v7.8.0 consolidates the full v7.8.0-beta.0 through v7.8.0-beta.6 cycle on top of v7.7.0 (222 non-merge commits). It delivers sharded SQLite storage with 12x faster migration, ~20–25 MB cold-start memory across desktop, Linux, OpenWrt, and macOS, on-demand MCP search/call architecture with live updates, 337 built-in providers with a redesigned multi-endpoint UI and `/models`, standalone PWA and Android WebView shell, hardened cross-platform updates and Windows autostart fallback, WCAG AA light-mode contrast, issue #137 streaming fixes, AgentRAMBench CLI/TUI compatibility, and the 401 auth-lock blank-screen fix.**
+
+- **[Storage Architecture & Migration] Sharded SQLite, FTS5 Indexing & 12x Faster Cutover**:
+  - Migrated session storage from loose JSON files to sharded SQLite (`catalog.db` + memory-adaptive `1 | 4 | 8` shards, up to `16` via `JEIKCODE_SQLITE_SHARDS`), paired with a global content-addressed media pool (`data/blobs/`), unified `telemetry.db`, `.tar.zst` archive backups, and lossless one-click rollback.
+  - Indexed full conversation history, tool arguments/outputs, and structured runtime notices in FTS5; opened session shards lazily on demand, served catalog listings strictly from `catalog.db`, capped `eval_round_deltas` retention in `telemetry.db` to 2 days / 64 MiB, and fixed incremental vacuum row draining so freed pages return to disk.
+  - Isolated legacy-to-SQLite migration into a one-shot helper process with parallel shard workers, batched transactions, deferred FTS5 rebuilds, and multi-threaded `zstdmt` archiving overlapping verification (cut a real 1,092-session / 2.28 GB migration from ~13 minutes to ~1 minute), backed by streaming linear progress and quit-warning confirmation during active migration.
+
+- **[Memory & Low-RAM Optimization] ~20–25 MB Cold Start Across Desktop, Linux, OpenWrt & macOS**:
+  - Switched Windows to its native `System` allocator, enabled native idle heap reclamation on macOS and Linux glibc (keeping Linux musl on its system allocator after A/B benchmarking), tuned Tokio workers, capped SQLite caches with `4 MiB` idle WAL checkpoints, disabled `256 MiB` mmap on `<= 4 GiB` RAM hosts, and moved the `models.dev` catalog into SQLite with idle eviction across metadata, graph indexes, display caches, and WebUI IndexedDB.
+  - On a real 37-session Linux workload, cold-start memory dropped to `~5.6 MB` private / `~31.8 MB` total RSS and post-burst idle memory dropped from `~148–157 MB` private / `~208 MB` total RSS down to `~58.3 MB` private / `~91.0 MB` total RSS (`~98.5 MB` peak total RSS).
+
+- **[MCP & Skills] On-Demand Search/Call, Scope Precedence & Immediate Live Updates**:
+  - Replaced mounting all third-party MCP tools directly with on-demand `mcp_search` and `mcp_call` wrappers guided by catalog usage instructions, bilingual thesaurus retrieval, and compaction summary preservation.
+  - Switched MCP and Skills enable/disable resolution to project-over-global precedence, defaulted user-level `~/.jeikcode/mcp.json` entries to `global` scope, detected shared home-directory configs (such as working in `~/`), unified lazy connections with a 20-second minimum cold-start wait and idle server reclamation, and enabled incremental reloads without tearing down healthy connections.
+  - Applied live MCP and Skills toggles, edits, trust approvals, and reloads to kept-alive sessions starting on the very next turn, preserved instructions and catalogs across reloads and runtime rebuilds, fixed global Skills toggles to refresh all projects, fixed `session`-scoped schema cache deadlocks, and synced offline workspace catalogs when forking or moving sessions across workspaces.
+
+- **[Models, Providers & TUI] 337 Built-in Providers, Multi-Endpoint UI & Unified `/models`**:
+  - Redesigned WebUI and TUI model configuration around a decoupled Provider / Protocol / Account / Endpoint model with credential reuse, cloning, multimodal flags, searchable dropdowns, smart ordering (current, newly added, frequency, recency), and **337 built-in providers** with one-click setup.
+  - Rebuilt TUI `/provider` into a two-tab editor with multi-endpoint navigation and protocol-aware URL switching, replaced `/modelsadd` with `/models` (matching WebUI sorting and search), aligned pure raw upstream error reporting (capped key-redacted bodies, redirects, DNS details) across model discovery and chat streams, and avoided unnecessary provider rebuilds or redundant `config.toml` writes.
+
+- **[Compaction, Edit Tool, Code Intelligence & Prompts] Reliability & Higher Accuracy**:
+  - Switched compaction summaries to `ToolChoice::Auto` with automatic tool-free fallback on deterministic 400/schema errors or repeated tool calls, fixed SSE-wrapped 400 error classification, added turn-boundary chunking, minimum summary window budgets, single-shot HTTP 413 retries, cross-model downshift compaction, and optional cache TTL configuration.
+  - Enhanced `edit` with caret-centered miss windows, partial hunk application for batch edits while preserving valid duplicates, consistent 0-based `edits[N]` skipped-hunk indices, stricter overlap/boundary guards, and concurrent edit isolation.
+  - Fixed dirty code-graph sync, cross-stack flow edges, weak-term false positives, duplicate capsule symbols, test-path scoring, CJK thesaurus matching, config recall, and `rayon` deadlocks; added concise consistency and final-pass check rules to `System Rules.md`.
+
+- **[WebUI, Desktop, PWA & Android] Visual Polish, Mobile Ergonomics & Safe Updates**:
+  - Resolved issue `#137` by replacing legacy content-based streaming deduplication with unified `(message_id, part_id, part_rev)` identity/revision tracking; prevented stale interrupted prompt replays, preserved original message IDs, kept turn numbers monotonic, and separated `Display only · read-only` rows from genuine pre-compaction history across all 11 locales.
+  - Replaced WebUI emoji and letter toolbar buttons with IDE-style vector SVG icons; deepened light-mode colors for WCAG AA contrast; added search, multi-select, batch right-click actions, and `SKILL.md` preview to sidebar MCP & Skills menus; added folder reference attachments with macOS permission checks and desktop drag-and-drop routing; added optional provider badges on the composer model selector (PR #141) and project-scoped drafts (PR #143).
+  - Added standalone PWA support (manifest, maskable icons with safe-zone padding, passthrough service worker, dynamic `theme-color`, and safe-area insets), fixed mobile keyboard collapsing from live keyboard state, and added a standalone Kotlin + System WebView Android shell (`mobile-android/`) with QR pairing, strict TLS, file transfers, all 11 locales, and an APK CI pipeline.
+  - Hardened cross-platform hot and full desktop updates (PR #142, PR #144), defaulted the update dialog to fast hot-update core when available, added an automatic PowerShell `ScheduledTasks` fallback for Windows autostart while retaining `autostart_error` until actually toggled, and simplified the tray tooltip to `JeikCode`.
+
+- **[Auth, Remote Access, Compat APIs & CLI] Security, Protocol Alignment & AgentRAMBench**:
+  - Fixed the `401` blank-screen subscription race so the full-screen token unlock screen renders immediately across desktop, remote WebUI, and mobile PWA shortcuts while preserving external-change lock messaging.
+  - Added CIDR listen rules, token TTL, atomic rotation, busy-aware restarts, IPv6 loopback links, desktop shell TTL exemption with external-change locking, and opt-in multi-instance desktop launch.
+  - Auto-appended `/v1` for host-root OpenAI-compatible endpoints, returned JSON 404 responses for unmatched non-GET API routes, preserved original tool metadata on blocked/rejected calls across OpenAI Chat, Responses, Anthropic, WebUI, TUI, and CLI, and permanently unmounted `request_user_input` for API-created sessions.
+  - Added AgentRAMBench headless and TUI compatibility: `-r` / `--resume <ID|latest>` and `-i` / `--initial-prompt <PROMPT>` (localized across all 11 languages), environment-variable in-memory provider fallback when unconfigured, `JEIKCODE_OFFLINE`, disabled `request_user_input` in headless and scheduled runs, clean `SIGTERM` / `SIGINT` shutdown, `-v` session ID stderr output, and non-zero exit codes on rate limits.
+
+- **[Docs & Release Pipeline] Multi-Stage Publishing & Refreshed Docs Site**:
+  - Refreshed `docs-site` screenshots, layout, and 11-locale copy; switched `darwin-x64` to cross-compile cleanly on `macos-latest`; split secondary release publishing (`darwin-arm64`, `darwin-x64`, `windows-arm64`) to avoid cancelling primary Windows/Linux releases; and added beta-branch `linux-x64` build checks.
+
+---
+
+- **[存储架构与迁移] 分片 SQLite、全文检索与 12 倍迁移提速**：
+  - 会话存储由分散 JSON 文件全面重构为分片 SQLite 架构（`catalog.db` + 按配置与内存自动选择 `1 | 4 | 8` 分片，可通过 `JEIKCODE_SQLITE_SHARDS` 指定最高 `16` 分片），配套全局内容寻址媒体池（`data/blobs/`）、统一 `telemetry.db`、`.tar.zst` 归档备份与无损一键回滚。
+  - 将完整历史对话、工具参数/输出及结构化运行事件接入 FTS5 索引；会话分片改为按需懒打开、目录列表严格只读 `catalog.db`、`telemetry.db` 中 `eval_round_deltas` 默认保留收敛至 2 天 / 64 MiB，并修复增量回收结果行未消费导致空闲页未归还磁盘的问题。
+  - 旧版会话迁移隔离为一次性子进程执行，结合多分片并发、批量事务、延迟 FTS5 重建与多线程 `zstdmt` 归档校验并行（实测 1,092 个会话 / 2.28 GB 由约 13 分钟缩短至约 1 分钟），并提供流式线性进度与迁移期间退出风险确认。
+
+- **[内存与低配优化] 桌面端、Linux、OpenWrt 与 macOS 全面瘦身至约 20–25 MB 冷启动**：
+  - Windows 默认切换原生 `System` 分配器，macOS 与 Linux glibc 接入系统原生闲时堆归还（Linux musl 经 A/B 实测保留系统分配器），收紧 Tokio 工作线程上限，限制 SQLite 缓存并下调闲时 WAL 回收阈值至 `4 MiB`，在 `<= 4 GiB` 内存设备上关闭 `256 MiB` mmap，并将 `models.dev` 目录迁入 SQLite 实现按需查询与分级闲置回收。
+  - 在 37 个真实会话的 Linux 服务器复测中，冷启动降至约 `5.6 MB` 私有 / `31.8 MB` 总内存，高并发读取后闲置内存由约 `148–157 MB` 私有 / `208 MB` 总内存降至约 `58.3 MB` 私有 / `91.0 MB` 总内存（峰值总内存约 `98.5 MB`）。
+
+- **[MCP 与 Skills] 按需检索调用、作用域优先与运行中即时生效**：
+  - 将全量直挂第三方 MCP 工具重构为按需挂载 `mcp_search` 与 `mcp_call` 包装器，结合目录引导、双语词表检索与上下文压缩摘要保留，大幅降低上下文占用。
+  - 启停合并改为项目级优先于全局级，用户级 `~/.jeikcode/mcp.json` 默认归属 `global` 作用域，识别家目录共享配置（如打开 `~/`），统一懒连接、20 秒最小冷启动等待与空闲回收，并支持单服务增量热重载而不重启健康连接。
+  - MCP 与 Skills 的开关、修改、信任与重载已在保活会话下一轮对话即时生效，重载或重建运行时后不丢失目录说明，修复全局 Skills 开关全项目刷新、`session` 作用域缓存死锁与跨工作区分叉/迁移的离线目录合成。
+
+- **[模型、提供商与 TUI] 内置 337 家提供商、多端点配置与统一 `/models`**：
+  - 基于解耦的 Provider / Protocol / Account / Endpoint 模型重构 WebUI 与 TUI 配置界面，支持凭据复用、克隆、多模态标记、可搜索下拉、智能排序（当前选中、新增、频次与最近使用）及 **337 家内置提供商**一键配置。
+  - TUI `/provider` 重构为双标签页并支持多端点切换与协议感知地址改写，移除 `/modelsadd` 统一为 `/models`（对齐 WebUI 排序与搜索）；模型拉取与聊天报错统一输出纯净上游原文（限长脱敏错误体、重定向目标及 DNS 结果）；修改无关全局配置不再误触发运行时重建，首轮默认参数无变化时跳过冗余 `config.toml` 写盘。
+
+- **[压缩、编辑、代码图谱与提示词] 可靠性与首次命中率提升**：
+  - 压缩摘要请求改为 `ToolChoice::Auto`，在确定性 400 / schema 错误或连续调用工具时自动退档为无工具纯文本转录，修复 SSE 包裹的 400 错误分类，新增回合边界分块、最小预算门禁、413 剥离载荷单次重试、跨模型降档压缩与可选缓存 TTL。
+  - `edit` 新增带 `^` 的居中未命中上下文窗口、批量编辑部分成功应用与合法重复块保留、统一 `0-based` `edits[N]` 跳过下标、边界重叠防护及并发调用隔离。
+  - 修复图谱脏缓存同步、跨栈调用边串库、弱词假阳性、重复胶囊符号、测试路径扣分、中文词林匹配、配置文件召回与 `rayon` 死锁；在 `System Rules.md` 增加一致性检查与结束前校验规则。
+
+- **[WebUI、桌面端、PWA 与安卓壳] 体验打磨、移动端适配与可靠更新**：
+  - 修复 `#137`，移除旧版基于内容的流式去重并统一切换至 `(message_id, part_id, part_rev)` 身份与版本契约；消除中断旧提问重复重放、保留原始消息 ID、保持回合编号单调递增，并在全部 11 种语言中区分「仅展示 只读」与「压缩前历史 只读」。
+  - 全站图标重构为 IDE 风格矢量 SVG，加深亮色模式对比度以符合 WCAG AA 标准；侧栏 MCP 与 Skills 下拉新增搜索、多选/全选/反选、右键批量操作与 `SKILL.md` 预览；新增文件夹引用附件与 macOS 权限预检、桌面拖放落点分流、输入框可选提供商徽标（PR #141）及分项目草稿持久化（PR #143）。
+  - 新增标准独立 PWA 支持（Manifest、安全区留白 maskable 图标、纯透传 Service Worker、动态 `theme-color` 与安全区适配），基于实时软键盘状态优化移动端输入框收起，并新增独立 Kotlin + System WebView 安卓壳（`mobile-android/`，支持扫码连接、严格 TLS、文件传输、11 种语言与 APK 自动构建流水线）。
+  - 加固全平台热更新与全量更新（PR #142、PR #144），更新弹窗默认优先选中快速热更新内核；Windows 开机自启在 `schtasks.exe` 异常时自动回退至 PowerShell `ScheduledTasks`，并在未实际变更开关时保留 `autostart_error`；托盘悬浮文案精简为 `JeikCode`。
+
+- **[鉴权、远程访问、兼容接口与 CLI] 安全加固、协议对齐与 AgentRAMBench 兼容**：
+  - 修复 `401` 鉴权锁屏订阅竞态导致的白屏问题，桌面端、异地 WebUI 与手机 PWA 快捷方式均会立即显示令牌解锁页，并保留桌面端外部修改锁定文案。
+  - 新增 CIDR 监听规则、Token TTL、原子轮换、忙碌感知重启、IPv6 回环链接、桌面壳免 TTL 过期与外部修改自动锁定，以及按需多开桌面端。
+  - 根域名 OpenAI 兼容端点自动补全 `/v1`，未匹配的 non-GET API 返回 JSON 404，拦截/拒绝的工具调用在 OpenAI Chat、Responses、Anthropic、WebUI、TUI 与 CLI 全链路保留真实元数据，并永久卸载 API 会话的 `request_user_input`。
+  - 新增 AgentRAMBench 无头与交互兼容：`-r` / `--resume <ID|latest>` 与 `-i` / `--initial-prompt <PROMPT>`（同步全部 11 种语言）、未配置时从环境变量合成临时提供商、`JEIKCODE_OFFLINE` 离线模式、无头与定时任务禁用 `request_user_input`、`SIGTERM` / `SIGINT` 优雅退出、`-v` 输出会话 ID 及限流非零退出码。
+
+- **[文档站与发布流水线] 分段发布与文档刷新**：
+  - 刷新 `docs-site` 截图、布局与 11 种语言文案；macOS x64 改为在 `macos-latest` 交叉编译；二次补发任务（`darwin-arm64`、`darwin-x64`、`windows-arm64`）独立更新 Release 避免互相取消，并新增 `beta` 分支 `linux-x64` 构建检查。
+
 ## v7.8.0-beta.6 (2027-01-01)
 
 - **[MCP & Skills] Immediate Live Updates & Home-Directory Scope Accuracy**:
