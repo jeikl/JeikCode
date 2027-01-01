@@ -723,11 +723,38 @@ pub async fn sync_notifications(force: bool) -> bool {
     if let Some((branch, manifest)) = &selected {
         let _ = prefetch_body_for_manifest(&client, branch, manifest).await;
     }
+    let _ = crate::spawn_blocking_isolated(|| {
+        prune_stale_notification_bodies(NOTIFICATION_BODY_MAX_AGE);
+    })
+    .await;
     drop(guard);
     if selected.is_some() {
         publish_notifications_updated();
     }
     selected.is_some()
+}
+
+const NOTIFICATION_BODY_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 3600);
+
+fn prune_stale_notification_bodies(max_age: Duration) {
+    let dir = notifications_root().join("bodies");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// 15-minute watchdog: first run shortly after daemon startup, then on a

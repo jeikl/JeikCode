@@ -330,7 +330,19 @@ pub(crate) fn load_first_request_ms_for_entry(sessions_root: &Path, entry: &Cata
         }
     }
     if let Ok(Some(_)) = display_manager.read_complete_display_meta(&entry.id) {
-        if let Ok(path) = display_manager.display_path(&entry.id) {
+        if let Some((data_dir, _)) =
+            jeikcode_capabilities::session::sqlite_context_for_bucket(display_manager.root())
+        {
+            if let Ok(store) =
+                jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
+            {
+                if let Ok(Some(bytes)) = store.load_session_doc(&entry.id, "display_log") {
+                    if let Some(ms) = first_request_ms_from_display_bytes(&bytes) {
+                        return ms;
+                    }
+                }
+            }
+        } else if let Ok(path) = display_manager.display_path(&entry.id) {
             if let Some(ms) = stream_first_request_ms_from_display_file(&path) {
                 return ms;
             }
@@ -579,7 +591,7 @@ impl NeedlePreScreen {
         if missed_i_or_k && Self::contains_special_unicode_case_bytes(bytes) {
             return true;
         }
-        if self.has_non_ascii && memchr::memmem::find(bytes, b"\\u").is_some() {
+        if self.has_non_ascii && contains_non_ansi_unicode_escape(bytes) {
             return true;
         }
         false
@@ -628,7 +640,7 @@ impl NeedlePreScreen {
             }
             if !saw_fallback_bytes {
                 if (self.any_has_i_or_k && Self::contains_special_unicode_case_bytes(window))
-                    || (self.has_non_ascii && memchr::memmem::find(window, b"\\u").is_some())
+                    || (self.has_non_ascii && contains_non_ansi_unicode_escape(window))
                 {
                     saw_fallback_bytes = true;
                 }
@@ -643,6 +655,25 @@ impl NeedlePreScreen {
 
         Ok(found_mask == target_mask || saw_fallback_bytes)
     }
+}
+
+/// 区分真正可能编码非 ASCII 字符的 `\uXXXX` 与终端输出里高频出现的 ANSI 转义 `\u001b`/`\u001B`，
+/// 避免日志里一个 ESC 字符就让中文查询退化成全量 JSON 反序列化。
+fn contains_non_ansi_unicode_escape(bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = memchr::memmem::find(&bytes[offset..], b"\\u") {
+        let pos = offset + rel;
+        let hex_start = pos + 2;
+        if hex_start + 4 <= bytes.len() {
+            let hex = &bytes[hex_start..hex_start + 4];
+            if hex.eq_ignore_ascii_case(b"001b") {
+                offset = hex_start + 4;
+                continue;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// 将小于等于 `INLINE_RAW_SCAN_LIMIT` 的文件带取消检测地一次性读入复用缓冲区。
@@ -1110,6 +1141,14 @@ fn fallback_session_files_may_match(
     file_buf: &mut Vec<u8>,
     cancel: &SearchCancelToken,
 ) -> bool {
+    // In SQLite mode residual files in `sessions/` may be stale relative to live shard data.
+    if jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+        sessions_root,
+    )
+    .is_some()
+    {
+        return true;
+    }
     let bucket_dir = sessions_root.join(&entry.project_bucket);
     let mut candidates = Vec::with_capacity(5);
     if entry.presence == CatalogPresence::LegacyOnly {
@@ -1305,14 +1344,70 @@ pub(crate) fn search_sessions_deep_in_root_cancellable(
                                 Ok(p) => p,
                                 Err(_) => continue,
                             };
-                            let file_len = std::fs::metadata(&display_path)
-                                .map(|m| m.len())
-                                .unwrap_or(u64::MAX);
+                            let sqlite_dir =
+                                jeikcode_capabilities::session::sqlite_context_for_bucket(
+                                    display_manager.root(),
+                                )
+                                .map(|(d, _)| d);
+                            let file_len = if sqlite_dir.is_some() {
+                                0
+                            } else {
+                                std::fs::metadata(&display_path)
+                                    .map(|m| m.len())
+                                    .unwrap_or(u64::MAX)
+                            };
                             let mut parsed_records: Option<Vec<DisplayRecord>> = None;
                             let mut parsed_inline_attempted = false;
                             let mut raw_matched = false;
 
-                            if file_len <= INLINE_RAW_SCAN_LIMIT {
+                            if let Some(data_dir) = sqlite_dir {
+                                let loaded =
+                                    jeikcode_capabilities::session::SqliteSessionStore::open_shared(
+                                        &data_dir,
+                                    )
+                                    .and_then(|store| {
+                                        store.load_session_doc(&base_entry.id, "display_log")
+                                    });
+                                match loaded {
+                                    Ok(Some(bytes)) => {
+                                        file_buf = bytes;
+                                        raw_matched =
+                                            pre_screen.raw_json_bytes_may_match(&file_buf);
+                                        if !raw_matched && !title_match {
+                                            continue;
+                                        }
+                                        if first_request_ms.is_none() && !raw_matched {
+                                            first_request_ms =
+                                                first_request_ms_from_display_bytes(&file_buf);
+                                        }
+                                        if raw_matched {
+                                            parsed_inline_attempted = true;
+                                            if let Ok(Some(recs)) =
+                                                NativeSessionManager::parse_display_records_bytes(
+                                                    &display_meta,
+                                                    &file_buf,
+                                                )
+                                            {
+                                                if first_request_ms.is_none() {
+                                                    first_request_ms =
+                                                        first_request_ms_from_display_records(
+                                                            &recs,
+                                                        );
+                                                }
+                                                parsed_records = Some(recs);
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        if !title_match {
+                                            continue;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        raw_matched = true;
+                                    }
+                                }
+                            } else if file_len <= INLINE_RAW_SCAN_LIMIT {
                                 match read_file_into_buf_cancellable(
                                     &display_path,
                                     &mut file_buf,

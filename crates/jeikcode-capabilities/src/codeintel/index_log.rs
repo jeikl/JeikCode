@@ -80,15 +80,23 @@ pub fn log_dir(root: &Path) -> PathBuf {
 }
 
 fn append(root: &Path, event: Value) {
+    static LOG_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     let dir = log_dir(root);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
     let (y, mo, d, _, _, _) = civil_from_unix(dur.as_secs());
     let path = dir.join(format!("index-{y:04}-{mo:02}-{d:02}.jsonl"));
+    // Serialize writes and flush each line as one buffer to prevent interleaved JSONL.
+    let mut line = event.to_string();
+    line.push('\n');
+    let _guard = LOG_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -96,7 +104,7 @@ fn append(root: &Path, event: Value) {
     else {
         return;
     };
-    let _ = writeln!(f, "{event}");
+    let _ = f.write_all(line.as_bytes());
 }
 
 #[cfg(test)]

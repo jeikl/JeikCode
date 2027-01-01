@@ -75,6 +75,40 @@ test('model perf hydrates persisted backend metrics without trusting client text
   modelPerfStore.dispose();
 });
 
+test('model perf pauses waiting TTFT during compaction and restarts on model_request_started', async () => {
+  let fakeNow = 1000;
+  const store = new ModelPerfStore(() => fakeNow);
+  const sessionId = 'model-perf-compacting-test';
+
+  store.handleEvent(sessionId, {
+    type: 'user',
+    content: 'compact before reply',
+  } as Parameters<typeof store.handleEvent>[1]);
+  assert.equal(store.getSnapshot(sessionId).phase, 'waiting');
+  assert.equal(store.getSnapshot(sessionId).ttftMs, 0);
+
+  store.setCompacting(sessionId, true);
+  assert.equal(store.getSnapshot(sessionId).ttftMs, null);
+
+  fakeNow = 73_000;
+  await new Promise((resolve) => setTimeout(resolve, 130));
+  assert.equal(store.getSnapshot(sessionId).ttftMs, null, 'compaction elapsed must not tick TTFT');
+
+  store.setCompacting(sessionId, false);
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 9 });
+  assert.equal(store.getSnapshot(sessionId).phase, 'waiting');
+  assert.equal(store.getSnapshot(sessionId).ttftMs, 0);
+
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 9,
+    message_id: 'm-9',
+    ttft_ms: 420,
+  });
+  assert.equal(store.getSnapshot(sessionId).ttftMs, 420);
+  store.dispose();
+});
+
 test('model perf preserves TPS within tool rounds and clears TPS on a new user turn', () => {
   const sessionId = 'model-perf-turn-boundary-test';
   modelPerfStore.handleEvent(sessionId, {

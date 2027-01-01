@@ -43,6 +43,12 @@ pub mod hooks;
 /// Dependency-free, so it is always available regardless of capability features.
 pub mod reminder;
 
+/// Lightweight bilingual tokenization and thesaurus shared by code and MCP retrieval.
+pub mod bilingual_nlp;
+
+/// Cross-platform effective host/container memory detection shared by SQLite and codeintel.
+pub(crate) mod sys_mem;
+
 /// Claude-Code-compatible EXTERNAL hooks ([`cc_hooks::CCExternalHooks`]) — runs the
 /// user's `hooks.json` commands on the kernel's [`LifecycleHooks`]/[`ToolMiddleware`]
 /// seams (the port of core's hook engine onto the native stack). Opt-in: spawns

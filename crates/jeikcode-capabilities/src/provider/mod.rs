@@ -86,14 +86,63 @@ pub(crate) async fn handle_open_transport_retry(
     }
     Ok(true)
 }
+
+/// Emit a structured provider-level OPEN retry/timeout span into `telemetry.db`.
+pub(crate) fn record_provider_open_retry(
+    session_id: Option<&str>,
+    provider: &str,
+    status: &str,
+    http_status: Option<u16>,
+    attempt: u32,
+    backoff_ms: u64,
+    error_message: &str,
+) {
+    #[cfg(all(feature = "session", feature = "codeintel", not(test)))]
+    {
+        let Some(sid) = session_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Ok(db) = crate::session::telemetry_db::TelemetryDb::open_default() {
+            db.record_named_event(
+                sid,
+                "llm_request",
+                provider,
+                status,
+                0,
+                backoff_ms,
+                None,
+                Some(error_message.chars().take(512).collect()),
+                serde_json::json!({
+                    "layer": "provider_open_retry",
+                    "http_status": http_status,
+                    "retry_attempt": attempt,
+                    "backoff_ms": backoff_ms,
+                }),
+            );
+        }
+    }
+    #[cfg(not(all(feature = "session", feature = "codeintel", not(test))))]
+    let _ = (
+        session_id,
+        provider,
+        status,
+        http_status,
+        attempt,
+        backoff_ms,
+        error_message,
+    );
+}
 pub use gemini::{model_supports_thinking, GeminiConfig, GeminiProvider};
 pub use openai_compat::{
     effort_control_applicable, model_suggests_vision, reason_effort_applicable,
     resolve_wire_effort, OpenAiCompatConfig, OpenAiCompatProvider,
 };
 pub use pricing_catalog::{
-    ensure_models_dev_catalog, resolve_model_capabilities, resolve_models_dev_pricing,
-    spawn_models_dev_catalog_refresh, CapabilitySource, CatalogPricing, ModelCapabilities,
+    ensure_models_dev_catalog, is_recommended_model_endpoint, models_dev_cache_stats_json,
+    offline_mode_enabled, recommended_model_route, resolve_model_capabilities,
+    resolve_model_capabilities_for_provider, resolve_models_dev_pricing,
+    spawn_models_dev_catalog_refresh, sweep_idle_models_dev_cache, CapabilitySource,
+    CatalogPricing, ModelCapabilities, MODELS_DEV_PARSED_IDLE_TTL,
 };
 pub use reasoning::{ReasoningPolicy, REASONING_PLACEHOLDER};
 pub use responses::{ResponsesConfig, ResponsesProvider};
@@ -132,7 +181,149 @@ pub(crate) fn wire_dump_request(model: &str, body: &Value) {
     if std::env::var("JEIKCODE_WIRE_DUMP").ok().as_deref() != Some("1") {
         return;
     }
-    wire_dump_to(&crate::paths::config_dir().join("wire-dump"), model, body);
+    wire_dump_to(
+        &crate::paths::config_dir().join("logs").join("wire-dump"),
+        model,
+        body,
+    );
+}
+
+#[derive(Default)]
+struct WirePrefixState {
+    bytes: Vec<u8>,
+    sent_at_ms: u64,
+}
+
+fn wire_prefix_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("JEIKCODE_PERF_TRACE").ok().as_deref() == Some("1")
+            || std::env::var("JEIKCODE_WIRE_DUMP").ok().as_deref() == Some("1")
+    })
+}
+
+fn wire_prefix_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, WirePrefixState>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, WirePrefixState>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn compute_common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn excerpt_around(bytes: &[u8], offset: usize) -> String {
+    let start = offset.saturating_sub(24);
+    let end = (offset + 48).min(bytes.len());
+    String::from_utf8_lossy(&bytes[start..end]).replace('\n', "\\n")
+}
+
+/// Opt-in byte-prefix divergence probe (`JEIKCODE_PERF_TRACE=1` or `JEIKCODE_WIRE_DUMP=1`).
+/// Zero allocations/locks when disabled; bounded to 4 sessions and 512 KiB per snapshot.
+pub(crate) fn record_wire_prefix_probe(scope: &str, session_id: &str, body_bytes: &[u8]) {
+    if !wire_prefix_probe_enabled() {
+        return;
+    }
+    const MAX_SESSIONS: usize = 4;
+    const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
+    let key = format!("{session_id}|{scope}");
+    let now_ms = now_epoch_ms();
+    let keep_len = body_bytes.len().min(MAX_SNAPSHOT_BYTES);
+    let curr = &body_bytes[..keep_len];
+    let Ok(mut guard) = wire_prefix_cache().lock() else {
+        return;
+    };
+    if let Some(prev) = guard.get(&key) {
+        let common = compute_common_prefix_len(&prev.bytes, curr);
+        let delta_ms = now_ms.saturating_sub(prev.sent_at_ms);
+        if common < prev.bytes.len() && common + 64 < curr.len() {
+            tracing::info!(
+                target: "jeikcode_perf",
+                scope = scope,
+                session_id = session_id,
+                common_prefix_len = common,
+                prev_len = prev.bytes.len(),
+                curr_len = body_bytes.len(),
+                delta_ms = delta_ms,
+                prev_excerpt = %excerpt_around(&prev.bytes, common),
+                curr_excerpt = %excerpt_around(curr, common),
+                "wire prefix diverged"
+            );
+        } else {
+            tracing::info!(
+                target: "jeikcode_perf",
+                scope = scope,
+                session_id = session_id,
+                common_prefix_len = common,
+                prev_len = prev.bytes.len(),
+                curr_len = body_bytes.len(),
+                delta_ms = delta_ms,
+                "wire prefix stable"
+            );
+        }
+    }
+    if guard.len() >= MAX_SESSIONS && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(
+        key,
+        WirePrefixState {
+            bytes: curr.to_vec(),
+            sent_at_ms: now_ms,
+        },
+    );
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Insert OpenAI request-level cache TTL (`prompt_cache_retention` for `"24h"`,
+/// else `prompt_cache_options.ttl`). Omitted entirely when `ttl` is `None`/empty.
+pub(crate) fn apply_openai_request_ttl(
+    ttl: Option<&str>,
+    body: &mut serde_json::Map<String, Value>,
+) {
+    let Some(ttl) = ttl.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if ttl == "24h" {
+        body.insert("prompt_cache_retention".into(), json!(ttl));
+    } else {
+        body.insert("prompt_cache_options".into(), json!({ "ttl": ttl }));
+    }
+}
+
+const MAX_WIRE_DUMP_FILES: usize = 200;
+
+fn prune_wire_dump_dir(dir: &std::path::Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = files.len() - max_files;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The pure writer behind [`wire_dump_request`] — `dir`-injected so it's testable without
@@ -159,6 +350,9 @@ fn wire_dump_to(dir: &std::path::Path, model: &str, body: &Value) {
     let path = dir.join(format!("{seq:06}-{ts}-{safe_model}.req.json"));
     if let Ok(s) = serde_json::to_string_pretty(body) {
         let _ = std::fs::write(&path, s);
+    }
+    if seq % 32 == 0 {
+        prune_wire_dump_dir(dir, MAX_WIRE_DUMP_FILES);
     }
 }
 
@@ -199,6 +393,25 @@ pub(crate) fn push_system_coalesced(out: &mut Vec<Value>, text: &str) {
 /// - Model context layer receives only the concise success acknowledgement, preventing
 ///   diff-marker context degradation, token bloating, and prompt-cache invalidation.
 pub(crate) fn strip_tool_result_diff_for_model(text: &str) -> std::borrow::Cow<'_, str> {
+    // Partial edit results contain failure diagnostics before the presentation
+    // diff; only split on unambiguous git/unified file headers so diagnostic
+    // lines (like `---` or `@@ -` quotes) can never be truncated.
+    if text.starts_with("Partially applied:") {
+        let mut cut_idx = None;
+        for marker in ["\n--- a/", "\ndiff --git "] {
+            if let Some(idx) = text.find(marker) {
+                cut_idx = Some(cut_idx.map_or(idx, |cur: usize| cur.min(idx)));
+            }
+        }
+        if let Some(idx) = cut_idx {
+            let concise = text[..idx].trim_end();
+            if !concise.is_empty() {
+                return std::borrow::Cow::Owned(concise.to_string());
+            }
+        }
+        return std::borrow::Cow::Borrowed(text);
+    }
+
     // Locate the diff section FIRST. Success/failure is decided from the PREAMBLE
     // only: a created/edited file may legitimately contain `failed` / `error:` in
     // its own content (inside the diff), which must not be mistaken for a failed
@@ -237,51 +450,21 @@ pub(crate) fn strip_tool_result_diff_for_model(text: &str) -> std::borrow::Cow<'
     std::borrow::Cow::Borrowed(text)
 }
 
-/// Map an HTTP error status to a plain-language headline so the TUI shows the
-/// *cause*, not a bare `HTTP 401:` (which, when the server returns an empty
-/// body, carried no hint at all). Shared by every provider protocol
-/// (openai-compat, Responses, Anthropic/Claude, Gemini) so the wording stays consistent
-/// regardless of which wire format hit the error.
+/// Format an HTTP error status cleanly without rewriting or dropping the raw
+/// upstream detail. Shared by every provider protocol (openai-compat,
+/// Responses, Anthropic/Claude, Gemini) so CLI, TUI, and WebUI surface the exact
+/// status code and provider message.
 ///
-/// 401/402 get a headline, and for those the provider's raw `detail` is
-/// deliberately DROPPED — the headline already says it and this short form folds
-/// cleanly into the interrupted-turn summary (`✗ 已中断：账户余额不足（HTTP 402）`).
-/// 403 and other responses stay raw because JeikCode reuses that status for
-/// session-concurrency conflicts and their structured reason must survive. 429
-/// must keep the literal `HTTP 429: ` prefix the kernel rate-limit path
-/// (`rate_limit_server_message`) strips. Everything else keeps
-/// `HTTP {code}: {detail}` (the detail is the only signal there).
+/// 429 keeps the literal `HTTP 429: ` prefix required by the kernel rate-limit
+/// path (`rate_limit_server_message`), and 403 preserves structured reasons such
+/// as session-concurrency conflicts.
 pub(crate) fn friendly_http_error(code: u16, detail: &str) -> String {
-    let headline = match code {
-        401 => jeikcode_config::i18n::format_agent_status_unauthorized(),
-        402 => jeikcode_config::i18n::format_agent_status_insufficient_balance(),
-        502 | 503 => {
-            let base = jeikcode_config::i18n::format_agent_status_upstream_unavailable();
-            return if detail.trim().is_empty()
-                || detail.trim() == "Bad Gateway"
-                || detail.trim() == "Service Unavailable"
-            {
-                format!("{base} (HTTP {code})")
-            } else {
-                format!("{base} (HTTP {code}): {detail}")
-            };
-        }
-        504 => {
-            let base = jeikcode_config::i18n::format_agent_status_response_timeout();
-            return if detail.trim().is_empty() || detail.trim() == "Gateway Timeout" {
-                format!("{base} (HTTP {code})")
-            } else {
-                format!("{base} (HTTP {code}): {detail}")
-            };
-        }
-        _ => {
-            if code != 429 && detail.trim().is_empty() {
-                return format!("HTTP {code}");
-            }
-            return format!("HTTP {code}: {detail}");
-        }
-    };
-    format!("{headline} (HTTP {code})")
+    let trimmed = detail.trim();
+    if code != 429 && trimmed.is_empty() {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {trimmed}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +548,14 @@ fn provider_capability_store() -> &'static std::sync::Mutex<
     > = std::sync::OnceLock::new();
     STORE.get_or_init(|| {
         let mut map = std::collections::HashMap::new();
-        let path = crate::paths::config_dir().join("provider-capabilities.json");
+        let root_dir = crate::paths::config_dir();
+        let cache_path = root_dir.join("cache").join("provider-capabilities.json");
+        let legacy_path = root_dir.join("provider-capabilities.json");
+        let path = if cache_path.exists() {
+            cache_path
+        } else {
+            legacy_path
+        };
         if let Ok(raw) = std::fs::read(&path) {
             if let Ok(disk) =
                 serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&raw)
@@ -469,6 +659,9 @@ fn merge_missing_profile_fields(
     if dst.require_assistant_field.is_none() {
         dst.require_assistant_field = src.require_assistant_field;
     }
+    if dst.strict_unsupported.is_none() {
+        dst.strict_unsupported = src.strict_unsupported;
+    }
     if dst.source.is_none() {
         dst.source = src.source.clone();
     }
@@ -481,10 +674,14 @@ fn load_learned_reasoning_compat_profile(
     scope: &str,
 ) -> Option<reasoning_compat::ReasoningCompatProfile> {
     let guard = provider_capability_store().lock().ok()?;
-    let exact = guard.get(scope).cloned();
+    let now_ms = now_epoch_ms();
+    let fresh = |p: reasoning_compat::ReasoningCompatProfile| {
+        (!reasoning_compat::is_probe_profile_expired(&p, now_ms)).then_some(p)
+    };
+    let exact = guard.get(scope).cloned().and_then(fresh);
     let legacy_key = provider_capability_key(scope);
     let legacy = (legacy_key != scope)
-        .then(|| guard.get(&legacy_key).cloned())
+        .then(|| guard.get(&legacy_key).cloned().and_then(fresh))
         .flatten();
     match (exact, legacy) {
         (Some(mut profile), Some(legacy)) => {
@@ -534,7 +731,7 @@ pub(crate) fn load_reasoning_compat_profile(
 fn save_provider_capability_store(
     snapshot: &std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
 ) {
-    let dir = crate::paths::config_dir();
+    let dir = crate::paths::config_dir().join("cache");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -661,7 +858,20 @@ pub(crate) fn store_require_assistant_field_override(scope: &str) {
     });
 }
 
-/// 统一 resolved 历史回传策略：显式 config override > learned profile > 协议默认。
+pub(crate) fn load_strict_unsupported_override(scope: &str) -> bool {
+    load_reasoning_compat_profile(scope)
+        .and_then(|profile| profile.strict_unsupported)
+        .unwrap_or(false)
+}
+
+pub(crate) fn store_strict_unsupported_override(scope: &str) {
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.strict_unsupported = Some(true);
+        profile.touched_by_probe();
+    });
+}
+
+/// 统一 resolved 历史回传策略：显式 config override > 会话级排除 > 全局 learned profile > 协议默认。
 pub(crate) fn resolve_effective_history_policy(
     scope: &str,
     explicit: Option<ReasoningPolicy>,
@@ -671,6 +881,36 @@ pub(crate) fn resolve_effective_history_policy(
         return policy;
     }
     load_history_echo_override(scope).unwrap_or(default_policy)
+}
+
+/// 判断历史中是否混入了非 `target_scope` 来源（跨协议或跨模型）的未拒绝思考块。
+/// 未携带 `provider` 标记的历史旧字段（如早期快照或纯单模型测试夹具）不视为异源块，
+/// 避免把原生不支持回放的陌生模型误归类为外来污染。
+pub(crate) fn has_foreign_or_cross_model_reasoning(
+    messages: &[jeikcode_kernel::message::Message],
+    target_scope: &str,
+    legacy_same_provider: Option<&str>,
+) -> bool {
+    messages.iter().any(|m| {
+        if m.role != jeikcode_kernel::message::Role::Assistant {
+            return false;
+        }
+        let foreign_block = m.reasoning_blocks.iter().any(|b| {
+            !b.is_rejected_for(target_scope)
+                && b.provider.as_deref().is_some_and(|p| {
+                    p != target_scope && legacy_same_provider.is_none_or(|legacy| p != legacy)
+                })
+        });
+        if foreign_block {
+            return true;
+        }
+        let has_flat = m.reasoning.as_deref().is_some_and(|s| !s.is_empty());
+        has_flat
+            && !m.reasoning_rejected_for.iter().any(|s| s == target_scope)
+            && m.reasoning_provider.as_deref().is_some_and(|p| {
+                p != target_scope && legacy_same_provider.is_none_or(|legacy| p != legacy)
+            })
+    })
 }
 
 pub(crate) fn messages_have_reasoning_payload(
@@ -772,6 +1012,12 @@ pub struct SessionCompatProfile {
     pub chat_stream_usage_unsupported: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub chat_strict_unsupported: bool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_exclude: bool,
+    /// 会话级 `prompt_cache_retention` / `prompt_cache_options` 禁用位。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prompt_cache_ttl_unsupported: bool,
     /// 预留给新增厂商/定制适配器的通用扩展槽，按自定义键持久化任意兼容偏好。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_flags: BTreeMap<String, Value>,
@@ -839,13 +1085,49 @@ fn session_compat_file_path(dir: &std::path::Path, session_id: &str) -> std::pat
     dir.join(format!("{label}-{hash:016x}.json"))
 }
 
+#[cfg(all(feature = "session", feature = "codeintel"))]
+fn sqlite_session_compat_store() -> Option<crate::session::SqliteSessionStore> {
+    let home = crate::paths::config_dir();
+    if crate::session::active_storage_engine_mode(&home)
+        != crate::session::StorageEngineMode::Sqlite
+    {
+        return None;
+    }
+    crate::session::SqliteSessionStore::open_shared(&home.join("data")).ok()
+}
+
 fn ensure_session_loaded(cache: &mut SessionCompatCache, dir: &std::path::Path, sid: &str) {
     if cache.loaded_sessions.contains(sid) {
         return;
     }
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some(store) = sqlite_session_compat_store() {
+        if let Ok(Some(raw)) = store.load_session_doc(sid, "provider_compat") {
+            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, SessionCompatProfile>>(&raw)
+            {
+                if cache.profiles.len().saturating_add(map.len()) >= MAX_SESSION_COMPAT_ENTRIES {
+                    cache.profiles.clear();
+                    cache.loaded_sessions.clear();
+                }
+                for (scope, profile) in map {
+                    if !profile.is_empty() {
+                        cache.profiles.insert((sid.to_string(), scope), profile);
+                    }
+                }
+            }
+            cache.loaded_sessions.insert(sid.to_string());
+            return;
+        }
+    }
     let path = session_compat_file_path(dir, sid);
     if let Ok(raw) = std::fs::read(&path) {
         if let Ok(map) = serde_json::from_slice::<BTreeMap<String, SessionCompatProfile>>(&raw) {
+            #[cfg(all(feature = "session", feature = "codeintel"))]
+            if let Some(store) = sqlite_session_compat_store() {
+                if store.save_session_doc(sid, "provider_compat", &raw).is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
             if cache.profiles.len().saturating_add(map.len()) >= MAX_SESSION_COMPAT_ENTRIES {
                 cache.profiles.clear();
                 cache.loaded_sessions.clear();
@@ -867,6 +1149,28 @@ fn persist_session_entries(cache: &SessionCompatCache, dir: &std::path::Path, si
         .filter(|((s, _), profile)| s == sid && !profile.is_empty())
         .map(|((_, scope), profile)| (scope.clone(), profile.clone()))
         .collect();
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some(store) = sqlite_session_compat_store() {
+        if entries.is_empty() {
+            let _ = store.delete_session_doc(sid, "provider_compat");
+            let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&entries) {
+            if store
+                .save_session_doc(sid, "provider_compat", &bytes)
+                .is_ok()
+            {
+                let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
+                return;
+            }
+        }
+        tracing::warn!(
+            session_id = sid,
+            "failed to persist provider_compat to SQLite; skipping legacy flat file write"
+        );
+        return;
+    }
     if entries.is_empty() {
         let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
         return;
@@ -883,6 +1187,24 @@ fn persist_session_entries(cache: &SessionCompatCache, dir: &std::path::Path, si
         if tmp.write_all(&bytes).is_ok() && tmp.as_file_mut().sync_all().is_ok() {
             let _ = tmp.persist(&path);
         }
+    }
+}
+
+/// Remove cached and persisted per-session provider compatibility flags on session delete.
+pub fn delete_session_compat(session_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = session_compat_store().lock() {
+        guard.profiles.retain(|(s, _), _| s != sid);
+        guard.loaded_sessions.remove(sid);
+    }
+    let dir = session_compat_dir();
+    let _ = std::fs::remove_file(session_compat_file_path(&dir, sid));
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some(store) = sqlite_session_compat_store() {
+        let _ = store.delete_session_doc(sid, "provider_compat");
     }
 }
 
@@ -963,8 +1285,17 @@ pub fn update_session_compat(
     update_session_compat_in(&mut guard, &dir, sid, scope, f);
 }
 
-/// 幂等拼接协议端点路径，避免网关 `base_url` 已自带 `/chat/completions` 或 `/responses` 时重复拼接，
-/// 同时完整保留原 URL 的查询参数（例如 Azure `?api-version=...`）。
+fn is_host_root_url(clean_base: &str) -> bool {
+    let Some((_, rest)) = clean_base.split_once("://") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/')
+}
+
+/// 幂等拼接协议端点路径：
+/// - 已自带目标后缀（如 `/chat/completions`、`/responses`）时不再重复拼接；
+/// - 非自定义（`full_url = false`）且仅为无查询参数的主机根路径（如 `https://hk.junv.top`）时自动补齐 `/v1`；
+/// - 已带 `/v1`、`/v4`、`/v1beta` 等版本段或其他非根路径/查询参数时原样保留并仅追加目标后缀。
 pub(crate) fn append_endpoint_path_idempotent(base_url: &str, suffix: &str) -> String {
     let (path_raw, query_opt) = match base_url.trim().split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -981,6 +1312,8 @@ pub(crate) fn append_endpoint_path_idempotent(base_url: &str, suffix: &str) -> S
         .ends_with(&norm_suffix.to_ascii_lowercase())
     {
         clean_base.to_string()
+    } else if query_opt.is_none() && is_host_root_url(clean_base) {
+        format!("{clean_base}/v1{norm_suffix}")
     } else {
         format!("{clean_base}{norm_suffix}")
     };
@@ -1251,8 +1584,10 @@ pub(crate) fn extract_provider_error_code(text: &str) -> Option<String> {
 
 pub(crate) fn extract_provider_error_code_from_value(val: &Value) -> Option<String> {
     let v = unwrap_error_envelope(val);
-    v.get("error")
+    // 兼容 Responses API 的 `response.failed`（错误嵌在 `/response/error`），避免回退误读根节点的 `type: "response.failed"`。
+    v.pointer("/response/error")
         .and_then(extract_code_from_obj)
+        .or_else(|| v.get("error").and_then(extract_code_from_obj))
         .or_else(|| v.get("detail").and_then(extract_code_from_obj))
         .or_else(|| {
             v.get("errors")
@@ -1339,11 +1674,11 @@ pub(crate) fn build_stream_json_error(
     let embedded_status =
         extract_embedded_http_status(err_obj).or_else(|| extract_embedded_http_status(root));
 
-    if matches!(
-        embedded_status,
-        Some(s) if (400..500).contains(&s) && !matches!(s, 408 | 425 | 429)
-    ) {
-        return err;
+    if let Some(s) = embedded_status {
+        if (400..500).contains(&s) && !matches!(s, 408 | 425 | 429) {
+            err.http_status = Some(s);
+            return err;
+        }
     }
 
     let code_lower = err
@@ -1412,6 +1747,9 @@ pub(crate) fn build_stream_json_error(
     if msg_lower.contains("content_filter")
         || msg_lower.contains("safety filter")
         || msg_lower.contains("prohibited_content")
+        || msg_lower.contains("invalid_request_error")
+        || msg_lower.contains("(http 400,")
+        || msg_lower.contains("(http 400)")
         || msg_lower.contains("billing")
         || msg_lower.contains("余额不足")
         || msg_lower.contains("请充值")
@@ -1914,6 +2252,14 @@ mod wire_dump_tests {
             strip_tool_result_diff_for_model(created_with_failure_words),
             "Created src/x.rs (42 bytes, 2 lines)"
         );
+
+        // 6. Partial edit result: strip trailing presentation diff while keeping
+        //    the summary and [Failure k] diagnostics intact.
+        let partial_edit = "Partially applied: 9/10 hunks succeeded. The file WAS modified.\nApplied: edits[0, 1, 2, 4, 5, 6, 7, 8, 9]\nFailed: edits[3]\n\n[Failure 1] edits[3]:\nCould not find old_string in src/main.rs.\n--- separator inside diagnostic\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old\n+new";
+        assert_eq!(
+            strip_tool_result_diff_for_model(partial_edit),
+            "Partially applied: 9/10 hunks succeeded. The file WAS modified.\nApplied: edits[0, 1, 2, 4, 5, 6, 7, 8, 9]\nFailed: edits[3]\n\n[Failure 1] edits[3]:\nCould not find old_string in src/main.rs.\n--- separator inside diagnostic"
+        );
     }
 }
 
@@ -1950,6 +2296,32 @@ mod l1_shared_compat_tests {
             ),
             "https://api.example.com/v1/responses?api-version=preview"
         );
+        assert_eq!(
+            append_endpoint_path_idempotent("https://hk.junv.top", "/chat/completions"),
+            "https://hk.junv.top/v1/chat/completions"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent("https://hk.junv.top/", "/responses"),
+            "https://hk.junv.top/v1/responses"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://open.bigmodel.cn/api/paas/v4",
+                "/chat/completions"
+            ),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent("https://proxy.example.com/v1beta", "/responses"),
+            "https://proxy.example.com/v1beta/responses"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://hk.junv.top?api-version=2025-01-01",
+                "/chat/completions"
+            ),
+            "https://hk.junv.top/chat/completions?api-version=2025-01-01"
+        );
     }
 
     #[test]
@@ -1962,6 +2334,40 @@ mod l1_shared_compat_tests {
             build_provider_scope("chat", None, "https://API.Example.com/v1/", "gpt-5"),
             "chat:https://api.example.com/v1::gpt-5"
         );
+    }
+
+    #[test]
+    fn foreign_or_cross_model_reasoning_ignores_unattributed_legacy_and_catches_other_scopes() {
+        let mut legacy = Message::assistant("ok", vec![]);
+        legacy.reasoning = Some("legacy thought".into());
+        assert!(!has_foreign_or_cross_model_reasoning(
+            &[legacy],
+            "chat:a::m2",
+            None
+        ));
+
+        let mut foreign = Message::assistant("ok", vec![]);
+        foreign
+            .reasoning_blocks
+            .push(jeikcode_kernel::message::ReasoningBlock {
+                text: "other".into(),
+                opaque: None,
+                provider: Some("anthropic:a::claude".into()),
+                id: None,
+                raw_item: None,
+                rejected_for: Vec::new(),
+            });
+        assert!(has_foreign_or_cross_model_reasoning(
+            &[foreign.clone()],
+            "responses:b::gpt",
+            Some("openai-responses")
+        ));
+        foreign.mark_foreign_reasoning_rejected("responses:b::gpt");
+        assert!(!has_foreign_or_cross_model_reasoning(
+            &[foreign],
+            "responses:b::gpt",
+            Some("openai-responses")
+        ));
     }
 
     #[test]
@@ -2286,6 +2692,65 @@ mod l1_shared_compat_tests {
         );
         assert!(!err_bill.resumable);
         assert_eq!(err_bill.http_status, None);
+
+        // 5. Responses `response.failed` 嵌套 `/response/error`（无 `code`，仅 `type: "invalid_request_error"`）
+        // 必须提取出 `invalid_request_error` 而非根节点 `type: "response.failed"`，并归类为 Schema 抑制。
+        let resp_failed_schema = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "The provider rejected this request."
+                }
+            }
+        });
+        let extracted_code = extract_provider_error_code_from_value(&resp_failed_schema);
+        assert_eq!(extracted_code.as_deref(), Some("invalid_request_error"));
+        let err_rf = build_stream_json_error(
+            &resp_failed_schema,
+            "The provider rejected this request.".into(),
+            extracted_code,
+        );
+        assert!(!err_rf.resumable);
+        assert!(!err_rf.retryable);
+        assert_eq!(
+            err_rf.classify_compaction_suppression(),
+            Some(jeikcode_kernel::stream::CompactionSuppressionTier::Schema)
+        );
+
+        // 6. 内嵌数字状态码 400 回填 `http_status = Some(400)`，网关包装 `code: "upstream_error"`
+        // 且消息包含 `(HTTP 400, invalid_request_error)` 时同样保持终态并归类为 Schema。
+        let embedded_400 = json!({
+            "error": { "status": 400, "message": "bad request" }
+        });
+        let err_e400 = build_stream_json_error(&embedded_400, "bad request".into(), None);
+        assert_eq!(err_e400.http_status, Some(400));
+        assert!(!err_e400.resumable);
+        assert_eq!(
+            err_e400.classify_compaction_suppression(),
+            Some(jeikcode_kernel::stream::CompactionSuppressionTier::Schema)
+        );
+
+        let wrapped_400 = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "upstream_error",
+                    "message": "command: The provider rejected this request. (HTTP 400, invalid_request_error)"
+                }
+            }
+        });
+        let err_w400 = build_stream_json_error(
+            &wrapped_400,
+            "command: The provider rejected this request. (HTTP 400, invalid_request_error)".into(),
+            Some("upstream_error".into()),
+        );
+        assert!(!err_w400.resumable);
+        assert!(!err_w400.retryable);
+        assert_eq!(
+            err_w400.classify_compaction_suppression(),
+            Some(jeikcode_kernel::stream::CompactionSuppressionTier::Schema)
+        );
     }
 }
 

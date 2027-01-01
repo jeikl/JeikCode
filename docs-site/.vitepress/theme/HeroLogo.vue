@@ -18,7 +18,7 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
       <span class="showcase-title">JeikCode Desktop · CodeExplore</span>
     </div>
     <div class="showcase-frame">
-      <img src="/images/product/desktop-workspace.png" :alt="m.desktopShotTitle" loading="eager" />
+      <img src="/images/product/desktop-workspace.png?v=2" :alt="m.desktopShotTitle" loading="eager" />
     </div>
   </figure>
 </template>

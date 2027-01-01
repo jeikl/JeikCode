@@ -105,3 +105,15 @@ test('normalizeProviderType and toPresetProviderId accept case-insensitive and l
   assert.equal(normalizeProviderType('deepseek'), 'deepseek');
   assert.equal(toPresetProviderId('deepseek'), 'deepseek');
 });
+
+test('protocolTag assigns distinct tones to all four standard protocols', () => {
+  const tones = new Set([
+    protocolTag('chat-completions')?.tone,
+    protocolTag('responses')?.tone,
+    protocolTag('anthropic')?.tone,
+    protocolTag('gemini')?.tone,
+  ]);
+  assert.equal(tones.size, 4);
+  assert.equal(protocolTag('chat-completions')?.tone, 'green');
+  assert.equal(protocolTag('responses')?.tone, 'green-deep');
+});

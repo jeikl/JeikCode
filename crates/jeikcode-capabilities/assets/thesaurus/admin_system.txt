@@ -11,6 +11,7 @@
 菜单, 导航栏, 侧边栏 = menu, navigation, navbar, sidebar, route_menu
 数据权限 = data_permission, data_scope, row_security
 鉴权, 授权 = authorize, check_permission, access_control, guard, rbac
+注册, 开户 = register, signup, sign_up, enroll
 
 流程, 审批流, 工作流 = workflow, bpm, flow, approval_flow, state_machine
 审批, 审核, 通过 = approve, approval, pass, confirm, verify

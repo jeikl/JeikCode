@@ -38,6 +38,103 @@ pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REWIND_TRANSACTION_BYTES: usize = MAX_SNAPSHOT_BYTES + MAX_META_BYTES;
 const MAX_TELEMETRY_BYTES: usize = 256 * 1024;
 const INFLIGHT_SNAPSHOT_VERSION: u32 = 1;
+#[cfg(feature = "codeintel")]
+const INFLIGHT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(feature = "codeintel")]
+const INFLIGHT_CACHE_MAX_ENTRIES: usize = 1024;
+#[cfg(feature = "codeintel")]
+const INFLIGHT_SNAPSHOT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(feature = "codeintel")]
+const INFLIGHT_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 2;
+#[cfg(feature = "codeintel")]
+const INFLIGHT_SNAPSHOT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(feature = "codeintel")]
+struct CachedInflightSnapshot {
+    stamp: (u64, u64),
+    checkpoint: InflightSnapshot,
+    cached_at: std::time::Instant,
+}
+
+#[cfg(feature = "codeintel")]
+fn inflight_cache_epoch() -> &'static AtomicU64 {
+    static EPOCH: OnceLock<AtomicU64> = OnceLock::new();
+    EPOCH.get_or_init(|| AtomicU64::new(0))
+}
+
+#[cfg(feature = "codeintel")]
+fn inflight_validity_cache(
+) -> &'static Mutex<HashMap<(PathBuf, String), (bool, std::time::Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), (bool, std::time::Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "codeintel")]
+fn inflight_snapshot_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedInflightSnapshot>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedInflightSnapshot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "codeintel")]
+pub(crate) fn invalidate_inflight_cache_for_session(session_id: &str) {
+    inflight_cache_epoch().fetch_add(1, Ordering::Release);
+    let mut cache = inflight_validity_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(_, sid), _| sid != session_id);
+    drop(cache);
+    let mut snap_cache = inflight_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    snap_cache.retain(|(_, sid), v| {
+        sid != session_id && now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL
+    });
+}
+
+#[cfg(feature = "codeintel")]
+fn set_inflight_cache_entry(root: &Path, session_id: &str, valid: bool) {
+    inflight_cache_epoch().fetch_add(1, Ordering::Release);
+    let mut cache = inflight_validity_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= INFLIGHT_CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        (root.to_path_buf(), session_id.to_string()),
+        (valid, std::time::Instant::now()),
+    );
+    drop(cache);
+    let mut snap_cache = inflight_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    snap_cache.retain(|(r, sid), v| {
+        !(r == root && sid == session_id)
+            && now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL
+    });
+}
+
+#[cfg(feature = "codeintel")]
+fn invalidate_inflight_cache_entry(root: &Path, session_id: &str) {
+    inflight_cache_epoch().fetch_add(1, Ordering::Release);
+    let mut cache = inflight_validity_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.remove(&(root.to_path_buf(), session_id.to_string()));
+    drop(cache);
+    let mut snap_cache = inflight_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    snap_cache.retain(|(r, sid), v| {
+        !(r == root && sid == session_id)
+            && now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL
+    });
+}
 pub const MAX_LEGACY_SESSION_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSONL_BYTES: usize = 512 * 1024 * 1024;
@@ -773,6 +870,10 @@ pub struct ContextBreakdownStats {
     #[serde(default)]
     pub user_prompt: usize,
     #[serde(default)]
+    pub skills_prompt: usize,
+    #[serde(default)]
+    pub mcp_prompt: usize,
+    #[serde(default)]
     pub tool_defs: usize,
     #[serde(default)]
     pub user_request: usize,
@@ -1256,6 +1357,32 @@ impl MetaReadPause {
     }
 }
 
+#[cfg(feature = "codeintel")]
+fn sqlite_summary_from_meta(
+    meta: &SessionMeta,
+    project_bucket: &str,
+    shard_id: usize,
+) -> super::sqlite_repo::SqliteSessionSummary {
+    let created = meta.created_at.max(0) as u64;
+    let updated = meta.updated_at.max(0) as u64;
+    super::sqlite_repo::SqliteSessionSummary {
+        id: meta.id.clone(),
+        shard_id,
+        project_bucket: project_bucket.to_string(),
+        working_dir: meta.working_dir.clone(),
+        name: meta.name.clone(),
+        origin: format!("{:?}", meta.origin).to_ascii_lowercase(),
+        parent_id: meta.parent_session_id.clone(),
+        turn_count: u64::from(meta.turn_count).max(meta.turn_stats.len() as u64),
+        message_count: u64::from(meta.message_count),
+        has_error: false,
+        generation: 1,
+        created_at_ms: created,
+        last_sent_at_ms: updated.max(created),
+        updated_at_ms: updated.max(created),
+    }
+}
+
 impl SessionManager {
     pub fn sessions_root() -> PathBuf {
         super::config_dir().join("sessions")
@@ -1334,6 +1461,16 @@ impl SessionManager {
     }
 
     pub fn read_telemetry(&self, id: &str) -> SessionResult<Option<SessionTelemetry>> {
+        validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
+            if let Some(telemetry) = db.read_session_telemetry(id) {
+                return Ok(Some(telemetry));
+            }
+            if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+                return Ok(None);
+            }
+        }
         let path = self.telemetry_path(id)?;
         read_json_optional_bounded(&path, "session telemetry", MAX_TELEMETRY_BYTES)
     }
@@ -1352,6 +1489,27 @@ impl SessionManager {
             telemetry.updated_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
             let bytes =
                 serialize_pretty_bounded(&telemetry, "session telemetry", MAX_TELEMETRY_BYTES)?;
+            #[cfg(feature = "codeintel")]
+            {
+                if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
+                    if let Ok(payload_json) = String::from_utf8(bytes.clone()) {
+                        db.upsert_session_telemetry(
+                            id,
+                            payload_json,
+                            telemetry.rev,
+                            telemetry.updated_at_ms,
+                        );
+                        db.flush();
+                        return Ok(telemetry);
+                    }
+                } else if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+                    tracing::warn!(
+                        session_id = id,
+                        "failed to open telemetry.db in sqlite mode; skipping legacy telemetry sidecar write"
+                    );
+                    return Ok(telemetry);
+                }
+            }
             atomic_write(&self.telemetry_path(id)?, &bytes)?;
             Ok(telemetry)
         })
@@ -1367,6 +1525,34 @@ impl SessionManager {
 
     /// 会话唯一待办。完成并 stop 之后文件删掉，下次读取为空。
     pub fn persist_todo_board(&self, id: &str) -> SessionResult<()> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            if crate::tools::todo_session_is_closed(id) {
+                return store
+                    .delete_session_doc(id, "todo")
+                    .map_err(|e| io_at(&data_dir, e));
+            }
+            return match crate::tools::read_todo_board(id) {
+                Some(board)
+                    if !board.items.is_empty()
+                        && !crate::tools::list_fully_completed(&board.items) =>
+                {
+                    let bytes =
+                        serde_json::to_vec(&board).map_err(|error| SessionStoreError::Corrupt {
+                            kind: "todo board",
+                            message: error.to_string(),
+                        })?;
+                    store
+                        .save_session_doc(id, "todo", &bytes)
+                        .map_err(|e| io_at(&data_dir, e))
+                }
+                _ => store
+                    .delete_session_doc(id, "todo")
+                    .map_err(|e| io_at(&data_dir, e)),
+            };
+        }
         let path = self.todo_board_path(id)?;
         if crate::tools::todo_session_is_closed(id) {
             if path.exists() {
@@ -1404,6 +1590,36 @@ impl SessionManager {
         messages: Option<&[jeikcode_kernel::message::Message]>,
     ) {
         if crate::tools::todo_session_is_closed(id) || crate::tools::read_todo_board(id).is_some() {
+            return;
+        }
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) else {
+                return;
+            };
+            let Ok(Some(bytes)) = store.load_session_doc(id, "todo") else {
+                return;
+            };
+            if let Ok(board) = serde_json::from_slice::<crate::tools::TodoBoard>(&bytes) {
+                if board.items.is_empty() || crate::tools::list_fully_completed(&board.items) {
+                    let _ = store.delete_session_doc(id, "todo");
+                    crate::tools::clear_todo_board(id);
+                    return;
+                }
+                if let Some(msgs) = messages {
+                    let had_todo_calls = msgs.iter().any(|m| {
+                        m.tool_calls
+                            .iter()
+                            .any(|c| crate::tools::is_todo_tool_name(&c.name))
+                    });
+                    if had_todo_calls && crate::tools::derive_current_todos(msgs).is_empty() {
+                        let _ = store.delete_session_doc(id, "todo");
+                        crate::tools::clear_todo_board(id);
+                        return;
+                    }
+                }
+                crate::tools::restore_todo_board(id, board);
+            }
             return;
         }
         let Ok(path) = self.todo_board_path(id) else {
@@ -1463,9 +1679,30 @@ impl SessionManager {
         self.path_for(id, "meta")
     }
     fn meta_lock_path(&self, id: &str) -> SessionResult<PathBuf> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            validate_session_id(id)?;
+            return Ok(super::sqlite_engine::sqlite_lock_path(
+                &data_dir,
+                &bucket,
+                id,
+                "meta.lock",
+            ));
+        }
         self.path_for(id, "meta.lock")
     }
     fn lease_path(&self, id: &str) -> SessionResult<PathBuf> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            validate_session_id(id)?;
+            return Ok(super::sqlite_engine::sqlite_lock_path(
+                &data_dir, &bucket, id, "lease",
+            ));
+        }
         self.path_for(id, "lease")
     }
     /// The append-only transcript path the [`TranscriptHook`](super::TranscriptHook)
@@ -1494,6 +1731,40 @@ impl SessionManager {
         id: &str,
     ) -> SessionResult<BTreeMap<String, SessionRequestOverride>> {
         let path = self.session_request_path(id)?;
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            match store
+                .load_session_doc(id, "request")
+                .map_err(|e| io_at(&data_dir, e))?
+            {
+                Some(bytes) => {
+                    ensure_size(
+                        "session request params",
+                        bytes.len(),
+                        super::request_params::MAX_SESSION_REQUEST_BYTES,
+                    )?;
+                    bytes
+                }
+                None => return Ok(BTreeMap::new()),
+            }
+        } else {
+            match read_regular_file_bounded(
+                &path,
+                "session request params",
+                super::request_params::MAX_SESSION_REQUEST_BYTES,
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(BTreeMap::new());
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes = match read_regular_file_bounded(
             &path,
             "session request params",
@@ -1600,6 +1871,17 @@ impl SessionManager {
             }
             let path = self.session_request_path(id)?;
             if params.is_empty() {
+                #[cfg(feature = "codeintel")]
+                if let Some((data_dir, _)) =
+                    super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+                {
+                    let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                        .map_err(|e| io_at(&data_dir, e))?;
+                    store
+                        .delete_session_doc(id, "request")
+                        .map_err(|e| io_at(&data_dir, e))?;
+                    return Ok(result);
+                }
                 match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1617,6 +1899,16 @@ impl SessionManager {
                 "session request params",
                 super::request_params::MAX_SESSION_REQUEST_BYTES,
             )?;
+            #[cfg(feature = "codeintel")]
+            if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_session_doc(id, "request", &bytes)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                return Ok(result);
+            }
             atomic_write(&path, &bytes)?;
             Ok(result)
         })
@@ -1628,6 +1920,32 @@ impl SessionManager {
     /// and only the exact `<id>.request.json` filename is inspected per bucket.
     pub fn find_session_request_dir(sessions_root: &Path, id: &str) -> Option<PathBuf> {
         validate_session_id(id).ok()?;
+        #[cfg(feature = "codeintel")]
+        if let Some(data_dir) =
+            super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root)
+        {
+            #[derive(serde::Deserialize)]
+            struct RequestLocation {
+                #[serde(default)]
+                working_dir: String,
+            }
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            if let Ok(Some(bytes)) = store.load_session_doc(id, "request") {
+                if let Ok(location) = serde_json::from_slice::<RequestLocation>(&bytes) {
+                    if !location.working_dir.trim().is_empty() {
+                        return Some(PathBuf::from(location.working_dir));
+                    }
+                }
+            }
+            if let Ok(Some(meta_json)) = store.load_raw_meta_json(id) {
+                if let Ok(location) = serde_json::from_str::<RequestLocation>(&meta_json) {
+                    if !location.working_dir.trim().is_empty() {
+                        return Some(PathBuf::from(location.working_dir));
+                    }
+                }
+            }
+            return None;
+        }
         let buckets = fs::read_dir(sessions_root).ok()?;
         for bucket in buckets.flatten() {
             let Ok(file_type) = bucket.file_type() else {
@@ -1678,6 +1996,33 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<super::rewind::RewindLedger> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, "rewind")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(super::rewind::RewindLedger {
+                    version: super::rewind::LEDGER_VERSION,
+                    points: Vec::new(),
+                });
+            };
+            ensure_size("rewind ledger", bytes.len(), MAX_META_BYTES)?;
+            let ledger: super::rewind::RewindLedger =
+                serde_json::from_slice(&bytes).map_err(|source| SessionStoreError::Corrupt {
+                    kind: "rewind ledger",
+                    message: source.to_string(),
+                })?;
+            ledger
+                .validate()
+                .map_err(|message| SessionStoreError::Corrupt {
+                    kind: "rewind ledger",
+                    message,
+                })?;
+            return Ok(ledger);
+        }
         let path = self.rewind_path(id)?;
         match read_regular_file_bounded(&path, "rewind ledger", MAX_META_BYTES) {
             Ok(bytes) => {
@@ -1714,6 +2059,14 @@ impl SessionManager {
         ledger: &super::rewind::RewindLedger,
     ) -> SessionResult<()> {
         let bytes = serialize_bounded(ledger, "rewind ledger", MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, "rewind", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         atomic_write(&self.rewind_path(id)?, &bytes)
     }
 
@@ -1730,6 +2083,34 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Option<super::rewind::RewindTransactionJournal>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, "rewind_txn")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            ensure_size(
+                "rewind transaction",
+                bytes.len(),
+                MAX_REWIND_TRANSACTION_BYTES,
+            )?;
+            let journal: super::rewind::RewindTransactionJournal =
+                serde_json::from_slice(&bytes).map_err(|source| SessionStoreError::Corrupt {
+                    kind: "rewind transaction",
+                    message: source.to_string(),
+                })?;
+            journal
+                .validate()
+                .map_err(|message| SessionStoreError::Corrupt {
+                    kind: "rewind transaction",
+                    message,
+                })?;
+            return Ok(Some(journal));
+        }
         let path = self.rewind_transaction_path(id)?;
         match read_regular_file_bounded(&path, "rewind transaction", MAX_REWIND_TRANSACTION_BYTES) {
             Ok(bytes) => {
@@ -1771,6 +2152,14 @@ impl SessionManager {
                 message,
             })?;
         let bytes = serialize_bounded(journal, "rewind transaction", MAX_REWIND_TRANSACTION_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(lease.id(), "rewind_txn", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         atomic_write(&self.rewind_transaction_path(lease.id())?, &bytes)
     }
 
@@ -1779,6 +2168,14 @@ impl SessionManager {
         lease: &SessionLease,
     ) -> SessionResult<()> {
         self.validate_active_lease(lease)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .delete_session_doc(lease.id(), "rewind_txn")
+                .map_err(|e| io_at(&data_dir, e));
+        }
         let path = self.rewind_transaction_path(lease.id())?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -1806,12 +2203,35 @@ impl SessionManager {
         replay_safe: bool,
     ) -> SessionResult<()> {
         validate_snapshot(snap)?;
+        let mut stored_snap = snap.clone();
+        #[cfg(feature = "codeintel")]
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+            let dehydrated = blobs.dehydrate_messages_images(&stored_snap.messages);
+            if let std::borrow::Cow::Owned(msgs) = dehydrated {
+                stored_snap.messages = msgs;
+            }
+            blobs.record_image_refs_from_messages("session", id, &stored_snap.messages);
+        }
         let checkpoint = InflightSnapshot {
             version: INFLIGHT_SNAPSHOT_VERSION,
             replay_safe,
-            snapshot: snap.clone(),
+            snapshot: stored_snap,
         };
         let bytes = serialize_bounded(&checkpoint, "inflight snapshot", MAX_SNAPSHOT_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let res = store
+                .save_session_doc(id, "snapshot_inflight", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+            if res.is_ok() {
+                set_inflight_cache_entry(&self.root, id, true);
+            } else {
+                invalidate_inflight_cache_entry(&self.root, id);
+            }
+            return res;
+        }
         // No meta lock — the inflight file is independent of the canonical
         // snapshot/meta/presentation aggregate. Catalog readers may use only its
         // validated existence as a visibility signal; its contents never replace
@@ -1834,31 +2254,122 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Option<InflightSnapshot>> {
-        let path = self.inflight_path(id)?;
-        match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
-            Ok(bytes) => {
-                let checkpoint: InflightSnapshot = deserialize(&bytes, "inflight snapshot")?;
-                if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
-                    return Err(SessionStoreError::Corrupt {
-                        kind: "inflight snapshot",
-                        message: format!(
-                            "unsupported version {} (expected {})",
-                            checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
-                        ),
-                    });
+        #[cfg(feature = "codeintel")]
+        let (sqlite_stamp, sqlite_epoch, bytes_opt) = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(stamp) = store
+                .stat_session_doc(id, "snapshot_inflight")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            let key = (self.root.clone(), id.to_string());
+            {
+                let now = std::time::Instant::now();
+                let mut cache = inflight_snapshot_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.retain(|_, v| now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL);
+                if let Some(entry) = cache.get(&key) {
+                    if entry.stamp == stamp {
+                        let cloned = entry.checkpoint.clone();
+                        drop(cache);
+                        super::perf_trace::record_op("inflight_cache:hit", Some(id), 0, 0.0);
+                        return Ok(Some(cloned));
+                    }
                 }
-                validate_snapshot(&checkpoint.snapshot)?;
-                Ok(Some(checkpoint))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+            let epoch = inflight_cache_epoch().load(Ordering::Acquire);
+            let bytes = store
+                .load_session_doc(id, "snapshot_inflight")
+                .map_err(|e| io_at(&data_dir, e))?;
+            (Some(stamp), epoch, bytes)
+        } else {
+            let path = self.inflight_path(id)?;
+            let bytes =
+                match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+            (None, 0, bytes)
+        };
+        #[cfg(not(feature = "codeintel"))]
+        let bytes_opt = {
+            let path = self.inflight_path(id)?;
+            match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let Some(bytes) = bytes_opt else {
+            return Ok(None);
+        };
+        ensure_size("inflight snapshot", bytes.len(), MAX_SNAPSHOT_BYTES)?;
+        let mut checkpoint: InflightSnapshot = deserialize(&bytes, "inflight snapshot")?;
+        if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
+            return Err(SessionStoreError::Corrupt {
+                kind: "inflight snapshot",
+                message: format!(
+                    "unsupported version {} (expected {})",
+                    checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
+                ),
+            });
         }
+        #[cfg(feature = "codeintel")]
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+            blobs.hydrate_messages_images(&mut checkpoint.snapshot.messages);
+        }
+        validate_snapshot(&checkpoint.snapshot)?;
+        #[cfg(feature = "codeintel")]
+        if let Some(stamp) = sqlite_stamp {
+            if bytes.len() <= INFLIGHT_SNAPSHOT_CACHE_MAX_BYTES
+                && inflight_cache_epoch().load(Ordering::Acquire) == sqlite_epoch
+            {
+                let key = (self.root.clone(), id.to_string());
+                let now = std::time::Instant::now();
+                let mut cache = inflight_snapshot_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.retain(|_, v| now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL);
+                if cache.len() >= INFLIGHT_SNAPSHOT_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(
+                    key,
+                    CachedInflightSnapshot {
+                        stamp,
+                        checkpoint: checkpoint.clone(),
+                        cached_at: now,
+                    },
+                );
+            }
+        }
+        Ok(Some(checkpoint))
     }
 
     /// Remove the inflight snapshot file. Called on a clean `turn_complete` so
     /// the next resume doesn't see a stale inflight from a turn that finished
     /// normally. Best-effort: a missing file is not an error.
     pub fn clear_inflight_snapshot(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "snapshot_inflight");
+            }
+            invalidate_inflight_cache_entry(&self.root, id);
+            return;
+        }
         if let Ok(path) = self.inflight_path(id) {
             let _ = fs::remove_file(path);
         }
@@ -1868,16 +2379,99 @@ impl SessionManager {
         self.path_for(id, "pending_permission.json")
     }
 
+    pub fn save_session_doc_json(
+        &self,
+        id: &str,
+        doc_kind: &'static str,
+        value: &serde_json::Value,
+    ) -> SessionResult<()> {
+        let bytes = serialize_bounded(value, doc_kind, MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, doc_kind, &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
+        atomic_write(&self.path_for(id, &format!("{doc_kind}.json"))?, &bytes)
+    }
+
+    pub fn load_session_doc_json(
+        &self,
+        id: &str,
+        doc_kind: &'static str,
+    ) -> SessionResult<Option<serde_json::Value>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, doc_kind)
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            ensure_size(doc_kind, bytes.len(), MAX_META_BYTES)?;
+            return Ok(Some(deserialize(&bytes, doc_kind)?));
+        }
+        let path = self.path_for(id, &format!("{doc_kind}.json"))?;
+        match read_regular_file_bounded(&path, doc_kind, MAX_META_BYTES) {
+            Ok(bytes) => Ok(Some(deserialize(&bytes, doc_kind)?)),
+            Err(SessionStoreError::Io { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn clear_session_doc_json(&self, id: &str, doc_kind: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, doc_kind);
+            }
+            return;
+        }
+        if let Ok(path) = self.path_for(id, &format!("{doc_kind}.json")) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     pub fn save_pending_permission(
         &self,
         id: &str,
         pending: &PendingPermission,
     ) -> SessionResult<()> {
         let bytes = serialize_bounded(pending, "pending permission", MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, "pending_permission", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         atomic_write(&self.pending_permission_path(id)?, &bytes)
     }
 
     pub fn load_pending_permission(&self, id: &str) -> SessionResult<Option<PendingPermission>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, "pending_permission")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            ensure_size("pending permission", bytes.len(), MAX_META_BYTES)?;
+            let pending: PendingPermission = deserialize(&bytes, "pending permission")?;
+            return Ok(Some(pending));
+        }
         let path = self.pending_permission_path(id)?;
         match read_regular_file_bounded(&path, "pending permission", MAX_META_BYTES) {
             Ok(bytes) => {
@@ -1894,6 +2488,13 @@ impl SessionManager {
     }
 
     pub fn clear_pending_permission(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "pending_permission");
+            }
+            return;
+        }
         if let Ok(path) = self.pending_permission_path(id) {
             let _ = fs::remove_file(path);
         }
@@ -1922,7 +2523,24 @@ impl SessionManager {
         };
         if checkpoint.replay_safe {
             checkpoint.replay_safe = false;
+            #[cfg(feature = "codeintel")]
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+                let dehydrated = blobs.dehydrate_messages_images(&checkpoint.snapshot.messages);
+                if let std::borrow::Cow::Owned(msgs) = dehydrated {
+                    checkpoint.snapshot.messages = msgs;
+                }
+                blobs.record_image_refs_from_messages("session", id, &checkpoint.snapshot.messages);
+            }
             let bytes = serialize_bounded(&checkpoint, "inflight snapshot", MAX_SNAPSHOT_BYTES)?;
+            #[cfg(feature = "codeintel")]
+            if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                return store
+                    .save_session_doc(id, "snapshot_inflight", &bytes)
+                    .map_err(|e| io_at(&data_dir, e));
+            }
             atomic_write(&self.inflight_path(id)?, &bytes)?;
         }
         Ok(())
@@ -1935,6 +2553,56 @@ impl SessionManager {
     /// remains useful evidence that a zero-count session has accepted work even
     /// though automatic replay may be disabled.
     pub fn has_valid_inflight_snapshot(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+            let key = (self.root.clone(), id.to_string());
+            let now = std::time::Instant::now();
+            if let Some(&(valid, cached_at)) = inflight_validity_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&key)
+            {
+                if now.duration_since(cached_at) < INFLIGHT_CACHE_TTL {
+                    return valid;
+                }
+            }
+            let epoch = inflight_cache_epoch().load(std::sync::atomic::Ordering::Acquire);
+            let indexed = super::sqlite_engine::sqlite_context_for_bucket(&self.root).and_then(
+                |(data_dir, _)| {
+                    super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                        .ok()
+                        .and_then(|store| {
+                            store
+                                .has_inflight_snapshot_indexed(id)
+                                .ok()
+                                .map(|present| (store, present))
+                        })
+                },
+            );
+            let valid = match indexed {
+                Some((_, false)) => false,
+                Some((store, true)) => match self.load_inflight_snapshot(id) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => {
+                        // Self-heal stale index entries left by rare concurrent backfill/delete races.
+                        let _ = store.set_inflight_snapshot_marker(id, false);
+                        false
+                    }
+                    Err(_) => false,
+                },
+                None => matches!(self.load_inflight_snapshot(id), Ok(Some(_))),
+            };
+            if inflight_cache_epoch().load(std::sync::atomic::Ordering::Acquire) == epoch {
+                let mut cache = inflight_validity_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.len() >= INFLIGHT_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(key, (valid, std::time::Instant::now()));
+            }
+            return valid;
+        }
         matches!(self.load_inflight_snapshot(id), Ok(Some(_)))
     }
 
@@ -1974,6 +2642,16 @@ impl SessionManager {
     /// Test-only raw existence check used by cleanup/failure-path assertions.
     #[cfg(test)]
     pub(crate) fn has_inflight_snapshot(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                return store
+                    .stat_session_doc(id, "snapshot_inflight")
+                    .ok()
+                    .flatten()
+                    .is_some();
+            }
+        }
         self.inflight_path(id).map(|p| p.exists()).unwrap_or(false)
     }
 
@@ -2070,8 +2748,10 @@ impl SessionManager {
     /// immediately as [`SessionStoreError::SessionInUse`]; this never waits.
     pub fn acquire_lease(&self, id: &str) -> SessionResult<SessionLease> {
         validate_session_id(id)?;
-        fs::create_dir_all(&self.root).map_err(|error| io_at(&self.root, error))?;
         let path = self.lease_path(id)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| io_at(parent, error))?;
+        }
         reject_existing_non_regular(&path)?;
         let file = open_lock_file(&path)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
@@ -2108,6 +2788,42 @@ impl SessionManager {
     /// Persist the working-set snapshot (atomic). Overwrites every turn.
     pub fn save_snapshot(&self, id: &str, snap: &SessionSnapshot) -> SessionResult<()> {
         validate_snapshot(snap)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            return self.with_meta_lock(id, || {
+                self.ensure_native_writable(id, "save snapshot")?;
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_context_snapshot(id, snap)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                self.persist_todo_board(id)
+            });
+        }
+        #[cfg(feature = "codeintel")]
+        let bytes = {
+            let mut owned_snap = None;
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+                if let std::borrow::Cow::Owned(msgs) =
+                    blobs.dehydrate_messages_images(&snap.messages)
+                {
+                    let mut cloned = snap.clone();
+                    cloned.messages = msgs;
+                    owned_snap = Some(cloned);
+                }
+                let slice = owned_snap
+                    .as_ref()
+                    .map(|s| s.messages.as_slice())
+                    .unwrap_or(&snap.messages);
+                blobs.record_image_refs_from_messages("session", id, slice);
+            }
+            serialize_bounded(
+                owned_snap.as_ref().unwrap_or(snap),
+                "snapshot",
+                MAX_SNAPSHOT_BYTES,
+            )?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes = serialize_bounded(snap, "snapshot", MAX_SNAPSHOT_BYTES)?;
         self.with_meta_lock(id, || {
             self.ensure_native_writable(id, "save snapshot")?;
@@ -2117,9 +2833,27 @@ impl SessionManager {
     }
 
     pub fn load_snapshot(&self, id: &str) -> SessionResult<SessionSnapshot> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let snapshot = store
+                .load_context_snapshot(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self.snapshot_path(id).unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            validate_snapshot(&snapshot)?;
+            self.restore_todo_board_with_messages(id, Some(&snapshot.messages));
+            return Ok(snapshot);
+        }
         let bytes =
             read_regular_file_bounded(&self.snapshot_path(id)?, "snapshot", MAX_SNAPSHOT_BYTES)?;
-        let snapshot: SessionSnapshot = deserialize(&bytes, "snapshot")?;
+        let mut snapshot: SessionSnapshot = deserialize(&bytes, "snapshot")?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+            blobs.hydrate_messages_images(&mut snapshot.messages);
+        }
         validate_snapshot(&snapshot)?;
         self.restore_todo_board_with_messages(id, Some(&snapshot.messages));
         Ok(snapshot)
@@ -2153,6 +2887,31 @@ impl SessionManager {
     fn write_meta_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
         validate_meta(meta)?;
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let json = std::str::from_utf8(&bytes).map_err(|e| SessionStoreError::Corrupt {
+                kind: "session meta",
+                message: e.to_string(),
+            })?;
+            let shard_id = store.engine().shard_idx(&meta.id);
+            let summary = sqlite_summary_from_meta(meta, &bucket, shard_id);
+            store
+                .upsert_raw_meta_json(
+                    &summary,
+                    json,
+                    meta.protocol_key.as_deref(),
+                    meta.parent_call_id.as_deref(),
+                    meta.preferred_model.as_deref(),
+                    meta.approval_mode.as_deref(),
+                )
+                .map_err(|e| io_at(&data_dir, e))?;
+            invalidate_catalog_cache_for_bucket(&self.root);
+            return Ok(());
+        }
         atomic_write(&self.meta_path(&meta.id)?, &bytes)?;
         invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
@@ -2216,6 +2975,18 @@ impl SessionManager {
     }
 
     fn display_lock_path(&self, id: &str) -> SessionResult<PathBuf> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            validate_session_id(id)?;
+            return Ok(super::sqlite_engine::sqlite_lock_path(
+                &data_dir,
+                &bucket,
+                id,
+                "display.lock",
+            ));
+        }
         self.path_for(id, "display.lock")
     }
 
@@ -2228,8 +2999,10 @@ impl SessionManager {
         operation: impl FnOnce() -> SessionResult<T>,
     ) -> SessionResult<T> {
         validate_session_id(id)?;
-        fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         let lock_path = self.display_lock_path(id)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_at(parent, e))?;
+        }
         reject_existing_non_regular(&lock_path)?;
         let lock = open_lock_file(&lock_path)?;
         fs2::FileExt::lock_exclusive(&lock).map_err(|e| io_at(&lock_path, e))?;
@@ -2242,8 +3015,10 @@ impl SessionManager {
         operation: impl FnOnce() -> SessionResult<T>,
     ) -> SessionResult<T> {
         validate_session_id(id)?;
-        fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         let lock_path = self.meta_lock_path(id)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_at(parent, e))?;
+        }
         reject_existing_non_regular(&lock_path)?;
         let lock = open_lock_file(&lock_path)?;
         fs2::FileExt::lock_exclusive(&lock).map_err(|e| io_at(&lock_path, e))?;
@@ -2359,7 +3134,55 @@ impl SessionManager {
         Ok(())
     }
 
+    #[cfg(feature = "codeintel")]
+    fn commit_sqlite_aggregate(
+        &self,
+        data_dir: &Path,
+        bucket: &str,
+        meta: &SessionMeta,
+        meta_bytes: &[u8],
+        snapshot: Option<&SessionSnapshot>,
+        presentation_bytes: Option<&[u8]>,
+    ) -> SessionResult<()> {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(data_dir)
+            .map_err(|e| io_at(data_dir, e))?;
+        let json = std::str::from_utf8(meta_bytes).map_err(|e| SessionStoreError::Corrupt {
+            kind: "session meta",
+            message: e.to_string(),
+        })?;
+        let shard_id = store.engine().shard_idx(&meta.id);
+        let summary = sqlite_summary_from_meta(meta, bucket, shard_id);
+        store
+            .commit_session_aggregate(
+                &summary,
+                json,
+                meta.protocol_key.as_deref(),
+                meta.parent_call_id.as_deref(),
+                meta.preferred_model.as_deref(),
+                meta.approval_mode.as_deref(),
+                snapshot,
+                presentation_bytes,
+            )
+            .map_err(|e| io_at(data_dir, e))?;
+        invalidate_catalog_cache_for_bucket(&self.root);
+        Ok(())
+    }
+
     fn read_snapshot_artifact(&self, id: &str) -> SessionResult<(SessionSnapshot, Vec<u8>)> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let snapshot = store
+                .load_context_snapshot(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self.snapshot_path(id).unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            validate_snapshot(&snapshot)?;
+            let bytes = serialize_bounded(&snapshot, "snapshot", MAX_SNAPSHOT_BYTES)?;
+            return Ok((snapshot, bytes));
+        }
         let bytes =
             read_regular_file_bounded(&self.snapshot_path(id)?, "snapshot", MAX_SNAPSHOT_BYTES)?;
         let snapshot: SessionSnapshot = deserialize(&bytes, "snapshot")?;
@@ -2379,6 +3202,39 @@ impl SessionManager {
     }
 
     fn read_presentation_artifact(&self, id: &str) -> SessionResult<(PresentationFile, Vec<u8>)> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            if let Some(bytes) = store
+                .load_session_doc(id, "presentation")
+                .map_err(|e| io_at(&data_dir, e))?
+            {
+                ensure_size("presentation", bytes.len(), MAX_PRESENTATION_BYTES)?;
+                let presentation: PresentationFile = deserialize(&bytes, "presentation")?;
+                presentation.validate()?;
+                return Ok((presentation, bytes));
+            }
+            if store
+                .stat_session_meta(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .is_some()
+            {
+                // Migrated sessions missing `.ui.json` resume cleanly with an empty presentation.
+                let presentation = PresentationFile::default();
+                let bytes = serialize_pretty_bounded(
+                    &presentation,
+                    "presentation",
+                    MAX_PRESENTATION_BYTES,
+                )?;
+                return Ok((presentation, bytes));
+            }
+            return Err(SessionStoreError::NotFound {
+                path: self
+                    .presentation_path(id)
+                    .unwrap_or_else(|_| data_dir.clone()),
+            });
+        }
         let bytes = read_regular_file_bounded(
             &self.presentation_path(id)?,
             "presentation",
@@ -2401,6 +3257,24 @@ impl SessionManager {
     }
 
     fn read_meta_artifact(&self, id: &str) -> SessionResult<(SessionMeta, Vec<u8>)> {
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let json = store
+                .load_raw_meta_json(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self.meta_path(id).unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            ensure_size("session meta", json.len(), MAX_META_BYTES)?;
+            json.into_bytes()
+        } else {
+            read_regular_file_bounded(&self.meta_path(id)?, "session meta", MAX_META_BYTES)?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes =
             read_regular_file_bounded(&self.meta_path(id)?, "session meta", MAX_META_BYTES)?;
         let meta: SessionMeta = deserialize(&bytes, "session meta")?;
@@ -2460,6 +3334,24 @@ impl SessionManager {
     }
 
     pub fn read_meta(&self, id: &str) -> SessionResult<SessionMeta> {
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let json = store
+                .load_raw_meta_json(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self.meta_path(id).unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            ensure_size("session meta", json.len(), MAX_META_BYTES)?;
+            json.into_bytes()
+        } else {
+            read_regular_file_bounded(&self.meta_path(id)?, "session meta", MAX_META_BYTES)?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes =
             read_regular_file_bounded(&self.meta_path(id)?, "session meta", MAX_META_BYTES)?;
         let meta: SessionMeta = deserialize(&bytes, "session meta")?;
@@ -2506,10 +3398,51 @@ impl SessionManager {
     ) -> SessionResult<()> {
         presentation.validate()?;
         let bytes = serialize_pretty_bounded(presentation, "presentation", MAX_PRESENTATION_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, "presentation", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         atomic_write(&self.presentation_path(id)?, &bytes)
     }
 
     pub fn read_presentation(&self, id: &str) -> SessionResult<PresentationFile> {
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            if let Some(bytes) = store
+                .load_session_doc(id, "presentation")
+                .map_err(|e| io_at(&data_dir, e))?
+            {
+                ensure_size("presentation", bytes.len(), MAX_PRESENTATION_BYTES)?;
+                bytes
+            } else if store
+                .stat_session_meta(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .is_some()
+            {
+                return Ok(PresentationFile::default());
+            } else {
+                return Err(SessionStoreError::NotFound {
+                    path: self
+                        .presentation_path(id)
+                        .unwrap_or_else(|_| data_dir.clone()),
+                });
+            }
+        } else {
+            read_regular_file_bounded(
+                &self.presentation_path(id)?,
+                "presentation",
+                MAX_PRESENTATION_BYTES,
+            )?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes = read_regular_file_bounded(
             &self.presentation_path(id)?,
             "presentation",
@@ -2800,6 +3733,11 @@ impl SessionManager {
             snapshot: source.snapshot,
             presentation: presentation.clone(),
         };
+        #[cfg(feature = "codeintel")]
+        if super::sqlite_engine::sqlite_context_for_bucket(destination_manager.root()).is_none() {
+            let _ = fs::create_dir_all(destination_manager.root());
+        }
+        #[cfg(not(feature = "codeintel"))]
         let _ = fs::create_dir_all(destination_manager.root());
         let display_cut = match display_cut_target {
             Some((target_id, inclusive)) => super::display::DisplayForkCut::ByMessageId {
@@ -2859,24 +3797,78 @@ impl SessionManager {
                 copy_dir_files_best_effort(&src_art, &dst_art);
             }
         }
-        if let (Ok(src_img), Ok(dst_img)) = (
-            self.path_for(source_id, "images.json"),
-            destination_manager.path_for(destination_id, "images.json"),
-        ) {
-            if src_img.is_file() {
-                let _ = fs::copy(&src_img, &dst_img);
+        #[cfg(feature = "codeintel")]
+        let copied_docs_via_sqlite = if let Some((src_data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            if let Ok(src_store) =
+                super::sqlite_repo::SqliteSessionStore::open_shared(&src_data_dir)
+            {
+                let dst_store =
+                    super::sqlite_engine::sqlite_context_for_bucket(&destination_manager.root)
+                        .and_then(|(dst_data_dir, _)| {
+                            super::sqlite_repo::SqliteSessionStore::open_shared(&dst_data_dir).ok()
+                        });
+                if let Some(dst_store) = dst_store {
+                    // `copy_display_cut_into` ran before `commit_native_import` created
+                    // `session_heads`; rebuild `timeline_items`/`timeline_fts` now for the fork.
+                    if let Ok(Some(display_bytes)) =
+                        dst_store.load_session_doc(destination_id, "display_log")
+                    {
+                        let _ = dst_store.index_display_jsonl_into_timeline(
+                            destination_id,
+                            &display_bytes,
+                            true,
+                        );
+                    }
+                    if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "images") {
+                        let _ = dst_store.save_session_doc(destination_id, "images", &bytes);
+                    }
+                    if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "transcript") {
+                        let _ = dst_store.save_session_doc(destination_id, "transcript", &bytes);
+                        if is_partial_or_custom {
+                            let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+                            let _ = destination_manager
+                                .retain_transcript_turns(destination_id, &surviving_turns);
+                        }
+                    }
+                    if !is_partial_or_custom {
+                        if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "todo") {
+                            let _ = dst_store.save_session_doc(destination_id, "todo", &bytes);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-        }
-        if let (Ok(src_jsonl), Ok(dst_jsonl)) = (
-            self.jsonl_path(source_id),
-            destination_manager.jsonl_path(destination_id),
-        ) {
-            if src_jsonl.is_file() {
-                let _ = fs::copy(&src_jsonl, &dst_jsonl);
-                if is_partial_or_custom {
-                    let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
-                    let _ = destination_manager
-                        .retain_transcript_turns(destination_id, &surviving_turns);
+        } else {
+            false
+        };
+        #[cfg(not(feature = "codeintel"))]
+        let copied_docs_via_sqlite = false;
+        if !copied_docs_via_sqlite {
+            if let (Ok(src_img), Ok(dst_img)) = (
+                self.path_for(source_id, "images.json"),
+                destination_manager.path_for(destination_id, "images.json"),
+            ) {
+                if src_img.is_file() {
+                    let _ = fs::copy(&src_img, &dst_img);
+                }
+            }
+            if let (Ok(src_jsonl), Ok(dst_jsonl)) = (
+                self.jsonl_path(source_id),
+                destination_manager.jsonl_path(destination_id),
+            ) {
+                if src_jsonl.is_file() {
+                    let _ = fs::copy(&src_jsonl, &dst_jsonl);
+                    if is_partial_or_custom {
+                        let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+                        let _ = destination_manager
+                            .retain_transcript_turns(destination_id, &surviving_turns);
+                    }
                 }
             }
         }
@@ -2889,12 +3881,14 @@ impl SessionManager {
             }
             let _ = destination_manager.persist_todo_board(destination_id);
         } else {
-            if let (Ok(src), Ok(dst)) = (
-                self.todo_board_path(source_id),
-                destination_manager.todo_board_path(destination_id),
-            ) {
-                if src.is_file() {
-                    let _ = fs::copy(&src, &dst);
+            if !copied_docs_via_sqlite {
+                if let (Ok(src), Ok(dst)) = (
+                    self.todo_board_path(source_id),
+                    destination_manager.todo_board_path(destination_id),
+                ) {
+                    if src.is_file() {
+                        let _ = fs::copy(&src, &dst);
+                    }
                 }
             }
             if let Some(board) = crate::tools::read_todo_board(source_id) {
@@ -2951,6 +3945,17 @@ impl SessionManager {
     }
 
     fn transcript_is_empty(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) else {
+                return false;
+            };
+            return match store.stat_session_doc(id, "transcript") {
+                Ok(Some((len, _))) => len == 0,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+        }
         let Ok(path) = self.jsonl_path(id) else {
             return false;
         };
@@ -3312,6 +4317,36 @@ impl SessionManager {
             })?;
         final_presentation.validate()?;
 
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let snap_to_write = snapshot.filter(|snap| {
+                current_snapshot.as_ref().map(|(current, _)| current) != Some(*snap)
+            });
+            let pres_to_write = presentation.and_then(|pres| {
+                if current_presentation.as_ref().map(|(current, _)| current) != Some(pres) {
+                    presentation_bytes
+                } else {
+                    None
+                }
+            });
+            let meta_changed = current_meta.as_ref().map(|(current, _)| current) != Some(meta);
+            if snap_to_write.is_some() || pres_to_write.is_some() || meta_changed {
+                self.commit_sqlite_aggregate(
+                    &data_dir,
+                    &bucket,
+                    meta,
+                    meta_bytes,
+                    snap_to_write,
+                    pres_to_write,
+                )?;
+            } else {
+                invalidate_catalog_cache_for_bucket(&self.root);
+            }
+            return Ok(());
+        }
+
         let mut replacements = Vec::with_capacity(3);
         if let Some(snapshot) = snapshot {
             if current_snapshot.as_ref().map(|(current, _)| current) != Some(snapshot) {
@@ -3400,6 +4435,10 @@ impl SessionManager {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
+            #[cfg(feature = "codeintel")]
+            if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+                return self.write_meta_unlocked(intent_meta);
+            }
             atomic_write(&self.meta_path(lease.id())?, &meta_bytes)
         })
     }
@@ -3458,6 +4497,11 @@ impl SessionManager {
             {
                 return Ok(false);
             }
+            #[cfg(feature = "codeintel")]
+            if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+                self.write_meta_unlocked(intent_meta)?;
+                return Ok(true);
+            }
             self.commit_atomic_write(
                 CommitArtifact::Meta,
                 &self.meta_path(lease.id())?,
@@ -3514,6 +4558,11 @@ impl SessionManager {
                 return Ok(false);
             }
             if &current_meta != repaired_meta {
+                #[cfg(feature = "codeintel")]
+                if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+                    self.write_meta_unlocked(repaired_meta)?;
+                    return Ok(true);
+                }
                 atomic_write(&self.meta_path(lease.id())?, &repaired_meta_bytes)?;
             }
             Ok(true)
@@ -3569,6 +4618,28 @@ impl SessionManager {
             let presentation_bytes =
                 serialize_pretty_bounded(&presentation, "presentation", MAX_PRESENTATION_BYTES)?;
             let meta_bytes = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
+            #[cfg(feature = "codeintel")]
+            if let Some((data_dir, bucket)) =
+                super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+            {
+                let snap_to_write = (current_snapshot != *snapshot).then_some(snapshot);
+                let pres_to_write = (original_presentation != presentation)
+                    .then_some(presentation_bytes.as_slice());
+                if snap_to_write.is_some() || pres_to_write.is_some() || original_meta != meta {
+                    self.commit_sqlite_aggregate(
+                        &data_dir,
+                        &bucket,
+                        &meta,
+                        &meta_bytes,
+                        snap_to_write,
+                        pres_to_write,
+                    )?;
+                } else {
+                    invalidate_catalog_cache_for_bucket(&self.root);
+                }
+                self.persist_todo_board(lease.id())?;
+                return Ok(result);
+            }
             let mut replacements = Vec::with_capacity(3);
             if current_snapshot != *snapshot {
                 replacements.push(CommitReplacement {
@@ -3922,6 +4993,26 @@ impl SessionManager {
     /// fatal. Production's `<id>.json` files are ignored (different extension).
     pub fn list(&self) -> Vec<SessionMeta> {
         let mut out = Vec::new();
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                if let Ok(jsons) = store.list_bucket_meta_json(&bucket) {
+                    for json in jsons {
+                        if let Ok(meta) =
+                            deserialize::<SessionMeta>(json.as_bytes(), "session meta")
+                        {
+                            if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                                out.push(meta);
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            return out;
+        }
         let Ok(rd) = fs::read_dir(&self.root) else {
             return out;
         };
@@ -4030,35 +5121,38 @@ impl SessionManager {
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
-        let mut targets = vec![
-            self.snapshot_path(id)?,
-            self.inflight_path(id)?,
-            self.rewind_path(id)?,
-            self.rewind_transaction_path(id)?,
-            self.meta_path(id)?,
-            self.jsonl_path(id)?,
-            self.tool_metrics_path(id)?,
-            self.model_switch_path(id)?,
-            self.display_path(id)?,
-            self.display_meta_path(id)?,
-            self.presentation_path(id)?,
-            self.legacy_path(id)?,
-            self.todo_board_path(id)?,
-            self.pending_permission_path(id)?,
-            self.precompact_path(id)?,
-            self.tasks_ledger_path(id)?,
-            self.telemetry_path(id)?,
-        ];
-        #[cfg(feature = "provider")]
-        targets.push(self.session_request_path(id)?);
-        for path in &targets {
-            validate_delete_target(path)?;
-        }
-        for p in targets {
-            match fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_at(&p, e)),
+        #[cfg(feature = "codeintel")]
+        let in_sqlite = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            store
+                .delete_session_hard(id)
+                .map_err(|e| io_at(&data_dir, e))?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "codeintel"))]
+        let in_sqlite = false;
+        if !in_sqlite {
+            let mut targets = Vec::with_capacity(SESSION_SIDECAR_SPECS.len());
+            for spec in SESSION_SIDECAR_SPECS {
+                if spec.delete_on_session_delete {
+                    let ext = spec.suffix.trim_start_matches('.');
+                    targets.push(self.path_for(id, ext)?);
+                }
+            }
+            for path in &targets {
+                validate_delete_target(path)?;
+            }
+            for p in targets {
+                match fs::remove_file(&p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_at(&p, e)),
+                }
             }
         }
         if let Ok(dir) = self.artifacts_dir(id) {
@@ -4070,7 +5164,23 @@ impl SessionManager {
                     .record_subtraction(freed);
             }
         }
+        #[cfg(feature = "codeintel")]
+        {
+            let tpath = super::blob_store::default_telemetry_db_path_for(&self.root);
+            if tpath.exists() {
+                if let Ok(db) = super::telemetry_db::TelemetryDb::open_shared(tpath) {
+                    db.delete_session(id);
+                }
+            }
+            let blobs_dir = super::blob_store::default_blobs_dir_for(&self.root);
+            if blobs_dir.join("meta.db").exists() {
+                if let Ok(blobs) = super::blob_store::GlobalBlobStore::open_shared(blobs_dir) {
+                    blobs.release_session_refs(id);
+                }
+            }
+        }
         crate::tools::purge_todo_board(id);
+        crate::provider::delete_session_compat(id);
         invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
     }
@@ -4084,6 +5194,34 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Vec<super::transcript::TurnRecord>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, "transcript")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for line in bytes.split(|b| *b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                if out.len() >= MAX_JSONL_LINES {
+                    return Err(SessionStoreError::TooLarge {
+                        kind: "transcript lines",
+                        limit: MAX_JSONL_LINES,
+                        actual: out.len() + 1,
+                    });
+                }
+                if let Ok(record) = serde_json::from_slice::<super::transcript::TurnRecord>(line) {
+                    out.push(record);
+                }
+            }
+            return Ok(out);
+        }
         let path = self.jsonl_path(id)?;
         let mut out = Vec::new();
         match for_each_jsonl_line_tolerant(&path, |line| {
@@ -4134,6 +5272,22 @@ impl SessionManager {
                 actual: line.len(),
             });
         }
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .append_session_doc_bytes(&doc_id, doc_kind, line, MAX_JSONL_BYTES)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                if doc_kind == "display_log" {
+                    let _ = store.index_display_jsonl_into_timeline(&doc_id, line, false);
+                }
+                return Ok(());
+            }
+        }
         fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         // Windows security software and indexers can briefly deny an open or
         // lock while inspecting a newly-updated file. Retry only those
@@ -4162,12 +5316,60 @@ impl SessionManager {
         file.write_all(line).map_err(|e| io_at(path, e))
     }
 
+    /// 按单代 `.old` 轮转上限追加会话辅助 JSONL 文件，在 `.meta.lock` 下完成判定与轮转以兼容 Windows 文件锁。
+    pub(crate) fn append_jsonl_rotating_at(
+        &self,
+        id: &str,
+        path: &Path,
+        kind: &'static str,
+        line: &[u8],
+        max_bytes: u64,
+    ) -> SessionResult<()> {
+        self.ensure_native_writable(id, "append rotating sidecar")?;
+        if line.len() > MAX_JSONL_LINE_BYTES {
+            return Err(SessionStoreError::TooLarge {
+                kind,
+                limit: MAX_JSONL_LINE_BYTES,
+                actual: line.len(),
+            });
+        }
+        self.with_meta_lock(id, || {
+            fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.len().saturating_add(line.len() as u64) > max_bytes {
+                    let mut old = path.as_os_str().to_owned();
+                    old.push(".old");
+                    let _ = fs::rename(path, PathBuf::from(old));
+                }
+            }
+            let mut file = retry_transient_file_access(|| open_append_file(path))?;
+            file.write_all(line).map_err(|e| io_at(path, e))
+        })
+    }
+
     pub(crate) fn read_bytes_bounded(
         &self,
         path: &Path,
         kind: &'static str,
         limit: usize,
     ) -> SessionResult<Vec<u8>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                let bytes = store
+                    .load_session_doc(&doc_id, doc_kind)
+                    .map_err(|e| io_at(&data_dir, e))?
+                    .ok_or_else(|| SessionStoreError::NotFound {
+                        path: path.to_path_buf(),
+                    })?;
+                ensure_size(kind, bytes.len(), limit)?;
+                return Ok(bytes);
+            }
+        }
         read_regular_file_bounded(path, kind, limit)
     }
 
@@ -4179,7 +5381,113 @@ impl SessionManager {
         limit: usize,
     ) -> SessionResult<()> {
         ensure_size(kind, bytes.len(), limit)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_session_doc(&doc_id, doc_kind, bytes)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                if doc_kind == "display_log" {
+                    let _ = store.index_display_jsonl_into_timeline(&doc_id, bytes, true);
+                }
+                return Ok(());
+            }
+        }
         atomic_write(path, bytes)
+    }
+
+    /// Persist a rewritten `display_log` together with pre-extracted timeline rows
+    /// so SQLite mode never re-parses the full multi-megabyte JSONL payload.
+    pub(crate) fn write_display_log_with_timeline_rows(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        limit: usize,
+        #[cfg(feature = "codeintel")] timeline_rows: Vec<super::sqlite_repo::TimelineIndexRow>,
+        #[cfg(feature = "codeintel")] timeline_replace_all: bool,
+    ) -> SessionResult<()> {
+        ensure_size("display transcript", bytes.len(), limit)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_session_doc(&doc_id, doc_kind, bytes)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                if doc_kind == "display_log" {
+                    let row_count = timeline_rows.len() as u64;
+                    let idx_started =
+                        super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+                    let _ = store.index_timeline_rows(&doc_id, timeline_rows, timeline_replace_all);
+                    if let Some(started) = idx_started {
+                        super::perf_trace::record_op(
+                            if timeline_replace_all {
+                                "timeline_index:full"
+                            } else {
+                                "timeline_index:delta"
+                            },
+                            Some(&doc_id),
+                            row_count,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        }
+        atomic_write(path, bytes)
+    }
+
+    /// Splice only the tail of a chunked SQLite `display_log` and delta-index changed timeline rows.
+    /// Returns `Ok(false)` when not in chunked SQLite mode so the caller falls back to full rewrite.
+    #[cfg(feature = "codeintel")]
+    pub(crate) fn splice_display_log_tail_with_timeline_rows(
+        &self,
+        path: &Path,
+        splice_offset: u64,
+        tail_bytes: &[u8],
+        limit: usize,
+        timeline_rows: Vec<super::sqlite_repo::TimelineIndexRow>,
+    ) -> SessionResult<bool> {
+        let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        else {
+            return Ok(false);
+        };
+        let Some((doc_id, doc_kind)) =
+            super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+        else {
+            return Ok(false);
+        };
+        if doc_kind != "display_log" {
+            return Ok(false);
+        }
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| io_at(&data_dir, e))?;
+        let spliced = store
+            .splice_session_doc_tail(&doc_id, doc_kind, splice_offset, tail_bytes, limit)
+            .map_err(|e| io_at(&data_dir, e))?;
+        if !spliced {
+            return Ok(false);
+        }
+        let row_count = timeline_rows.len() as u64;
+        let idx_started = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let _ = store.index_timeline_rows(&doc_id, timeline_rows, false);
+        if let Some(started) = idx_started {
+            super::perf_trace::record_op(
+                "timeline_index:delta",
+                Some(&doc_id),
+                row_count,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        Ok(true)
     }
 
     fn ensure_native_writable(&self, id: &str, operation: &'static str) -> SessionResult<()> {
@@ -4243,8 +5551,10 @@ fn load_disk_catalog(sessions_root: &Path, sig: u64) -> Option<CatalogScan> {
 }
 
 fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
+    static CATALOG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = catalog_index_path(sessions_root);
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = CATALOG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".catalog-index.{}.{seq}.tmp", std::process::id()));
     let Ok(bytes) = serde_json::to_vec(&DiskCatalog {
         version: CATALOG_DISK_VERSION,
         sig,
@@ -4253,9 +5563,21 @@ fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
         return;
     };
     if fs::write(&tmp, bytes).is_ok() {
-        // Windows rename does not replace an existing file.
-        let _ = fs::remove_file(&path);
-        let _ = fs::rename(&tmp, &path);
+        #[cfg(windows)]
+        let rename_res = match fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                fs::rename(&tmp, &path)
+            }
+        };
+        #[cfg(not(windows))]
+        let rename_res = fs::rename(&tmp, &path);
+        if rename_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -4316,7 +5638,11 @@ fn rewrite_fork_context_in_messages(
             if trimmed_start.starts_with("- Project working directory:") {
                 let is_backticked_sentence =
                     trimmed_start.trim_end().ends_with('.') && trimmed_start.contains('`');
-                if is_backticked_sentence {
+                if trimmed_start.contains(" (project config under `./` or `./.jeikcode/`).") {
+                    rebuilt.push(format!(
+                        "{indent}- Project working directory: `{new_cwd}` (project config under `./` or `./.jeikcode/`).{cr}"
+                    ));
+                } else if is_backticked_sentence {
                     rebuilt.push(format!(
                         "{indent}- Project working directory: `{new_cwd}`.{cr}"
                     ));
@@ -4351,6 +5677,52 @@ fn rewrite_fork_context_in_messages(
 fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CachedCatalog>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCatalog>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Non-blocking summary of manager-level in-memory caches (`catalog`, `inflight`).
+pub fn memory_stats_json() -> serde_json::Value {
+    let (catalog_entries, catalog_rows) = match catalog_cache().try_lock() {
+        Ok(guard) => (
+            Some(guard.len()),
+            Some(
+                guard
+                    .values()
+                    .map(|v| v.scan.entries.len() + v.scan.diagnostics.len())
+                    .sum::<usize>(),
+            ),
+        ),
+        Err(_) => (None, None),
+    };
+    #[cfg(feature = "codeintel")]
+    let (inflight_valid_entries, inflight_snap_entries, inflight_snap_messages) = {
+        let valid_len = inflight_validity_cache().try_lock().ok().map(|g| g.len());
+        let (snap_len, snap_msgs) = match inflight_snapshot_cache().try_lock() {
+            Ok(guard) => (
+                Some(guard.len()),
+                Some(
+                    guard
+                        .values()
+                        .map(|v| v.checkpoint.snapshot.messages.len())
+                        .sum::<usize>(),
+                ),
+            ),
+            Err(_) => (None, None),
+        };
+        (valid_len, snap_len, snap_msgs)
+    };
+    #[cfg(not(feature = "codeintel"))]
+    let (inflight_valid_entries, inflight_snap_entries, inflight_snap_messages): (
+        Option<usize>,
+        Option<usize>,
+        Option<usize>,
+    ) = (None, None, None);
+    serde_json::json!({
+        "catalog_cache_entries": catalog_entries,
+        "catalog_cache_rows": catalog_rows,
+        "inflight_validity_entries": inflight_valid_entries,
+        "inflight_snapshot_entries": inflight_snap_entries,
+        "inflight_snapshot_messages": inflight_snap_messages,
+    })
 }
 
 fn invalidate_catalog_cache_for_bucket(bucket_dir: &Path) {
@@ -4395,6 +5767,17 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
             continue;
         };
         for file in files.flatten() {
+            let file_name = file.file_name();
+            let name_str = file_name.to_string_lossy();
+            // 仅对目录清单真正消费的文件调用 stat，跳过辅助日志、索引与锁文件。
+            if name_str.starts_with('.')
+                || name_str.ends_with(".lock")
+                || name_str.ends_with(".lease")
+                || name_str.ends_with(".tmp")
+                || is_auxiliary_session_artifact(&name_str)
+            {
+                continue;
+            }
             let Ok(md) = file.metadata() else {
                 continue;
             };
@@ -4409,7 +5792,7 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
                 .unwrap_or(0);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             bucket_name.hash(&mut h);
-            file.file_name().hash(&mut h);
+            file_name.hash(&mut h);
             mtime.hash(&mut h);
             md.len().hash(&mut h);
             // Commutative fold: read_dir order is not stable across calls, so
@@ -4432,6 +5815,72 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
 /// edit changes mtime or size, so the snapshot self-invalidates; no TTL-only
 /// stale catalog is ever served.
 fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            if let Ok(sig) = store.catalog_signature() {
+                {
+                    let cache = catalog_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(cached) = cache.get(sessions_root) {
+                        if cached.sig == sig {
+                            return (*cached.scan).clone();
+                        }
+                    }
+                }
+                let mut scan = CatalogScan::default();
+                if let Ok(rows) = store.list_catalog_rows() {
+                    for row in rows {
+                        let origin = match row.origin.as_str() {
+                            "scheduled" => SessionOrigin::Scheduled,
+                            "protocol" => SessionOrigin::Protocol,
+                            "subagent" => SessionOrigin::Subagent,
+                            _ => SessionOrigin::Manual,
+                        };
+                        scan.entries.push(CatalogEntry {
+                            id: row.id,
+                            name: row.name,
+                            fork_root_id: row.fork_root_id,
+                            project_bucket: row.project_bucket,
+                            working_dir: crate::pathnorm::strip_verbatim_path(Path::new(
+                                &row.working_dir,
+                            )),
+                            created_at_ms: row.created_at_ms,
+                            updated_at_ms: row.updated_at_ms,
+                            message_count: row.message_count as usize,
+                            turn_count: row.turn_count as usize,
+                            preferred_model: row.preferred_model,
+                            approval_mode: row.approval_mode,
+                            reasoning_effort: row.reasoning_effort,
+                            thinking_budget: row.thinking_budget,
+                            origin,
+                            presence: CatalogPresence::NativeOnly,
+                        });
+                    }
+                }
+                scan.entries.sort_by(|a, b| {
+                    b.updated_at_ms
+                        .cmp(&a.updated_at_ms)
+                        .then_with(|| a.project_bucket.cmp(&b.project_bucket))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                catalog_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        sessions_root.to_path_buf(),
+                        CachedCatalog {
+                            sig,
+                            scan: Arc::new(scan.clone()),
+                            checked_at: std::time::Instant::now(),
+                        },
+                    );
+                return scan;
+            }
+        }
+        return CatalogScan::default();
+    }
     // Production: a very short reuse window absorbs the multi-tab/multi-request
     // burst on session switches without hiding a new session for long. Tests use
     // zero so writes are observed immediately.
@@ -4496,6 +5945,173 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
     scan
 }
 
+/// Single source of truth describing every session-scoped filename suffix inside a project bucket.
+///
+/// Entries MUST stay sorted longest-suffix-first so composite suffixes (e.g. `.display.idx.jsonl`,
+/// `.trace.jsonl.old`) always match before shorter generic suffixes (`.jsonl`, `.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSidecarSpec {
+    pub suffix: &'static str,
+    /// Auxiliary files are skipped by `scan_catalog_root` so they never mint fake legacy entries.
+    pub is_auxiliary: bool,
+    /// Removed by `SessionManager::delete` (lock/lease inodes are intentionally excluded).
+    pub delete_on_session_delete: bool,
+}
+
+pub const SESSION_SIDECAR_SPECS: &[SessionSidecarSpec] = &[
+    SessionSidecarSpec {
+        suffix: ".pending_permission.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".model-switches.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".display.meta.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".display.idx.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".toolmetrics.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".snapshot.inflight",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".trace.jsonl.old",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".rewind.txn.json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".precompact.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".telemetry.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".display.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".request.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".rewind.json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".trace.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".images.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".tasks.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".snapshot",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".ui.json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".jsonl",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".meta",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".todo",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+];
+
+/// Strip the longest registered session suffix from `name`, returning `(session_id, spec)`.
+pub fn strip_session_suffix(name: &str) -> Option<(&str, &'static SessionSidecarSpec)> {
+    SESSION_SIDECAR_SPECS
+        .iter()
+        .find_map(|spec| name.strip_suffix(spec.suffix).map(|id| (id, spec)))
+}
+
+/// Return `true` when `name` is a registered session-owned auxiliary artifact.
+pub fn is_auxiliary_session_artifact(name: &str) -> bool {
+    SESSION_SIDECAR_SPECS
+        .iter()
+        .any(|spec| spec.is_auxiliary && name.ends_with(spec.suffix))
+}
+
+/// Bounded JSONL tail reader shared across observability sidecars.
+/// When seeking into the middle of the file, the first partial fragment is always dropped.
+pub(crate) fn read_jsonl_tail_lines(path: &Path, max_bytes: u64) -> SessionResult<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(io_at(path, source)),
+    };
+    let len = file.metadata().map_err(|source| io_at(path, source))?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|source| io_at(path, source))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|source| io_at(path, source))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if start > 0 {
+        // 尾读起点可能落在行首或行中，无条件丢弃首个片段（若正好落在 `{` 后半行也绝不能误解析）。
+        let _ = lines.next();
+    }
+    Ok(lines.map(str::to_string).collect())
+}
+
 /// Session-owned auxiliary artifacts live in the same project bucket, but their
 /// filename stem is `<session-id>.<role>`, not a session id. The generic
 /// `.json` / `.jsonl` fallbacks in [`scan_catalog_root`] would otherwise mint
@@ -4507,23 +6123,7 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
 /// id in the daemon lookup and blocked the first turn with
 /// "matches multiple damaged catalog entries".
 fn session_auxiliary_artifact(name: &str) -> bool {
-    const AUXILIARY_SUFFIXES: &[&str] = &[
-        ".display.idx.jsonl",
-        ".display.jsonl",
-        ".display.meta.json",
-        ".toolmetrics.jsonl",
-        ".model-switches.jsonl",
-        ".trace.jsonl",
-        ".trace.jsonl.old",
-        ".images.json",
-        ".pending_permission.json",
-        ".precompact.json",
-        ".request.json",
-        ".tasks.json",
-    ];
-    AUXILIARY_SUFFIXES
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    is_auxiliary_session_artifact(name)
 }
 
 fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
@@ -4784,6 +6384,33 @@ fn scan_single_session_in_bucket(
 ) -> CatalogScan {
     let mut scan = CatalogScan::default();
     if !valid_project_bucket(project_bucket) || validate_session_id(id).is_err() {
+        return scan;
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            if store
+                .session_belongs_to_bucket(id, project_bucket)
+                .unwrap_or(false)
+            {
+                if let Ok(Some(json)) = store.load_raw_meta_json(id) {
+                    if let Ok(meta) = deserialize::<SessionMeta>(json.as_bytes(), "session meta") {
+                        if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                            if let Some(entry) = catalog_entry(
+                                project_bucket.to_string(),
+                                id.to_string(),
+                                CatalogAggregate {
+                                    native: Some(meta),
+                                    legacy: None,
+                                },
+                            ) {
+                                scan.entries.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return scan;
     }
     let bucket_path = sessions_root.join(project_bucket);
@@ -5163,7 +6790,7 @@ fn validate_session_query(query: &str) -> SessionResult<()> {
     Ok(())
 }
 
-fn validate_session_id(id: &str) -> SessionResult<()> {
+pub fn validate_session_id(id: &str) -> SessionResult<()> {
     if id.is_empty() {
         return Err(invalid_id(id, "must not be empty"));
     }
@@ -9916,6 +11543,8 @@ mod tests {
                     prompt: 659_934,
                     system_prompt: 3_019,
                     user_prompt: 2_720,
+                    skills_prompt: 420,
+                    mcp_prompt: 680,
                     tool_defs: 3_997,
                     user_request: 16_664,
                     model_output: 107_890,
@@ -9945,6 +11574,8 @@ mod tests {
         assert_eq!(patch["turn_output"], 349);
         assert_eq!(patch["turn_tool"], 148);
         assert_eq!(patch["context_breakdown"]["system_prompt"], 3_019);
+        assert_eq!(patch["context_breakdown"]["skills_prompt"], 420);
+        assert_eq!(patch["context_breakdown"]["mcp_prompt"], 680);
 
         let second = manager
             .update_telemetry("s1", |telemetry| {
@@ -9956,5 +11587,73 @@ mod tests {
         let patch = second.view_usage_patch();
         assert_eq!(patch["prompt"], 66_400);
         assert!(patch["context_breakdown"].is_null());
+    }
+
+    #[test]
+    fn session_sidecar_specs_are_unique_sorted_and_cover_auxiliary_leaks() {
+        let mut seen = BTreeSet::new();
+        let mut prev_len = usize::MAX;
+        for spec in SESSION_SIDECAR_SPECS {
+            assert!(
+                spec.suffix.starts_with('.'),
+                "suffix must start with dot: {}",
+                spec.suffix
+            );
+            assert!(
+                seen.insert(spec.suffix),
+                "duplicate suffix in SESSION_SIDECAR_SPECS: {}",
+                spec.suffix
+            );
+            assert!(
+                spec.suffix.len() <= prev_len,
+                "SESSION_SIDECAR_SPECS must stay sorted longest-first before {}",
+                spec.suffix
+            );
+            prev_len = spec.suffix.len();
+        }
+        assert!(is_auxiliary_session_artifact("s1.telemetry.json"));
+        assert!(is_auxiliary_session_artifact("s1.todo"));
+        assert!(is_auxiliary_session_artifact("s1.trace.jsonl.old"));
+        assert!(is_auxiliary_session_artifact("s1.display.idx.jsonl"));
+        assert!(is_auxiliary_session_artifact("s1.images.json"));
+        assert_eq!(
+            strip_session_suffix("abc.display.idx.jsonl").map(|(id, spec)| (id, spec.suffix)),
+            Some(("abc", ".display.idx.jsonl"))
+        );
+        assert_eq!(
+            strip_session_suffix("abc.trace.jsonl.old").map(|(id, spec)| (id, spec.suffix)),
+            Some(("abc", ".trace.jsonl.old"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "s-delete-all";
+        let lease = mgr.acquire_lease(id).unwrap();
+        for suffix in [
+            ".meta",
+            ".display.idx.jsonl",
+            ".trace.jsonl",
+            ".trace.jsonl.old",
+            ".images.json",
+            ".telemetry.json",
+            ".todo",
+        ] {
+            std::fs::write(dir.path().join(format!("{id}{suffix}")), b"{}").unwrap();
+        }
+        mgr.delete(&lease).unwrap();
+        for suffix in [
+            ".meta",
+            ".display.idx.jsonl",
+            ".trace.jsonl",
+            ".trace.jsonl.old",
+            ".images.json",
+            ".telemetry.json",
+            ".todo",
+        ] {
+            assert!(
+                !dir.path().join(format!("{id}{suffix}")).exists(),
+                "delete leaked {id}{suffix}"
+            );
+        }
     }
 }

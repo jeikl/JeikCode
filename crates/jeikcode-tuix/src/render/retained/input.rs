@@ -110,6 +110,13 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     return natural.min(cap);
                 }
                 let base = m.kind.max_visible_rows(h, m.items.len());
+                if matches!(
+                    m.kind,
+                    crate::render::MenuKind::ProviderEndpoints
+                        | crate::render::MenuKind::ModelPicker
+                ) {
+                    return base;
+                }
                 let has_hint = m
                     .items
                     .last()
@@ -848,13 +855,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 }
             }
             kind @ (crate::render::MenuKind::TwoColumn { .. }
+            | crate::render::MenuKind::ModelPicker
             | crate::render::MenuKind::DirectoryList) => {
                 let (row_prefix, selected_marker) = match kind {
                     crate::render::MenuKind::TwoColumn {
                         row_prefix,
                         selected_marker,
                     } => (row_prefix, selected_marker),
-                    crate::render::MenuKind::DirectoryList => ("", "▸"),
+                    crate::render::MenuKind::ModelPicker
+                    | crate::render::MenuKind::DirectoryList => ("", "▸"),
                     _ => unreachable!(),
                 };
                 // Name left-aligned, desc right-aligned. Rows fill the
@@ -909,6 +918,19 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     format!("  {}  {}", padded, desc)
                 }
             }
+            crate::render::MenuKind::ProviderEndpoints => {
+                if desc.is_empty() {
+                    if selected {
+                        format!("▸ {}", name)
+                    } else {
+                        format!("  {}", name)
+                    }
+                } else if selected {
+                    format!("▸ {}  {}", name, desc)
+                } else {
+                    format!("  {}  {}", name, desc)
+                }
+            }
             crate::render::MenuKind::Marketplace | crate::render::MenuKind::PluginInfo => {
                 if selected {
                     format!("▸ {}", name)
@@ -936,6 +958,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
             crate::render::MenuKind::Plugin
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
+                | crate::render::MenuKind::ProviderEndpoints
+                | crate::render::MenuKind::ModelPicker
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );

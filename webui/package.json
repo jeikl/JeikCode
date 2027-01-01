@@ -1,7 +1,7 @@
 {
   "name": "jeikcode-webui",
   "private": true,
-  "version": "7.7.0",
+  "version": "7.8.0-beta.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -30,6 +30,8 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "^6.0.0",
+    "@fontsource-variable/geist-mono": "^6.0.0",
     "@fontsource/source-serif-4": "^5.2.9",
     "@preact/preset-vite": "^2.10.5",
     "autoprefixer": "^10.4.20",
@@ -41,6 +43,9 @@
     "lightningcss": "npm:lightningcss-wasm@^1.32.0",
     "mermaid": {
       "katex": "$katex"
-    }
+    },
+    "node-html-parser": "^9.0.22",
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2"
   }
 }

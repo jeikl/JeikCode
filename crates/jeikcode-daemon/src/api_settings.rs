@@ -3,7 +3,7 @@
 
 use crate::{
     build_global_mcp_status, build_mcp_status_for, expand_tilde_path, publish_global,
-    reload_mcp_and_live_runtime, reload_skills_and_live_runtime, resolve_capability_project,
+    reload_capabilities_and_live_runtime_status, resolve_capability_project,
     skills_project_scope_shared, AppState, GlobalWireEvent,
 };
 use axum::{
@@ -19,8 +19,9 @@ use jeikcode_capabilities::mcp::{
 use jeikcode_capabilities::pathnorm::to_display;
 use jeikcode_capabilities::skills::controls::{
     global_state_path_in, is_skill_disabled, load_global as load_global_disabled_skills,
-    load_global_in as load_global_disabled_skills_in, load_project as load_project_disabled_skills,
-    migrate_global_state_in, migrate_project_state, project_state_path,
+    load_global_state_in as load_global_skill_state_in,
+    load_project_state as load_project_skill_state, migrate_global_state_in, migrate_project_state,
+    project_state_path, read_enabled_ids, skill_project_override, SkillScopeState,
 };
 use jeikcode_capabilities::skills::{collect_skill_md_entries, SkillRegistry};
 use jeikcode_coding::custom_prompts::{
@@ -265,6 +266,15 @@ pub(crate) struct McpServerConfigEntryDto {
     scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(
+        rename = "addedAt",
+        alias = "added_at",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    added_at: Option<u64>,
     /// Preserves unrecognized JSON fields per server (e.g. `cwd`, custom metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extra: Option<Map<String, Value>>,
@@ -371,6 +381,9 @@ fn entry_value_to_dto(name: &str, entry: &Value) -> McpServerConfigEntryDto {
             "max_concurrent_calls",
             "scope",
             "timeout_ms",
+            "description",
+            "addedAt",
+            "added_at",
         ];
         let mut unknowns = Map::new();
         for (k, v) in obj {
@@ -398,6 +411,11 @@ fn entry_value_to_dto(name: &str, entry: &Value) -> McpServerConfigEntryDto {
         max_concurrent_calls,
         scope,
         timeout_ms: entry.get("timeout_ms").and_then(Value::as_u64),
+        description: entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        added_at: jeikcode_capabilities::mcp::entry_timestamp_ms(entry),
         extra,
     }
 }
@@ -425,6 +443,9 @@ fn dto_to_entry_value(
         "max_concurrent_calls",
         "scope",
         "timeout_ms",
+        "description",
+        "addedAt",
+        "added_at",
     ] {
         map.remove(k);
     }
@@ -483,8 +504,17 @@ fn dto_to_entry_value(
             }
         }
     }
+    let is_pure_disable_false_marker = !entry.disabled
+        && entry.command.as_deref().unwrap_or("").trim().is_empty()
+        && entry.url.as_deref().unwrap_or("").trim().is_empty()
+        && existing_raw.is_some_and(|raw| {
+            !jeikcode_capabilities::mcp::config::entry_has_transport(raw)
+                && raw.get("disabled").and_then(Value::as_bool) == Some(false)
+        });
     if entry.disabled {
         map.insert("disabled".to_string(), Value::Bool(true));
+    } else if is_pure_disable_false_marker {
+        map.insert("disabled".to_string(), Value::Bool(false));
     }
     if entry.trust {
         map.insert("trust".to_string(), Value::Bool(true));
@@ -511,7 +541,7 @@ fn dto_to_entry_value(
     }
     if let Some(scope) = &entry.scope {
         let trimmed = scope.trim();
-        if !trimmed.is_empty() && trimmed != "project" {
+        if !trimmed.is_empty() {
             if !matches!(trimmed, "global" | "project" | "session") {
                 return Err(format!(
                     "MCP server '{}' has invalid scope '{trimmed}' (expected global, project, or session)",
@@ -532,6 +562,29 @@ fn dto_to_entry_value(
             "timeout_ms".to_string(),
             Value::Number(serde_json::Number::from(timeout_ms)),
         );
+    }
+    if let Some(desc) = entry
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("description".to_string(), Value::String(desc.to_string()));
+    }
+    if let Some(ts) = entry
+        .added_at
+        .filter(|ts| *ts > 0)
+        .or_else(|| existing_raw.and_then(jeikcode_capabilities::mcp::entry_timestamp_ms))
+    {
+        map.insert("addedAt".to_string(), Value::Number(ts.into()));
+    } else if existing_raw.is_none() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if now_ms > 0 {
+            map.insert("addedAt".to_string(), Value::Number(now_ms.into()));
+        }
     }
     Ok(Value::Object(map))
 }
@@ -569,6 +622,16 @@ async fn build_mcp_config_response(
                         for (name, val) in collect_merged_mcp_server_maps(&root) {
                             servers.push(entry_value_to_dto(&name, &val));
                         }
+                        servers.sort_by(|a, b| match (b.added_at, a.added_at) {
+                            (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+                            (Some(_), None) => std::cmp::Ordering::Greater,
+                            (None, Some(_)) => std::cmp::Ordering::Less,
+                            _ => a
+                                .name
+                                .to_lowercase()
+                                .cmp(&b.name.to_lowercase())
+                                .then_with(|| a.name.cmp(&b.name)),
+                        });
                     }
                 }
                 Ok(_) => {
@@ -741,7 +804,7 @@ pub(crate) async fn put_mcp_config(
         return internal_error(e).into_response();
     }
 
-    let _ = reload_mcp_and_live_runtime(&state, true, project_dir.clone()).await;
+    let _ = crate::reconcile_mcp_change(&state, scope == "global", project_dir.clone(), None).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -766,7 +829,10 @@ pub(crate) struct SkillFileInfoDto {
     content: String,
     global_disabled: bool,
     project_disabled: bool,
+    project_override: Option<bool>,
     effective_disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -780,6 +846,8 @@ pub(crate) struct SkillsConfigResponseDto {
     exists: bool,
     raw_json: String,
     disabled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    enabled: Vec<String>,
     skills: Vec<SkillFileInfoDto>,
 }
 
@@ -793,6 +861,8 @@ pub(crate) struct SaveSkillsConfigPayload {
     raw_json: Option<String>,
     #[serde(default)]
     disabled: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -869,7 +939,28 @@ pub(crate) struct DeleteSkillFilePayload {
     working_dir: Option<String>,
 }
 
-fn classify_skill_source_scope(
+pub(crate) fn skill_timestamp_ms(skill_dir: &Path, source_path: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let consider = |time: std::io::Result<std::time::SystemTime>, best: &mut Option<u64>| {
+        if let Ok(t) = time {
+            if let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH) {
+                let ms = dur.as_millis() as u64;
+                if ms > 0 {
+                    *best = Some(best.map_or(ms, |cur| cur.max(ms)));
+                }
+            }
+        }
+    };
+    for path in [skill_dir, source_path] {
+        if let Ok(meta) = std::fs::metadata(path) {
+            consider(meta.created(), &mut best);
+            consider(meta.modified(), &mut best);
+        }
+    }
+    best
+}
+
+pub(crate) fn classify_skill_source_scope(
     skill_name: &str,
     source_path: &Path,
     home: &Path,
@@ -952,12 +1043,18 @@ fn build_skills_config_response(
     let exists = state_path.is_file();
     let stamp = compute_skills_stamp(scope, project_dir);
 
-    let global_disabled_set = load_global_disabled_skills_in(&home);
-    let project_disabled_set = project_dir
-        .map(load_project_disabled_skills)
+    let global_skill_state = load_global_skill_state_in(&home);
+    let project_skill_state = project_dir
+        .map(load_project_skill_state)
         .unwrap_or_default();
-    let (raw_json, disabled) = if defaults {
-        ("{\n  \"disabled\": []\n}\n".to_string(), Vec::new())
+    let global_disabled_set = &global_skill_state.disabled;
+    let project_disabled_set = &project_skill_state.disabled;
+    let (raw_json, disabled, enabled) = if defaults {
+        (
+            "{\n  \"disabled\": []\n}\n".to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
     } else {
         let raw = if exists {
             std::fs::read_to_string(&state_path)
@@ -966,12 +1063,16 @@ fn build_skills_config_response(
         } else {
             "{\n  \"disabled\": []\n}\n".to_string()
         };
-        let active_set = if scope == "workspace" {
-            &project_disabled_set
+        let active_state = if scope == "workspace" {
+            &project_skill_state
         } else {
-            &global_disabled_set
+            &global_skill_state
         };
-        (raw, active_set.iter().cloned().collect())
+        (
+            raw,
+            active_state.disabled.iter().cloned().collect(),
+            active_state.enabled.iter().cloned().collect(),
+        )
     };
 
     let registry = load_scoped_skill_registry(scope, project_dir);
@@ -997,8 +1098,13 @@ fn build_skills_config_response(
                 .unwrap_or_else(|| s.name.clone());
             let raw_content =
                 std::fs::read_to_string(&s.source_path).unwrap_or_else(|_| s.content.clone());
-            let g_dis = is_skill_disabled(&global_disabled_set, &s.name);
-            let p_dis = project_dir.is_some() && is_skill_disabled(&project_disabled_set, &s.name);
+            let g_dis = is_skill_disabled(global_disabled_set, &s.name);
+            let p_override = project_dir
+                .is_some()
+                .then(|| skill_project_override(&project_skill_state, &s.name))
+                .flatten();
+            let p_dis = p_override.unwrap_or(false);
+            let eff_dis = p_override.unwrap_or(g_dis);
             SkillFileInfoDto {
                 id: s.name.clone(),
                 name: bare_name,
@@ -1010,11 +1116,22 @@ fn build_skills_config_response(
                 content: raw_content,
                 global_disabled: g_dis,
                 project_disabled: p_dis,
-                effective_disabled: g_dis || p_dis,
+                project_override: p_override,
+                effective_disabled: eff_dis,
+                updated_at: skill_timestamp_ms(&s.skill_dir, &s.source_path),
             }
         })
         .collect();
-    skills.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    skills.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase())),
+    });
 
     SkillsConfigResponseDto {
         scope: scope.to_string(),
@@ -1025,6 +1142,7 @@ fn build_skills_config_response(
         exists,
         raw_json,
         disabled,
+        enabled,
         skills,
     }
 }
@@ -1103,7 +1221,19 @@ pub(crate) async fn put_skills_config(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let payload = serde_json::json!({ "disabled": clean });
+        let mut enabled: BTreeSet<String> = match body.enabled {
+            Some(list) => list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            None => read_enabled_ids(&state_path),
+        };
+        enabled.retain(|id| !is_skill_disabled(&clean, id));
+        let payload = SkillScopeState {
+            disabled: clean,
+            enabled,
+        };
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => format!("{s}\n"),
             Err(e) => {
@@ -1118,7 +1248,13 @@ pub(crate) async fn put_skills_config(
         return internal_error(e).into_response();
     }
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -1212,7 +1348,13 @@ async fn save_skill_file_inner(
         }
     }
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -1307,8 +1449,19 @@ pub(crate) async fn delete_skill_file(
         return internal_error(format!("Failed to delete {}: {e}", skill_dir.display()))
             .into_response();
     }
+    jeikcode_capabilities::skills::controls::remove_skill_references_in(
+        &home,
+        project_dir.as_deref(),
+        &existing.name,
+    );
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -1460,7 +1613,13 @@ pub(crate) async fn post_skill_import(
         .into_response();
     }
 
-    let _ = reload_skills_and_live_runtime(&state).await;
+    let _ = reload_capabilities_and_live_runtime_status(
+        &state,
+        false,
+        scope == "global",
+        project_dir.clone(),
+    )
+    .await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
         working_dir: project_dir.as_deref().map(to_display),
     });
@@ -2542,5 +2701,90 @@ mod tests {
         )
         .unwrap();
         assert_ne!(stamp_before_val["stamp"], stamp_after_val["stamp"]);
+    }
+
+    #[test]
+    fn mcp_entry_dto_round_trips_description_outside_extra() {
+        let raw = serde_json::json!({
+            "command": "npx",
+            "args": ["-y", "example-mcp"],
+            "description": "Reverse engineering tools"
+        });
+        let dto = entry_value_to_dto("rea", &raw);
+        assert_eq!(
+            dto.description.as_deref(),
+            Some("Reverse engineering tools")
+        );
+        assert!(
+            dto.extra
+                .as_ref()
+                .is_none_or(|extra| !extra.contains_key("description")),
+            "description must be a first-class field, not extra"
+        );
+        let written = dto_to_entry_value(&dto, Some(&raw)).unwrap();
+        assert_eq!(written["description"], "Reverse engineering tools");
+
+        let mut blank = dto.clone();
+        blank.description = Some("   ".to_string());
+        let cleaned = dto_to_entry_value(&blank, Some(&raw)).unwrap();
+        assert!(
+            cleaned.get("description").is_none(),
+            "blank description should be omitted"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn global_mcp_config_reuses_matching_project_slot_status() {
+        let home = ScopedChatHome::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = chat_test_state(&home);
+        state.project.write().await.working_dir = workspace.path().to_path_buf();
+        let app = register_settings_routes(Router::new()).with_state(state.clone());
+
+        let global_path = global_mcp_path();
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_path,
+            serde_json::json!({
+                "mcpServers": {
+                    "reuse-me": {
+                        "url": "http://127.0.0.1:9/reuse",
+                        "scope": "project",
+                        "timeout_ms": 100
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 预先把同一配置塞进当前工作区槽位，验证 global 配置接口直接复用且不另起重复连接。
+        let global_cfg = jeikcode_capabilities::mcp::load_global_mcp_config()
+            .unwrap()
+            .into_iter()
+            .find(|cfg| cfg.name == "reuse-me")
+            .unwrap();
+        let proj_reg = std::sync::Arc::new(jeikcode_capabilities::mcp::McpRegistry::new());
+        let _ = proj_reg.add_server(global_cfg).await;
+        state.mcp_pool.replace(workspace.path(), proj_reg).await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/config?scope=global")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body["statuses"].get("reuse-me").is_some());
     }
 }

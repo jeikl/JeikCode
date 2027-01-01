@@ -48,26 +48,42 @@ pub(crate) fn catalog_providers_and_accounts(
         .keys()
         .filter_map(|id| {
             config.provider_config_for_selection(id).map(|p| {
-                model_provider_info_from_catalog(
+                let mut info = model_provider_info_from_catalog(
                     &logical_models,
                     &activity,
                     id,
                     &p,
                     &default_selection,
-                )
+                );
+                if let Some(account_id) = &info.account {
+                    info.provider_id = config_account_provider_id(config, account_id);
+                }
+                if let Some(model) = config.models.get(id) {
+                    info.endpoint = model.endpoint.clone();
+                    info.context_window_override = model.context_window;
+                }
+                info
             })
         })
         .collect();
+    let latest_model_used_ts = providers
+        .iter()
+        .filter_map(|p| p.last_used_at)
+        .max()
+        .unwrap_or(0);
     providers.sort_by(|a, b| {
         crate::provider_activity::compare_activity_order(
             a.is_default,
+            a.use_count,
             a.last_used_at,
             a.created_at,
             a.display_name.as_deref().unwrap_or(&a.name),
             b.is_default,
+            b.use_count,
             b.last_used_at,
             b.created_at,
             b.display_name.as_deref().unwrap_or(&b.name),
+            latest_model_used_ts,
         )
     });
 
@@ -84,32 +100,44 @@ pub(crate) fn catalog_providers_and_accounts(
             let has_default = providers
                 .iter()
                 .any(|p| p.account.as_deref() == Some(id.as_str()) && p.is_default);
-            let (last_used_at, created_at) =
-                crate::provider_activity::effective_account_times(&activity, id, &model_ids);
+            let (last_used_at, created_at, use_count) =
+                crate::provider_activity::effective_account_activity(&activity, id, &model_ids);
             (
                 has_default,
                 crate::AccountInfo {
                     id: id.clone(),
-                    provider_type: a.provider.clone(),
+                    provider: a.provider.clone(),
+                    provider_type: a.protocol.clone().unwrap_or_else(|| a.provider.clone()),
+                    protocol: a.protocol.clone(),
+                    default_endpoint: a.default_endpoint.clone(),
                     base_url: a.base_url.clone(),
                     has_api_key: a.api_key.as_ref().is_some_and(|k| !k.is_empty()),
                     skip_tls_verify: a.skip_tls_verify,
                     last_used_at,
                     created_at,
+                    use_count,
                 },
             )
         })
         .collect();
+    let latest_account_used_ts = accounts_with_default
+        .iter()
+        .filter_map(|(_, a)| a.last_used_at)
+        .max()
+        .unwrap_or(0);
     accounts_with_default.sort_by(|(a_def, a), (b_def, b)| {
         crate::provider_activity::compare_activity_order(
             *a_def,
+            a.use_count,
             a.last_used_at,
             a.created_at,
             &a.id,
             *b_def,
+            b.use_count,
             b.last_used_at,
             b.created_at,
             &b.id,
+            latest_account_used_ts,
         )
     });
     let accounts: Vec<crate::AccountInfo> =
@@ -127,7 +155,16 @@ pub(crate) fn model_provider_info(
 ) -> ProviderInfo {
     let logical_models = config.logical_models();
     let activity = crate::provider_activity::snapshot();
-    model_provider_info_from_catalog(&logical_models, &activity, id, p, default_provider)
+    let mut info =
+        model_provider_info_from_catalog(&logical_models, &activity, id, p, default_provider);
+    if let Some(account_id) = &info.account {
+        info.provider_id = config_account_provider_id(config, account_id);
+    }
+    if let Some(model) = config.models.get(id) {
+        info.endpoint = model.endpoint.clone();
+        info.context_window_override = model.context_window;
+    }
+    info
 }
 
 fn model_provider_info_from_catalog(
@@ -143,16 +180,38 @@ fn model_provider_info_from_catalog(
     let mut info = provider_info(id, p, default_provider);
     if let Some(m) = logical_models.get(id) {
         info.account = Some(m.account.clone());
+        info.endpoint = m.endpoint.clone();
         info.display_name = m.display_name.clone();
     }
-    let (last_used_at, created_at) = crate::provider_activity::model_times(activity, id);
+    let (last_used_at, created_at, use_count) =
+        crate::provider_activity::model_activity(activity, id);
     info.last_used_at = last_used_at;
     info.created_at = created_at;
+    info.use_count = use_count;
     info
+}
+
+fn config_account_provider_id(config: &Config, account_id: &str) -> Option<String> {
+    config
+        .logical_accounts()
+        .get(account_id)
+        .map(|account| account.provider.clone())
 }
 
 pub(crate) fn config_response(config: &Config) -> ConfigResponse {
     let (default_selection, providers, accounts) = catalog_providers_and_accounts(config);
+    let endpoints = config
+        .provider_endpoints
+        .iter()
+        .map(|(id, endpoint)| crate::EndpointInfo {
+            id: id.clone(),
+            account: endpoint.account.clone(),
+            protocol: endpoint.protocol.clone(),
+            base_url: endpoint.base_url.clone(),
+            display_name: endpoint.display_name.clone(),
+            full_url: endpoint.compat.full_url.unwrap_or(false),
+        })
+        .collect();
 
     let language = config
         .language
@@ -169,6 +228,7 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
             .map(|s| jeikcode_capabilities::pathnorm::strip_verbatim(s).into_owned()),
         providers,
         accounts,
+        endpoints,
         language,
         github_logo: config.github_logo && !update_dead,
         update_dead,
@@ -194,6 +254,7 @@ pub(crate) fn provider_info(
             .is_some_and(jeikcode_auth::gateway_crypto::is_jeikcode_gateway),
         is_default: name == default_provider,
         context_window: p.context_window,
+        context_window_override: Some(p.context_window),
         max_tokens: p.max_tokens,
         thinking_enabled: p.thinking_enabled,
         thinking_budget: p.thinking_budget,
@@ -206,11 +267,17 @@ pub(crate) fn provider_info(
         ephemeral: p.ephemeral,
         pricing: p.pricing,
         supports_vision: p.supports_vision,
+        supports_video: p.supports_video,
+        supports_audio: p.supports_audio,
+        supports_rich_media: p.supports_rich_media,
         reasoning_model: p.reasoning_model,
         account: None,
+        provider_id: None,
+        endpoint: None,
         display_name: None,
         last_used_at: None,
         created_at: None,
+        use_count: None,
     }
 }
 
@@ -359,6 +426,12 @@ pub(crate) struct RemoteAccessBody {
     /// Immediately restart the daemon to apply changed host or port.
     #[serde(default)]
     restart: bool,
+    /// Queue a restart that executes automatically once active chat tasks reach 0.
+    #[serde(default)]
+    restart_when_idle: bool,
+    /// Cancel any queued idle restart.
+    #[serde(default)]
+    cancel_pending_restart: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -375,6 +448,18 @@ pub(crate) struct RemoteAccessStatus {
     /// Empty when the bind is up but this machine reported no shareable IPv4.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     urls: Vec<String>,
+    /// Shareable IPv4 addresses detected on this host (subnet broadcasts excluded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detected_ipv4: Vec<String>,
+    /// Shareable IPv6 addresses detected on this host (link-local excluded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detected_ipv6: Vec<String>,
+    /// Number of chat sessions currently executing a turn.
+    #[serde(default)]
+    active_session_count: usize,
+    /// True when an idle-triggered restart is queued and waiting for tasks to finish.
+    #[serde(default)]
+    pending_restart: bool,
     /// `allowed` when this exe may receive inbound connections, `prompt` when
     /// Windows still needs an Allow click. Absent on loopback and non-Windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,6 +485,83 @@ pub(crate) fn build_remote_status(
     token: Option<String>,
 ) -> RemoteAccessStatus {
     remote_status(state, token)
+}
+
+static PENDING_RESTART_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_RESTART_TASK: std::sync::OnceLock<
+    std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+> = std::sync::OnceLock::new();
+
+fn pending_restart_slot() -> &'static std::sync::Mutex<Option<tokio::task::AbortHandle>> {
+    PENDING_RESTART_TASK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn is_pending_restart() -> bool {
+    PENDING_RESTART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_pending_restart_task(handle: Option<tokio::task::AbortHandle>) {
+    let mut guard = pending_restart_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.take() {
+        prev.abort();
+    }
+    PENDING_RESTART_ACTIVE.store(handle.is_some(), std::sync::atomic::Ordering::Relaxed);
+    *guard = handle;
+}
+
+fn cancel_pending_restart() {
+    set_pending_restart_task(None);
+}
+
+async fn remote_status_with_activity(
+    state: &crate::AppState,
+    token: Option<String>,
+) -> RemoteAccessStatus {
+    let mut status = remote_status(state, token);
+    status.active_session_count = state.active_chats.active_session_ids().await.len();
+    status.pending_restart = is_pending_restart();
+    status
+}
+
+fn spawn_graceful_restart(
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    old_port: u16,
+    restart_host: String,
+    restart_port: u16,
+    effective_token: Option<String>,
+    no_token: bool,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        // 先释放当前监听 socket，再拉起新进程，对齐热更新重启链路。
+        let _ = shutdown_tx.send(true);
+        crate::stop_server();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        match jeikcode_updater::current_exe_path() {
+            Ok(exe) => {
+                if let Err(err) = jeikcode_updater::restart_process_with_config(
+                    &exe,
+                    old_port,
+                    if restart_host.is_empty() {
+                        None
+                    } else {
+                        Some(&restart_host)
+                    },
+                    restart_port,
+                    effective_token.as_deref(),
+                    Some(no_token),
+                ) {
+                    tracing::error!(%err, "remote-access restart failed");
+                }
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to resolve current exe for remote-access restart");
+            }
+        }
+    });
 }
 
 fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccessStatus {
@@ -460,6 +622,10 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         Vec::new()
     };
     let url = urls.first().cloned();
+    let all_detected = shareable_network_addrs();
+    let (detected_ipv4, detected_ipv6): (Vec<String>, Vec<String>) = all_detected
+        .into_iter()
+        .partition(|addr| addr.parse::<std::net::Ipv4Addr>().is_ok());
     RemoteAccessStatus {
         host,
         port,
@@ -470,6 +636,10 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         token,
         url,
         urls,
+        detected_ipv4,
+        detected_ipv6,
+        active_session_count: 0,
+        pending_restart: is_pending_restart(),
         firewall: None,
         next_port: if state.ephemeral_remote_state {
             None
@@ -516,8 +686,41 @@ fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool)
 pub(crate) fn access_hosts_for_bind(host: &str) -> Vec<String> {
     if is_unspecified_host(host) {
         shareable_network_addrs()
+    } else if let Ok(spec) = crate::cidr_host::HostBindSpec::parse(host) {
+        if spec.has_cidr_filter() {
+            let mut matched: Vec<String> = shareable_network_addrs()
+                .into_iter()
+                .filter(|addr| {
+                    addr.parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| spec.allows_ip(ip))
+                })
+                .collect();
+            if matched.is_empty() {
+                if spec.allows_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) {
+                    matched.push("127.0.0.1".to_string());
+                }
+                if spec.allows_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)) {
+                    matched.push("::1".to_string());
+                }
+            }
+            matched
+        } else if is_loopback_host(host) {
+            let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if trimmed == "::1" {
+                vec!["::1".to_string()]
+            } else {
+                vec!["127.0.0.1".to_string()]
+            }
+        } else {
+            vec![host.to_string()]
+        }
     } else if is_loopback_host(host) {
-        vec!["127.0.0.1".to_string()]
+        let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if trimmed == "::1" {
+            vec!["::1".to_string()]
+        } else {
+            vec!["127.0.0.1".to_string()]
+        }
     } else {
         vec![host.to_string()]
     }
@@ -539,7 +742,7 @@ fn is_unspecified_host(host: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    crate::auth_token::is_loopback_bind_host(host)
 }
 
 pub(crate) fn shareable_network_addrs() -> Vec<String> {
@@ -660,43 +863,149 @@ fn network_ip_rank(text: &str) -> u8 {
 }
 
 pub(crate) fn collect_ipv4_literals(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
     let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if !bytes[index].is_ascii_digit() {
-            index += 1;
+    let mut broadcast_ips = std::collections::HashSet::<std::net::Ipv4Addr>::new();
+    let mut last_ip: Option<std::net::Ipv4Addr> = None;
+    let mut structured_found = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
             continue;
         }
-        let start = index;
-        let mut dots = 0;
-        let mut octet_len = 0;
-        let mut ok = true;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            if byte.is_ascii_digit() {
-                octet_len += 1;
-                if octet_len > 3 {
-                    ok = false;
+        let lower = line.to_ascii_lowercase();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+
+        // 记录 Linux `brd <ip>` / macOS `broadcast <ip>` 标记的广播地址
+        for pair in tokens.windows(2) {
+            let key = pair[0].to_ascii_lowercase();
+            if key == "brd" || key == "broadcast" {
+                let candidate = pair[1].trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+                if let Ok(ip) = candidate.parse::<std::net::Ipv4Addr>() {
+                    broadcast_ips.insert(ip);
                 }
-                index += 1;
-            } else if byte == b'.' && dots < 3 && octet_len > 0 {
-                dots += 1;
-                octet_len = 0;
-                index += 1;
-            } else {
-                break;
             }
         }
-        if ok && dots == 3 && octet_len > 0 {
-            let bounded = (start == 0 || !bytes[start - 1].is_ascii_digit())
-                && (index >= bytes.len() || !bytes[index].is_ascii_digit());
-            if bounded {
-                if let Ok(text) = std::str::from_utf8(&bytes[start..index]) {
-                    if let Ok(ip) = text.parse::<std::net::Ipv4Addr>() {
-                        if ipv4_is_shareable(&ip) {
-                            let rendered = ip.to_string();
-                            if !out.contains(&rendered) {
-                                out.push(rendered);
+
+        // Linux `ip -o addr`: `... inet 10.126.126.50/24 brd 10.126.126.255 ...`
+        // macOS `ifconfig`: `inet 10.126.126.50 netmask 0xffffff00 broadcast 10.126.126.255`
+        if let Some(pos) = tokens.iter().position(|t| *t == "inet") {
+            if let Some(addr_tok) = tokens.get(pos + 1) {
+                let (ip_str, prefix_opt) = match addr_tok.split_once('/') {
+                    Some((ip_part, p_part)) => (ip_part, p_part.parse::<u8>().ok()),
+                    None => (*addr_tok, None),
+                };
+                if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    structured_found = true;
+                    let mut prefix = prefix_opt;
+                    if prefix.is_none() {
+                        if let Some(nm_pos) = tokens.iter().position(|t| *t == "netmask") {
+                            if let Some(nm_tok) = tokens.get(nm_pos + 1) {
+                                if let Some(hex) = nm_tok
+                                    .strip_prefix("0x")
+                                    .or_else(|| nm_tok.strip_prefix("0X"))
+                                {
+                                    if let Ok(bits) = u32::from_str_radix(hex, 16) {
+                                        prefix = crate::cidr_host::ipv4_mask_to_prefix(
+                                            std::net::Ipv4Addr::from(bits),
+                                        );
+                                    }
+                                } else if let Ok(mask_ip) = nm_tok.parse::<std::net::Ipv4Addr>() {
+                                    prefix = crate::cidr_host::ipv4_mask_to_prefix(mask_ip);
+                                }
+                            }
+                        }
+                    }
+                    let is_bcast =
+                        prefix.is_some_and(|p| crate::cidr_host::is_ipv4_subnet_broadcast(ip, p));
+                    if ipv4_is_shareable(&ip) && !is_bcast {
+                        let rendered = ip.to_string();
+                        if !out.contains(&rendered) {
+                            out.push(rendered);
+                        }
+                    }
+                    last_ip = Some(ip);
+                    continue;
+                }
+            }
+        }
+
+        // Windows `ipconfig` 子网掩码行：校验上一条 IPv4 是否为定向广播地址
+        if lower.contains("subnet mask") || line.contains("子网掩码") {
+            if let (Some(prev), Some(mask_tok)) = (last_ip.take(), tokens.last()) {
+                if let Ok(mask_ip) = mask_tok.parse::<std::net::Ipv4Addr>() {
+                    if let Some(prefix) = crate::cidr_host::ipv4_mask_to_prefix(mask_ip) {
+                        if crate::cidr_host::is_ipv4_subnet_broadcast(prev, prefix) {
+                            broadcast_ips.insert(prev);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if lower.contains("default gateway")
+            || line.contains("默认网关")
+            || lower.contains("dhcp")
+            || lower.contains("dns server")
+            || line.contains("dns 服务器")
+        {
+            continue;
+        }
+
+        if let Some(colon_rhs) = line.rsplit(':').next() {
+            let trimmed = colon_rhs.trim();
+            if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+                structured_found = true;
+                if ipv4_is_shareable(&ip) {
+                    let rendered = ip.to_string();
+                    if !out.contains(&rendered) {
+                        out.push(rendered);
+                    }
+                }
+                last_ip = Some(ip);
+            }
+        }
+    }
+
+    if !structured_found {
+        let mut index = 0;
+        while index < bytes.len() {
+            if !bytes[index].is_ascii_digit() {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            let mut dots = 0;
+            let mut octet_len = 0;
+            let mut ok = true;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if byte.is_ascii_digit() {
+                    octet_len += 1;
+                    if octet_len > 3 {
+                        ok = false;
+                    }
+                    index += 1;
+                } else if byte == b'.' && dots < 3 && octet_len > 0 {
+                    dots += 1;
+                    octet_len = 0;
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            if ok && dots == 3 && octet_len > 0 {
+                let bounded = (start == 0 || !bytes[start - 1].is_ascii_digit())
+                    && (index >= bytes.len() || !bytes[index].is_ascii_digit());
+                if bounded {
+                    if let Ok(ip_str) = std::str::from_utf8(&bytes[start..index]) {
+                        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                            if ipv4_is_shareable(&ip) {
+                                let rendered = ip.to_string();
+                                if !out.contains(&rendered) {
+                                    out.push(rendered);
+                                }
                             }
                         }
                     }
@@ -704,6 +1013,12 @@ pub(crate) fn collect_ipv4_literals(bytes: &[u8]) -> Vec<String> {
             }
         }
     }
+
+    out.retain(|item| {
+        item.parse::<std::net::Ipv4Addr>()
+            .map(|ip| !broadcast_ips.contains(&ip))
+            .unwrap_or(true)
+    });
     out
 }
 
@@ -913,6 +1228,39 @@ async fn open_listeners(
     host: &str,
     port: u16,
 ) -> Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>), String> {
+    if let Ok(crate::cidr_host::HostBindSpec::Cidrs(cidrs)) =
+        crate::cidr_host::HostBindSpec::parse(host)
+    {
+        let targets = crate::cidr_host::HostBindSpec::Cidrs(cidrs).bind_targets();
+        if let Some(v4_ip) = targets.v4 {
+            let v4 = std::net::SocketAddr::from((v4_ip, port));
+            let primary = bind_listener(v4, false)
+                .map_err(|err| format!("failed to listen on {host}:{port}: {err}"))?;
+            let secondary = if let Some(v6_ip) = targets.v6 {
+                let v6 = std::net::SocketAddr::from((v6_ip, port));
+                match bind_listener(v6, true) {
+                    Ok(listener) => {
+                        tracing::info!(%v6, "temporary remote access (CIDR): IPv6 listener active");
+                        Some(listener)
+                    }
+                    Err(err) => {
+                        tracing::warn!(%v6, %err, "temporary remote access (CIDR): IPv6 bind failed");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            return Ok((primary, secondary));
+        }
+        if let Some(v6_ip) = targets.v6 {
+            let v6 = std::net::SocketAddr::from((v6_ip, port));
+            let primary = bind_listener(v6, true)
+                .map_err(|err| format!("failed to listen on {host}:{port}: {err}"))?;
+            return Ok((primary, None));
+        }
+        return Err(format!("invalid CIDR host '{host}'"));
+    }
     if host == "0.0.0.0" {
         let v4 = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
         let primary = bind_listener(v4, false)
@@ -1163,11 +1511,20 @@ struct WebuiListenPref {
 }
 
 fn webui_listen_pref_path() -> std::path::PathBuf {
+    jeikcode_config::config::Config::config_dir()
+        .join("runtime")
+        .join("webui-listen.json")
+}
+
+fn legacy_webui_listen_pref_path() -> std::path::PathBuf {
     jeikcode_config::config::Config::config_dir().join("webui-listen.json")
 }
 
 fn load_webui_listen_pref() -> Option<WebuiListenPref> {
-    let text = std::fs::read_to_string(webui_listen_pref_path()).ok()?;
+    let path = webui_listen_pref_path();
+    let text = std::fs::read_to_string(&path)
+        .or_else(|_| std::fs::read_to_string(legacy_webui_listen_pref_path()))
+        .ok()?;
     let root = serde_json::from_str::<serde_json::Value>(&text).ok()?;
     let obj = root.as_object()?;
     // Field-wise read so one malformed value cannot discard the saved token or
@@ -1249,6 +1606,9 @@ fn apply_launch_settings(
         return Err("port must be 1-65535".to_string());
     }
     let target_host = body.host.trim();
+    if !target_host.is_empty() {
+        crate::cidr_host::HostBindSpec::parse(target_host)?;
+    }
     let host_opt = if !target_host.is_empty() {
         Some(target_host.to_string())
     } else {
@@ -1261,6 +1621,15 @@ fn apply_launch_settings(
     if body.no_token {
         if !port_changed && !host_changed {
             apply_remote_auth(state, true);
+            if !state.ephemeral_remote_state && !cfg!(test) {
+                let _ = jeikcode_updater::sync_host_service_on_restart(
+                    state.bind_port,
+                    Some(&state.bind_host),
+                    Some(state.bind_port),
+                    None,
+                    Some(true),
+                );
+            }
         } else {
             save_webui_listen_pref(host_opt, body.port, None)?;
             apply_remote_auth(state, true);
@@ -1273,14 +1642,22 @@ fn apply_launch_settings(
                 .display()
                 .unwrap_or_else(|| state.webui_tokens.mint())
         } else {
-            if !state.webui_tokens.register(token) {
-                return Err("token is empty".to_string());
-            }
             token.to_string()
         };
         if !port_changed && !host_changed {
-            state.webui_tokens.set_display(&token);
+            if !state.webui_tokens.replace(&token) {
+                return Err("token is empty".to_string());
+            }
             apply_remote_auth(state, false);
+            if !state.ephemeral_remote_state && !cfg!(test) {
+                let _ = jeikcode_updater::sync_host_service_on_restart(
+                    state.bind_port,
+                    Some(&state.bind_host),
+                    Some(state.bind_port),
+                    Some(&token),
+                    Some(false),
+                );
+            }
         }
         save_webui_listen_pref(host_opt, body.port, Some(token))?;
     }
@@ -1308,12 +1685,23 @@ pub(crate) async fn get_remote_access(State(state): State<AppState>) -> impl Int
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .is_some();
-    let status = remote_status(&state, None);
+    let status = remote_status_with_activity(&state, None).await;
     if extra_open {
         Json(with_firewall(status).await).into_response()
     } else {
         Json(status).into_response()
     }
+}
+
+/// Axum route entrypoint capturing whether the caller connected over TLS so
+/// token-rotation `Set-Cookie` carries `Secure` accurately.
+pub(crate) async fn post_remote_access_route(
+    State(state): State<AppState>,
+    req_tls: Option<axum::Extension<crate::tls_server::IsTlsConnection>>,
+    Json(body): Json<RemoteAccessBody>,
+) -> axum::response::Response {
+    let is_tls = req_tls.is_some_and(|ext| ext.0 .0);
+    post_remote_access_with_tls(state, body, is_tls).await
 }
 
 /// POST /api/remote-access — open or close an extra listen address.
@@ -1325,12 +1713,28 @@ pub(crate) async fn post_remote_access(
     State(state): State<AppState>,
     Json(body): Json<RemoteAccessBody>,
 ) -> impl IntoResponse {
+    post_remote_access_with_tls(state, body, false).await
+}
+
+async fn post_remote_access_with_tls(
+    state: AppState,
+    body: RemoteAccessBody,
+    is_tls: bool,
+) -> axum::response::Response {
     if state.ephemeral_remote_state {
         return json_error(
             axum::http::StatusCode::BAD_REQUEST,
             "temporary WebUI window: settings are preview-only; start the backend service to save remote-access settings",
         )
         .into_response();
+    }
+    if body.cancel_pending_restart {
+        cancel_pending_restart();
+        let status = remote_status_with_activity(&state, None).await;
+        crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+            status: status.clone(),
+        });
+        return Json(status).into_response();
     }
     // Remote-access is a privilege expansion: it must never turn a loopback/no-token
     // daemon into a network-reachable/no-token daemon. Explicit `serve --no-token`
@@ -1358,9 +1762,13 @@ pub(crate) async fn post_remote_access(
     }
     if body.apply_launch {
         let should_restart = body.restart;
+        let restart_when_idle = body.restart_when_idle;
         let old_port = state.bind_port;
         let restart_host = body.host.trim().to_string();
         let restart_port = body.port;
+        let port_changed = restart_port != state.bind_port;
+        let host_changed =
+            !restart_host.is_empty() && !restart_host.eq_ignore_ascii_case(&state.bind_host);
         let no_token = body.no_token;
         return match apply_launch_settings(&state, &body) {
             Ok(mut status) => {
@@ -1369,14 +1777,14 @@ pub(crate) async fn post_remote_access(
                 } else {
                     restart_host.clone()
                 };
-                let host_changed = !effective_host.eq_ignore_ascii_case(&state.bind_host);
+                let host_changed_tls = !effective_host.eq_ignore_ascii_case(&state.bind_host);
                 let handled = apply_protocol_selection(
                     &state,
                     &body,
                     effective_host,
                     state.bind_port,
-                    host_changed,
-                    !should_restart,
+                    host_changed_tls,
+                    !should_restart && !restart_when_idle,
                 );
                 if handled {
                     status = build_remote_status(&state, status.token.clone());
@@ -1386,30 +1794,88 @@ pub(crate) async fn post_remote_access(
                     });
                 }
 
+                let active_count = state.active_chats.active_session_ids().await.len();
+                status.active_session_count = active_count;
+
+                let effective_token = status.token.clone().or_else(|| {
+                    let t = body.token.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                });
+
                 if should_restart {
-                    let effective_token = status.token.clone().or_else(|| {
-                        let t = body.token.trim();
-                        (!t.is_empty()).then(|| t.to_string())
-                    });
-                    tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        if let Ok(exe) = jeikcode_updater::current_exe_path() {
-                            let _ = jeikcode_updater::restart_process_with_config(
-                                &exe,
-                                old_port,
-                                if restart_host.is_empty() {
-                                    None
-                                } else {
-                                    Some(&restart_host)
-                                },
-                                restart_port,
-                                effective_token.as_deref(),
-                                Some(no_token),
-                            );
-                        }
-                    });
+                    cancel_pending_restart();
+                    status.pending_restart = false;
+                    spawn_graceful_restart(
+                        state.shutdown_tx.clone(),
+                        old_port,
+                        restart_host,
+                        restart_port,
+                        effective_token,
+                        no_token,
+                    );
+                } else if restart_when_idle {
+                    if active_count == 0 {
+                        cancel_pending_restart();
+                        status.pending_restart = false;
+                        spawn_graceful_restart(
+                            state.shutdown_tx.clone(),
+                            old_port,
+                            restart_host,
+                            restart_port,
+                            effective_token,
+                            no_token,
+                        );
+                    } else {
+                        let active_chats = state.active_chats.clone();
+                        let shutdown_tx = state.shutdown_tx.clone();
+                        let wait_task = tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                if !is_pending_restart() {
+                                    return;
+                                }
+                                if active_chats.active_session_ids().await.is_empty() {
+                                    PENDING_RESTART_ACTIVE
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                    spawn_graceful_restart(
+                                        shutdown_tx,
+                                        old_port,
+                                        restart_host,
+                                        restart_port,
+                                        effective_token,
+                                        no_token,
+                                    );
+                                    return;
+                                }
+                            }
+                        });
+                        set_pending_restart_task(Some(wait_task.abort_handle()));
+                        status.pending_restart = true;
+                        crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+                            status: status.clone(),
+                        });
+                    }
                 }
-                Json(status).into_response()
+
+                let mut resp = Json(status.clone()).into_response();
+                // 发起 Token 热更新的当前窗口/标签页立即拿到新会话 Cookie，避免把自己锁死；
+                // 其他所有设备/旧标签页/旧 SSE 仍会立即 401 并进入全屏锁定页。
+                if !no_token
+                    && !port_changed
+                    && !host_changed
+                    && !should_restart
+                    && !restart_when_idle
+                {
+                    if let Some(ref tok) = status.token {
+                        let cookie =
+                            crate::auth_token::build_browser_session_cookie(&state, tok, is_tls);
+                        if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+                            resp.headers_mut()
+                                .insert(axum::http::header::SET_COOKIE, value);
+                        }
+                    }
+                }
+                resp
             }
             Err(err) => json_error(axum::http::StatusCode::BAD_REQUEST, err).into_response(),
         };
@@ -1427,17 +1893,8 @@ pub(crate) async fn post_remote_access(
     }
 
     let host = body.host.trim().to_string();
-    if host.is_empty()
-        || host.len() > 255
-        || host
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch == '/' || ch == '\\')
-    {
-        return json_error(
-            axum::http::StatusCode::BAD_REQUEST,
-            "listen address is empty or invalid",
-        )
-        .into_response();
+    if let Err(err) = crate::cidr_host::HostBindSpec::parse(&host) {
+        return json_error(axum::http::StatusCode::BAD_REQUEST, err).into_response();
     }
     if body.port == 0 {
         return json_error(axum::http::StatusCode::BAD_REQUEST, "port must be 1-65535")
@@ -1542,15 +1999,18 @@ pub(crate) async fn post_remote_access(
         }
     }
 
+    let extra_allowed_cidrs = crate::cidr_host::compile_allowlist(&host).map(std::sync::Arc::new);
     let mut aborts = Vec::new();
     let router_primary = router.clone();
     let tls_primary = state.live_tls.clone();
+    let cidrs_primary = extra_allowed_cidrs.clone();
     let task_primary = tokio::spawn(async move {
-        if let Err(err) = crate::tls_server::serve_listener_with_tls(
+        if let Err(err) = crate::tls_server::serve_listener_with_tls_and_cidrs(
             primary_listener,
             router_primary,
             tls_primary,
             None,
+            cidrs_primary,
         )
         .await
         {
@@ -1562,12 +2022,14 @@ pub(crate) async fn post_remote_access(
     if let Some(secondary) = secondary_listener {
         let router_secondary = router.clone();
         let tls_secondary = state.live_tls.clone();
+        let cidrs_secondary = extra_allowed_cidrs.clone();
         let task_secondary = tokio::spawn(async move {
-            if let Err(err) = crate::tls_server::serve_listener_with_tls(
+            if let Err(err) = crate::tls_server::serve_listener_with_tls_and_cidrs(
                 secondary,
                 router_secondary,
                 tls_secondary,
                 None,
+                cidrs_secondary,
             )
             .await
             {
@@ -1947,6 +2409,9 @@ pub struct DesktopSettingsPayload {
     /// 保留当前上下文；关闭时沿用“下一轮生效/延后”的旧行为。
     #[serde(default)]
     pub runtime_model_switch: bool,
+    /// 聊天输入栏与顶部模型按钮右侧是否显示提供商标签（默认关闭）
+    #[serde(default)]
+    pub show_provider_in_model_label: bool,
     /// 开机自启（静默到托盘，不闪窗口）。
     #[serde(default)]
     pub autostart: bool,
@@ -1978,6 +2443,7 @@ impl Default for DesktopSettingsPayload {
             header_fold_enabled: false,
             github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
+            show_provider_in_model_label: false,
             autostart: false,
             autostart_error: None,
             hide_taskbar_icon: false,
@@ -2009,6 +2475,8 @@ pub struct DesktopSettingsUpdate {
     pub github_coauthor: Option<bool>,
     #[serde(default)]
     pub runtime_model_switch: Option<bool>,
+    #[serde(default)]
+    pub show_provider_in_model_label: Option<bool>,
     #[serde(default)]
     pub autostart: Option<bool>,
     #[serde(default)]
@@ -2165,6 +2633,10 @@ fn desktop_settings_from_object(
             .get("runtime_model_switch")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        show_provider_in_model_label: root
+            .get("show_provider_in_model_label")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         autostart: root
             .get("autostart")
             .and_then(serde_json::Value::as_bool)
@@ -2246,9 +2718,17 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(enabled) = update.runtime_model_switch {
         current.runtime_model_switch = enabled;
     }
+    if let Some(enabled) = update.show_provider_in_model_label {
+        current.show_provider_in_model_label = enabled;
+    }
+    let autostart_changed = update
+        .autostart
+        .is_some_and(|enabled| enabled != current.autostart);
     if let Some(enabled) = update.autostart {
         current.autostart = enabled;
-        current.autostart_error = None;
+        if autostart_changed {
+            current.autostart_error = None;
+        }
     }
     if let Some(enabled) = update.hide_taskbar_icon {
         current.hide_taskbar_icon = enabled;
@@ -2257,7 +2737,7 @@ pub(crate) fn merge_desktop_settings_at(
         current.toggle_shortcut = shortcut.clone();
     }
     let normalized = normalize_desktop_settings(current);
-    if update.autostart.is_some() {
+    if autostart_changed {
         root.remove("autostart_error");
     }
     root.insert(
@@ -2299,6 +2779,10 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "runtime_model_switch".to_string(),
         serde_json::Value::Bool(normalized.runtime_model_switch),
+    );
+    root.insert(
+        "show_provider_in_model_label".to_string(),
+        serde_json::Value::Bool(normalized.show_provider_in_model_label),
     );
     root.insert(
         "autostart".to_string(),
@@ -2512,7 +2996,7 @@ pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoRes
     if !runtime_cfg.is_precompute() {
         jeikcode_capabilities::compaction::cancel_all_active_precomputes_and_purge();
     }
-    let _ = crate::reload_mcp_and_live_runtime(&state, true, None).await;
+    let _ = crate::reconcile_mcp_change(&state, true, None, None).await;
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     crate::publish_global(crate::GlobalWireEvent::ContextSettingsChanged {
         settings: context_settings,
@@ -2577,6 +3061,9 @@ mod tests {
             compat: Default::default(),
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }
@@ -2706,6 +3193,22 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_literals_filter_linux_brd_and_macos_broadcast() {
+        let linux_blob = b"2: eth0    inet 10.126.126.50/24 brd 10.126.126.255 scope global eth0\n\
+                           3: lo      inet 127.0.0.1/8 scope host lo\n";
+        assert_eq!(
+            collect_ipv4_literals(linux_blob),
+            vec!["10.126.126.50".to_string()]
+        );
+
+        let mac_blob = b"\tinet 192.168.5.50 netmask 0xffffff00 broadcast 192.168.5.255\n";
+        assert_eq!(
+            collect_ipv4_literals(mac_blob),
+            vec!["192.168.5.50".to_string()]
+        );
+    }
+
+    #[test]
     fn ipv6_literals_extract_gua_and_ula_skip_link_local() {
         let blob = b"IPv6 Address. . . . . . . . . . . : 2409:8a00:1234:5678::1\r\n\
                      Temporary IPv6 Address. . . . . . : 2409:8a00:1234:5678:abcd:ef01:2345:6789\r\n\
@@ -2744,6 +3247,28 @@ mod tests {
     fn access_urls_formats_ipv6_with_brackets() {
         let url = format_access_url("2409:8a00:1::1", 13457, Some("anhuang"), false);
         assert_eq!(url, "http://[2409:8a00:1::1]:13457/?token=anhuang");
+    }
+
+    #[test]
+    fn access_hosts_for_bind_returns_ipv6_loopback_when_allowed() {
+        assert_eq!(
+            access_hosts_for_bind("127.0.0.1/32,::1/128"),
+            vec!["127.0.0.1".to_string(), "::1".to_string()]
+        );
+        assert_eq!(access_hosts_for_bind("::1/128"), vec!["::1".to_string()]);
+        assert_eq!(
+            access_hosts_for_bind("127.0.0.1/32"),
+            vec!["127.0.0.1".to_string()]
+        );
+        assert_eq!(access_hosts_for_bind("::1"), vec!["::1".to_string()]);
+        assert_eq!(access_hosts_for_bind("[::1]"), vec!["::1".to_string()]);
+        assert_eq!(
+            access_urls("127.0.0.1/32,::1/128", 13461, Some("tok"), false),
+            vec![
+                "http://127.0.0.1:13461/?token=tok".to_string(),
+                "http://[::1]:13461/?token=tok".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2972,7 +3497,7 @@ mod tests {
             .await
             .expect("same-port token update returned");
         assert_eq!(state.webui_tokens.display().as_deref(), Some("user-token"));
-        assert!(state.webui_tokens.is_valid("old-token"));
+        assert!(!state.webui_tokens.is_valid("old-token"));
         assert!(state.webui_tokens.is_valid("user-token"));
         assert!(state.is_token_enforced());
         let saved = std::fs::read_to_string(webui_listen_pref_path()).unwrap();
@@ -3196,6 +3721,34 @@ mod tests {
     }
 
     #[test]
+    fn desktop_settings_provider_label_defaults_off_and_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+        std::fs::write(&path, r#"{"close_action":"tray"}"#).unwrap();
+        assert!(!super::load_desktop_settings_payload_at(&path).show_provider_in_model_label);
+
+        for enabled in [true, false] {
+            let update = serde_json::from_value(serde_json::json!({
+                "show_provider_in_model_label": enabled,
+            }))
+            .unwrap();
+            let saved = super::merge_desktop_settings_at(&path, &update);
+            assert_eq!(saved.show_provider_in_model_label, enabled);
+            assert_eq!(saved.close_action, "tray");
+
+            super::merge_desktop_settings_at(
+                &path,
+                &super::DesktopSettingsUpdate {
+                    header_fold_enabled: Some(true),
+                    ..Default::default()
+                },
+            );
+            let reloaded = super::load_desktop_settings_payload_at(&path);
+            assert_eq!(reloaded.show_provider_in_model_label, enabled);
+        }
+    }
+
+    #[test]
     fn desktop_settings_autostart_error_round_trip_and_clears_on_toggle() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("desktop-settings.json");
@@ -3219,6 +3772,17 @@ mod tests {
             },
         );
         assert_eq!(preserved.autostart_error, loaded.autostart_error);
+
+        // Saving with the same autostart value (e.g. pressing Ctrl+S on another tab)
+        // must not erase an unresolved autostart error without re-applying it.
+        let unchanged = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                autostart: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unchanged.autostart_error, loaded.autostart_error);
 
         // Toggling autostart clears any stale error so the host can report the new attempt cleanly.
         let cleared = super::merge_desktop_settings_at(

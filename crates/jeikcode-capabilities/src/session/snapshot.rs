@@ -308,7 +308,7 @@ impl SnapshotHook {
                 drop(_guard);
                 // Let a burst of progress calls collapse into one write: only
                 // the latest snapshot is meaningful, a queued old one is not.
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                std::thread::sleep(std::time::Duration::from_millis(250));
                 if pending
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -350,11 +350,12 @@ impl SnapshotHook {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                let join = handle.spawn_blocking(job);
-                self.inflight_jobs
+                let mut jobs = self
+                    .inflight_jobs
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(join);
+                    .unwrap_or_else(|error| error.into_inner());
+                jobs.retain(|job| !job.is_finished());
+                jobs.push(handle.spawn_blocking(job));
             }
             Err(_) => job(),
         }

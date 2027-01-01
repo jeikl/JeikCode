@@ -32,6 +32,7 @@ pub mod process;
 pub mod provider_panel;
 pub mod proxy_picker;
 pub mod rewind;
+mod select_picker;
 pub mod session_picker;
 pub mod tasks;
 pub mod tokens;

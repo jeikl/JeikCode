@@ -86,9 +86,10 @@ test('cold start paints the server checklist and ignores a replayed user and tex
   const disk = [
     { id: 'u-4', role: 'user', parts: [{ kind: 'text' as const, text: '改用 sqlite' }] },
     {
+      id: 'a-4',
       role: 'assistant',
       parts: [
-        { kind: 'text' as const, text: '上一轮正文' },
+        { kind: 'text' as const, text: '上一轮正文', id: 'a-4:1:text', rev: 1 },
         { kind: 'tool' as const, tool: { id: 't1', name: 'todowrite', args: '{}', status: 'done' as const } },
       ],
     },
@@ -103,7 +104,7 @@ test('cold start paints the server checklist and ignores a replayed user and tex
   assert.equal(afterUser.filter((message) => message.role === 'user').length, 1);
   assert.equal(afterUser[afterUser.length - 1]?.role, 'assistant');
 
-  const afterText = paintAssistantText(afterUser, '上一轮正文', true);
+  const afterText = paintAssistantText(afterUser, '上一轮正文', true, 'a-4', 'a-4:1:text', 1);
   assert.equal(afterText, afterUser);
 });
 
@@ -146,23 +147,24 @@ test('an incremental todo event keeps the hydrated plan', () => {
 
 test('paintAssistantReasoning dedupes replayed thinking blocks completely', () => {
   const messages = [{
+    id: 'm-think',
     role: 'assistant',
     parts: [
-      { kind: 'reasoning' as const, text: '这是第一段深度思考过程' },
+      { kind: 'reasoning' as const, text: '这是第一段深度思考过程', id: 'm-think:1:reasoning', rev: 1 },
       { kind: 'tool' as const, tool: { id: 'call_1', name: 'read', status: 'done' as const } },
-      { kind: 'reasoning' as const, text: '这是第二段思考过程' },
+      { kind: 'reasoning' as const, text: '这是第二段思考过程', id: 'm-think:3:reasoning', rev: 1 },
     ],
   }];
 
-  // 1. 重放完全相同的思考块，绝对不应增加新的 reasoning part
-  const replayed1 = paintAssistantReasoning(messages, '这是第一段深度思考过程', true);
+  // 1. 按 7.7+ 身份协议重放相同思考块，不应增加新的 reasoning part
+  const replayed1 = paintAssistantReasoning(messages, '这是第一段深度思考过程', true, 'm-think', 'm-think:1:reasoning', 1);
   assert.equal(replayed1[0]?.parts.filter((p) => p.kind === 'reasoning').length, 2);
 
-  const replayed2 = paintAssistantReasoning(messages, '这是第二段思考过程', true);
+  const replayed2 = paintAssistantReasoning(messages, '这是第二段思考过程', true, 'm-think', 'm-think:3:reasoning', 1);
   assert.equal(replayed2[0]?.parts.filter((p) => p.kind === 'reasoning').length, 2);
 
-  // 2. 重放已有思考块的子集/前缀，也绝不应增加新的 reasoning part
-  const replayedSub = paintAssistantReasoning(messages, '这是第二段思考', true);
+  // 2. 重放已有思考块的子集/前缀，也不应增加新的 reasoning part
+  const replayedSub = paintAssistantReasoning(messages, '这是第二段思考', true, 'm-think', 'm-think:3:reasoning', 1);
   assert.equal(replayedSub[0]?.parts.filter((p) => p.kind === 'reasoning').length, 2);
 });
 
@@ -328,25 +330,43 @@ test('late deltas keep their owning round above a mid-turn steer bubble', () => 
 });
 
 test('streamed markdown keeps paragraph breaks when whitespace arrives as its own delta', () => {
-  // 真实流序：正文 → "\n\n"（独立 delta）→ 下一条列表项。
-  // 空白 delta 被吞会让列表/段落粘连，就是“首帧乱排、刷新后正常”的根因。
-  let canvas = paintAssistantText([], '一、顶层开关是活的语义', true);
-  canvas = paintAssistantText(canvas, '\n\n', true);
-  canvas = paintAssistantText(canvas, '1. 对外 schema 只暴露 hunk 级', true);
-  canvas = paintAssistantText(canvas, '\n\n', true);
-  canvas = paintAssistantText(canvas, '2. 但底层也接受顶层开关', true);
+  // 真实实时流序（replay = false）：正文 → "\n\n"（独立 delta）→ 下一条列表项。
+  let canvas = paintAssistantText([], '一、顶层开关是活的语义', false, 'm-ws', 'm-ws:1:text');
+  canvas = paintAssistantText(canvas, '\n\n', false, 'm-ws', 'm-ws:1:text');
+  canvas = paintAssistantText(canvas, '1. 对外 schema 只暴露 hunk 级', false, 'm-ws', 'm-ws:1:text');
+  canvas = paintAssistantText(canvas, '\n\n', false, 'm-ws', 'm-ws:1:text');
+  canvas = paintAssistantText(canvas, '2. 但底层也接受顶层开关', false, 'm-ws', 'm-ws:1:text');
   const text = (canvas[0]?.parts ?? []).map((part) => part.text ?? '').join('');
   assert.equal(
     text,
     '一、顶层开关是活的语义\n\n1. 对外 schema 只暴露 hunk 级\n\n2. 但底层也接受顶层开关',
   );
-  // 同一段空白重复到达（重放）不得叠加空行：
-  // 画布末尾已是空白时不再追加（否则空行滚雪球）。
-  const endsWithBreak = paintAssistantText([], '段落一\n\n', true);
-  const replayed = paintAssistantText(endsWithBreak, '\n\n', true);
+  // 7.7+ 回放携带 part_id + part_rev：同一累积帧重放幂等，不会叠加空行。
+  const endsWithBreak = paintAssistantText([], '段落一\n\n', true, 'm-ws-r', 'm-ws-r:1:text', 1);
+  const replayed = paintAssistantText(endsWithBreak, '段落一\n\n', true, 'm-ws-r', 'm-ws-r:1:text', 1);
   assert.equal(
     (replayed[0]?.parts ?? []).map((part) => part.text ?? '').join(''),
     '段落一\n\n',
+  );
+});
+
+test('live streaming without part_rev preserves repeated 4+ char tokens verbatim', () => {
+  let canvas = paintAssistantText([], 'return', false, 'm-live', 'm-live:1:text');
+  canvas = paintAssistantText(canvas, 'return', false, 'm-live', 'm-live:1:text');
+  canvas = paintAssistantText(canvas, 'true', false, 'm-live', 'm-live:1:text');
+  canvas = paintAssistantText(canvas, 'true', false, 'm-live', 'm-live:1:text');
+  canvas = paintAssistantText(canvas, '长会话刷新。', false, 'm-live', 'm-live:1:text');
+  canvas = paintAssistantText(canvas, '长会话刷新。', false, 'm-live', 'm-live:1:text');
+  assert.equal(
+    (canvas[0]?.parts[0] as { text: string }).text,
+    'returnreturntruetrue长会话刷新。长会话刷新。',
+  );
+
+  let reasoning = paintAssistantReasoning([], '检查状态。', false, 'm-r', 'm-r:1:reasoning');
+  reasoning = paintAssistantReasoning(reasoning, '检查状态。', false, 'm-r', 'm-r:1:reasoning');
+  assert.equal(
+    (reasoning[0]?.parts[0] as { text: string }).text,
+    '检查状态。检查状态。',
   );
 });
 
@@ -1884,65 +1904,19 @@ test('part_rev applies each wire part event exactly once', () => {
   assert.equal(freshParts[0].rev, 2);
 });
 
-test('live repeated long text/reasoning blob is not concatenated twice', () => {
+test('replayed repeated long text/reasoning blob is deduped by part_rev', () => {
   const blob =
     '我先查“右栏大纲”和主画布窗口的数据来源：是 SessionDetail.turns 只按当前窗口生成，还是前端把大纲覆盖成了 tail window。随后用新成品在隔离实例复现长会话刷新。';
   let msgs: any[] = [];
-  msgs = paintAssistantReasoning(msgs, blob, false, 'm-live', 'm-live:1:reasoning');
-  msgs = paintAssistantReasoning(msgs, blob, false, 'm-live', 'm-live:1:reasoning');
+  msgs = paintAssistantReasoning(msgs, blob, true, 'm-live', 'm-live:1:reasoning', 1);
+  msgs = paintAssistantReasoning(msgs, blob, true, 'm-live', 'm-live:1:reasoning', 1);
   assert.equal(msgs[0].parts.length, 1);
   assert.equal(msgs[0].parts[0].text, blob);
-  msgs = paintAssistantText(msgs, blob, false, 'm-live', 'm-live:2:text');
-  msgs = paintAssistantText(msgs, blob, false, 'm-live', 'm-live:2:text');
+  msgs = paintAssistantText(msgs, blob, true, 'm-live', 'm-live:2:text', 1);
+  msgs = paintAssistantText(msgs, blob, true, 'm-live', 'm-live:2:text', 1);
   const textParts = msgs[0].parts.filter((p: any) => p.kind === 'text');
   assert.equal(textParts.length, 1);
   assert.equal(textParts[0].text, blob);
-});
-
-test('a mid-token suffix part cannot duplicate the disk body', () => {
-  // The disk snapshot stores ONE complete body. The live/replay stream can
-  // split it at a token boundary; the second part starts at `urns` / `条`,
-  // which is why the UI looked like it "swallowed" the first character.
-  const body =
-    '我先查“右栏大纲”和主画布窗口的数据来源：是 `SessionDetail.turns` 只按当前窗口生成，还是前端把大纲覆盖成了 tail window。随后用新成品在隔离实例复现长会话刷新。';
-  const prefix = body.slice(0, body.indexOf('长会话刷新'));
-  const suffix = body.slice(body.indexOf('长会话刷新'));
-  // `SessionDetail.turns` has no `.length`; start at the mid-token `urns`.
-  const midTokenSuffix = body.slice(body.indexOf('urns'));
-
-  let msgs: any[] = [];
-  msgs = paintAssistantText(msgs, prefix, false, 'm-mid', 'm-mid:1:text');
-  msgs = paintAssistantText(msgs, body, true, 'm-mid', 'm-mid:2:text');
-  msgs = paintAssistantText(msgs, suffix, false, 'm-mid', 'm-mid:3:text');
-  let textParts = msgs[0].parts.filter((p: any) => p.kind === 'text');
-  assert.equal(textParts.length, 1);
-  assert.equal(textParts[0].text, body);
-
-  let msgs2: any[] = [];
-  msgs2 = paintAssistantText(msgs2, body, false, 'm-mid2', 'm-mid2:1:text');
-  msgs2 = paintAssistantText(msgs2, midTokenSuffix, false, 'm-mid2', 'm-mid2:2:text');
-  textParts = msgs2[0].parts.filter((p: any) => p.kind === 'text');
-  assert.equal(textParts.length, 1);
-  assert.equal(textParts[0].text, body);
-
-  const body2 =
-    '我先从 13461 的真实会话取 SessionDetail，对比 turns.length、message_count 和当前窗口，确认是服务端只返回了 2-3 条，还是前端把它裁掉了。';
-  const mid2 = body2.slice(body2.indexOf('urns.length'));
-  let msgs3: any[] = [];
-  msgs3 = paintAssistantText(msgs3, body2, false, 'm-mid3', 'm-mid3:1:text');
-  msgs3 = paintAssistantText(msgs3, mid2, false, 'm-mid3', 'm-mid3:2:text');
-  textParts = msgs3[0].parts.filter((p: any) => p.kind === 'text');
-  assert.equal(textParts.length, 1);
-  assert.equal(textParts[0].text, body2);
-
-  // The user's second report: the short `3 条，还是...` tail was replayed.
-  const shortTail = body2.slice(body2.indexOf('3 条'));
-  let msgs4: any[] = [];
-  msgs4 = paintAssistantText(msgs4, body2, false, 'm-mid4', 'm-mid4:1:text');
-  msgs4 = paintAssistantText(msgs4, shortTail, false, 'm-mid4', 'm-mid4:2:text');
-  textParts = msgs4[0].parts.filter((p: any) => p.kind === 'text');
-  assert.equal(textParts.length, 1);
-  assert.equal(textParts[0].text, body2);
 });
 
 test('coalesceRoundParts concatenates identified parts in order without content dedupe', () => {
@@ -1956,7 +1930,7 @@ test('coalesceRoundParts concatenates identified parts in order without content 
   assert.deepEqual((out[0] as any).ids, ['m:3:text']);
 });
 
-test('coalesceRoundParts collapses identical long replayed text/reasoning blobs', () => {
+test('coalesceRoundParts keeps same-round parts in order without content dedupe when rev is omitted', () => {
   const blob =
     '我先查“右栏大纲”和主画布窗口的数据来源：是 SessionDetail.turns 只按当前窗口生成，还是前端把大纲覆盖成了 tail window。随后用新成品在隔离实例复现长会话刷新。';
   const parts: any[] = [
@@ -1968,9 +1942,9 @@ test('coalesceRoundParts collapses identical long replayed text/reasoning blobs'
   ];
   const out = coalesceRoundParts(parts);
   assert.equal(out.length, 3);
-  assert.equal((out[0] as any).text, blob);
+  assert.equal((out[0] as any).text, blob + blob);
   assert.deepEqual((out[0] as any).ids, ['m-1:3:reasoning']);
-  assert.equal((out[2] as any).text, blob);
+  assert.equal((out[2] as any).text, blob + blob);
   assert.deepEqual((out[2] as any).ids, ['m-1:5:text']);
 });
 

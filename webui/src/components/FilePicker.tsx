@@ -8,6 +8,7 @@ import { listDir } from '../api';
 import { fsBreadcrumbs, joinFsChild, stripExtendedPathPrefix } from '../lib/displayPath';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { useT } from '../settings';
+import { FileTypeIcon } from './FileIcons';
 
 interface FilePickerProps {
   /** Initial directory to browse (typically the current cwd). */
@@ -94,14 +95,14 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
               {!loading &&
                 dirs.map((d) => (
                   <button key={'d:' + d} class="dir-item" onClick={() => enterDir(d)}>
-                    <span aria-hidden="true">▸</span>
+                    <FileTypeIcon name={d} isDir={true} size={14} />
                     <span>{d}</span>
                   </button>
                 ))}
               {!loading &&
                 files.map((f) => (
                   <button key={'f:' + f} class="dir-item file-item" onClick={() => pickFile(f)}>
-                    <span aria-hidden="true">·</span>
+                    <FileTypeIcon name={f} isDir={false} size={14} />
                     <span>{f}</span>
                   </button>
                 ))}

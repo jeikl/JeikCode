@@ -7,38 +7,46 @@ import {
   sortProviderGroupsByAccountId,
 } from './modelSort.ts';
 
-test('sortProviderGroups prioritizes selected provider, then recent active, then recent created', () => {
+test('sortProviderGroups prioritizes selected provider, then freshly added empty providers, then frequency, then recent active', () => {
   const groups = [
     {
-      account: { id: 'alpha', last_used_at: null, created_at: 100 },
-      models: [{ name: 'alpha/m1', is_default: false, last_used_at: null, created_at: 100 }],
+      account: { id: 'alpha', last_used_at: null, created_at: 100, use_count: 0 },
+      models: [{ name: 'alpha/m1', is_default: false, last_used_at: null, created_at: 100, use_count: 0 }],
     },
     {
-      account: { id: 'zeta-new', last_used_at: null, created_at: 500 },
-      models: [{ name: 'zeta-new/m1', is_default: false, last_used_at: null, created_at: 500 }],
+      account: { id: 'fresh-empty-1', last_used_at: null, created_at: 500, use_count: 0 },
+      models: [],
     },
     {
-      account: { id: 'beta-active', last_used_at: 300, created_at: 10 },
-      models: [{ name: 'beta-active/m1', is_default: false, last_used_at: 300, created_at: 10 }],
+      account: { id: 'fresh-empty-2', last_used_at: null, created_at: 600, use_count: 0 },
+      models: [],
     },
     {
-      account: { id: 'gamma-selected', last_used_at: 50, created_at: 50 },
-      models: [{ name: 'gamma-selected/m1', is_default: true, last_used_at: 50, created_at: 50 }],
+      account: { id: 'frequent-older', last_used_at: 200, created_at: 10, use_count: 5 },
+      models: [{ name: 'frequent-older/m1', is_default: false, last_used_at: 200, created_at: 10, use_count: 5 }],
+    },
+    {
+      account: { id: 'recent-less-used', last_used_at: 300, created_at: 10, use_count: 2 },
+      models: [{ name: 'recent-less-used/m1', is_default: false, last_used_at: 300, created_at: 10, use_count: 2 }],
+    },
+    {
+      account: { id: 'gamma-selected', last_used_at: 50, created_at: 50, use_count: 1 },
+      models: [{ name: 'gamma-selected/m1', is_default: true, last_used_at: 50, created_at: 50, use_count: 1 }],
     },
   ];
 
   const sorted = sortProviderGroups(groups, (m) => m.name);
   assert.deepEqual(
     sorted.map((g) => g.account.id),
-    ['gamma-selected', 'beta-active', 'zeta-new', 'alpha'],
+    ['gamma-selected', 'fresh-empty-2', 'fresh-empty-1', 'frequent-older', 'recent-less-used', 'alpha'],
   );
 
   // When a session overrides the active model, that model's provider comes first,
-  // followed by the rest ordered by last_used_at desc -> created_at desc.
+  // followed by freshly added empty providers, then frequency desc -> recent used desc.
   const overridden = sortProviderGroups(groups, (m) => m.name, 'alpha/m1');
   assert.deepEqual(
     overridden.map((g) => g.account.id),
-    ['alpha', 'beta-active', 'gamma-selected', 'zeta-new'],
+    ['alpha', 'fresh-empty-2', 'fresh-empty-1', 'frequent-older', 'recent-less-used', 'gamma-selected'],
   );
 });
 
@@ -56,30 +64,52 @@ test('adding a newer model bumps an idle legacy provider above older idle ones w
       ],
     },
     {
-      account: { id: 'used-earlier', created_at: 5, last_used_at: 200 },
-      models: [{ name: 'used-earlier/m1', is_default: false, created_at: 5, last_used_at: 200 }],
+      account: { id: 'used-earlier', created_at: 5, last_used_at: 200, use_count: 3 },
+      models: [{ name: 'used-earlier/m1', is_default: false, created_at: 5, last_used_at: 200, use_count: 3 }],
     },
   ];
 
   const sorted = sortProviderGroups(groups, (m) => m.name);
   assert.deepEqual(
     sorted.map((g) => g.account.id),
-    ['used-earlier', 'idle-with-new-model', 'idle-old'],
+    ['idle-with-new-model', 'used-earlier', 'idle-old'],
   );
 });
 
-test('sortModelsForDisplay orders selected first, then recently used, then recently added', () => {
+test('sortModelsForDisplay orders selected first, then freshly added, then frequency, then recently used', () => {
   const models = [
-    { name: 'm-a', is_default: false, last_used_at: null, created_at: 100 },
-    { name: 'm-new', is_default: false, last_used_at: null, created_at: 500 },
-    { name: 'm-used', is_default: false, last_used_at: 300, created_at: 50 },
-    { name: 'm-default', is_default: true, last_used_at: 10, created_at: 10 },
+    { name: 'm-a', is_default: false, last_used_at: null, created_at: 100, use_count: 0 },
+    { name: 'm-fresh', is_default: false, last_used_at: null, created_at: 500, use_count: 0 },
+    { name: 'm-recent', is_default: false, last_used_at: 300, created_at: 50, use_count: 1 },
+    { name: 'm-frequent', is_default: false, last_used_at: 200, created_at: 50, use_count: 4 },
+    { name: 'm-default', is_default: true, last_used_at: 10, created_at: 10, use_count: 1 },
   ];
 
   const sorted = sortModelsForDisplay(models, (m) => m.name, (m) => m.name);
   assert.deepEqual(
     sorted.map((m) => m.name),
-    ['m-default', 'm-used', 'm-new', 'm-a'],
+    ['m-default', 'm-fresh', 'm-frequent', 'm-recent', 'm-a'],
+  );
+});
+
+test('sortProviderGroups falls back to last_used_at when historical use_count is zero', () => {
+  const groups = [
+    {
+      account: { id: 'older-used', last_used_at: 100, created_at: 10, use_count: 0 },
+      models: [{ name: 'older-used/m1', is_default: false, last_used_at: 100, created_at: 10, use_count: 0 }],
+    },
+    {
+      account: { id: 'newer-used', last_used_at: 400, created_at: 10, use_count: 0 },
+      models: [{ name: 'newer-used/m1', is_default: false, last_used_at: 400, created_at: 10, use_count: 0 }],
+    },
+    {
+      account: { id: 'default-sel', last_used_at: 50, created_at: 50, use_count: 0 },
+      models: [{ name: 'default-sel/m1', is_default: true, last_used_at: 50, created_at: 50, use_count: 0 }],
+    },
+  ];
+  assert.deepEqual(
+    sortProviderGroups(groups, (m) => m.name).map((g) => g.account.id),
+    ['default-sel', 'newer-used', 'older-used'],
   );
 });
 

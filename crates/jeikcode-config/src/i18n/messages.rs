@@ -46,6 +46,11 @@ pub enum Msg<'a> {
         change: ConfigSyncChange,
         description: &'a str,
     },
+    ConfigSyncSourceTarget {
+        change: ConfigSyncChange,
+        source: &'a str,
+        target: &'a str,
+    },
     ConfigSyncUnchanged {
         skipped: bool,
     },
@@ -219,6 +224,18 @@ pub enum Msg<'a> {
     // ── Provider panel ──
     ProviderPanelTabAccounts,
     ProviderPanelTabModels,
+    ProviderPanelTabEndpoints,
+    ProviderPanelAddEndpointRow,
+    ProviderPanelEndpointsHint,
+    ProviderPanelFilteredEndpointsHint {
+        account: &'a str,
+    },
+    ProviderPanelAddEndpointTitle,
+    ProviderPanelEditEndpointTitle {
+        id: &'a str,
+    },
+    ProviderPanelEndpointFormHint,
+    ProviderPanelEndpointSaved,
     ProviderPanelEmptyAccounts,
     ProviderPanelNoMatchingAccounts,
     ProviderPanelEmptyModels,
@@ -230,6 +247,8 @@ pub enum Msg<'a> {
     },
     ProviderPanelAddModelRow,
     ProviderPanelAddProviderRow,
+    /// Localized label for the first-party custom provider entry.
+    ProviderPanelCustomProvider,
     ProviderPanelAccountsHint,
     ProviderPanelModelsHint,
     ProviderPanelFilteredModelsHint {
@@ -248,7 +267,17 @@ pub enum Msg<'a> {
     ProviderPanelAddModelTitle,
     ProviderPanelEditModelTitle,
     ProviderPanelFieldVendor,
+    ProviderPanelFieldProvider,
     ProviderPanelFieldAccount,
+    ProviderPanelFieldEndpoint,
+    ProviderPanelFieldEndpoints {
+        count: usize,
+    },
+    ProviderPanelEndpointCount {
+        count: usize,
+    },
+    ProviderPanelEndpointFullUrl,
+    ProviderPanelSaveButton,
     ProviderPanelFieldName,
     ProviderPanelFieldProtocol,
     ProviderPanelRequired,
@@ -269,6 +298,10 @@ pub enum Msg<'a> {
     ProviderPanelVisionYes,
     /// Toggle label when supports_vision is false.
     ProviderPanelVisionNo,
+    /// Read-only modality rows; these capabilities are not selectable yet.
+    ProviderPanelFieldSupportsVideo,
+    ProviderPanelFieldSupportsAudio,
+    ProviderPanelFieldSupportsRichMedia,
     /// "Is this a reasoning / thinking model?"
     ProviderPanelFieldReasoningModel,
     /// "Include reasoning history?" toggle label (shown for reasoning models).
@@ -281,6 +314,13 @@ pub enum Msg<'a> {
     ProviderPanelReasoningNo,
     ProviderPanelFieldMakeDefault,
     ProviderPanelSwitchHint,
+    ProviderPanelSearchHint,
+    ProviderPanelPickProviderTitle,
+    ProviderPanelPickAccountTitle,
+    ProviderPanelPickEndpointTitle,
+    ProviderPanelSelectHint,
+    ProviderPanelEnterSearch,
+    ProviderPanelNoMatches,
     ProviderPanelEnvHint {
         env: &'a str,
     },
@@ -310,6 +350,18 @@ pub enum Msg<'a> {
     },
     ProviderPanelUpstreamNoUrl,
     // ── Model picker ──
+    ModelPickerTitle,
+    ModelPickerSearchPlaceholder,
+    ModelsManagerTitle,
+    ModelsManagerHint,
+    ModelsAddNewRow,
+    ModelsDeleteConfirmTitle,
+    ModelsDeleteConfirmBody {
+        provider: &'a str,
+        model: &'a str,
+    },
+    ModelsDeleteConfirmYes,
+    ModelsDeleteConfirmNo,
     ModelPickerNoModelsConfigured,
     ModelPickerNoModelsMatch,
     ModelPickerNoModelsMatchQuery {
@@ -494,6 +546,7 @@ pub enum Msg<'a> {
     WelcomeTipsHeading,
     /// Welcome tip: /provider command description.
     WelcomeTipProvider,
+    WelcomeTipModels,
     /// Welcome tip: /model command description.
     WelcomeTipModel,
     /// Welcome tip: /resume command description.
@@ -1362,6 +1415,8 @@ pub enum Msg<'a> {
     CtxProvider,
     CtxCtxName,
     CtxLabelSystemPrompt,
+    CtxLabelSkillsPrompt,
+    CtxLabelMcpPrompt,
     CtxLabelToolDefs,
     CtxLabelColdZone,
     CtxLabelMessages,
@@ -1378,6 +1433,14 @@ pub enum Msg<'a> {
     CompactNothingShort,
     CompactStarting,
     CompactInterrupted,
+    CompactWindowTooSmall {
+        window: &'a str,
+        overhead: &'a str,
+    },
+    CompactModelDownshiftNote {
+        from_window: &'a str,
+        to_window: &'a str,
+    },
     CompactUnavailableDuringSync,
     CompactUnavailableDuringResync,
     LocalRuntimeRestorePending,
@@ -1654,6 +1717,8 @@ pub enum Msg<'a> {
     CliAboutMcpLogin,
     CliAboutMcpLogout,
     CliHelpContinue,
+    CliHelpResume,
+    CliHelpInitialPrompt,
     CliHelpProvider,
     CliHelpModel,
     CliHelpLang,

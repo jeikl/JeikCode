@@ -10,6 +10,7 @@ import {
   type GitRepoInfo,
 } from '../api.ts';
 import { gitPanelFingerprint, toolTouchesWorktree } from './gitRefresh.ts';
+import { recordPerfSpan } from './perfMonitor.ts';
 
 export { toolTouchesWorktree };
 
@@ -104,6 +105,7 @@ interface InflightControl {
   running: boolean;
   needsFollowup: boolean;
   debounceTimer: number | null;
+  abortController: AbortController | null;
 }
 
 class ProjectGitManager {
@@ -290,20 +292,21 @@ class ProjectGitManager {
       reason?: string;
       forceAll?: boolean;
       filterBranch?: string;
+      debounceMs?: number;
     } = {},
   ): Promise<void> {
     const key = this.normalizeKey(cwd);
     const now = Date.now();
-    // Multiple GitPanel mounts/subscriptions can schedule the same initial
-    // refresh back-to-back. Coalesce them unless this is an explicit force-all
-    // mutation/remote invalidation.
-    if (!options.forceAll && now - (this.lastScheduledRefresh.get(key) ?? 0) < 2000) {
+    // Multiple GitPanel mounts/subscriptions or rapid agent tool edits can
+    // schedule refreshes back-to-back. Coalesce non-forced refreshes within
+    // a 15s window; explicit user mutations (`forceAll: true`) still run.
+    if (!options.forceAll && now - (this.lastScheduledRefresh.get(key) ?? 0) < 15000) {
       return Promise.resolve();
     }
     this.lastScheduledRefresh.set(key, now);
     let inflight = this.inflights.get(key);
     if (!inflight) {
-      inflight = { running: false, needsFollowup: false, debounceTimer: null };
+      inflight = { running: false, needsFollowup: false, debounceTimer: null, abortController: null };
       this.inflights.set(key, inflight);
     }
 
@@ -317,13 +320,19 @@ class ProjectGitManager {
       if (!ctrl) return;
 
       if (ctrl.running) {
-        // Duplicate mount/effect requests share the in-flight result. Only a
-        // force-all invalidation (mutation/remote event) needs a follow-up run.
-        if (options.forceAll) ctrl.needsFollowup = true;
+        // Coalesce duplicate or invalidating refreshes behind the active run
+        // instead of aborting and re-spawning git subprocesses repeatedly.
+        if (options.forceAll) {
+          ctrl.needsFollowup = true;
+        }
         return;
       }
 
       ctrl.running = true;
+      const runStarted = performance.now();
+      const abortController = typeof AbortController === 'function' ? new AbortController() : null;
+      ctrl.abortController = abortController;
+      const signal = abortController?.signal;
       const prevState = this.getState(key);
       const isInitialSilent = prevState.branches !== null && prevState.gitStatus !== null;
 
@@ -337,8 +346,8 @@ class ProjectGitManager {
 
         // 阶段一：并行拉取 Status 与 Branches
         const [branchRes, statusRes] = await Promise.all([
-          fetchGitBranches(effectiveCwd),
-          fetchGitStatus(effectiveCwd),
+          fetchGitBranches(effectiveCwd, signal),
+          fetchGitStatus(effectiveCwd, signal),
         ]);
 
         const currentHeadCommit = statusRes.staged[0] ? undefined : undefined;
@@ -372,6 +381,7 @@ class ProjectGitManager {
             cwd: effectiveCwd,
             branch: effectiveBranchFilter === 'all' ? undefined : effectiveBranchFilter,
             limit: 80,
+            signal,
           });
           newCommits = graphRes.commits;
         }
@@ -412,7 +422,11 @@ class ProjectGitManager {
         this.states.set(key, nextState);
         this.saveToStorage(key, nextState);
         this.notify(key);
+        recordPerfSpan('git_refresh', performance.now() - runStarted, newCommits.length, options.reason || 'auto');
       } catch (err: unknown) {
+        if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
         const cur = this.getState(key);
         this.states.set(key, { ...cur, loading: false, error: message });
@@ -420,11 +434,15 @@ class ProjectGitManager {
       } finally {
         const ctrlAfter = this.inflights.get(key);
         if (ctrlAfter) {
+          if (ctrlAfter.abortController === abortController) {
+            ctrlAfter.abortController = null;
+          }
           ctrlAfter.running = false;
           if (ctrlAfter.needsFollowup) {
             ctrlAfter.needsFollowup = false;
-            // 排队追踪执行，立即发起
-            this.scheduleRefresh(key, { immediate: true, reason: 'followup' });
+            // Coalesce followup without forcing a full git graph reload unless
+            // branches/ahead/behind actually moved.
+            this.scheduleRefresh(key, { immediate: false, forceAll: false, debounceMs: 1000, reason: 'followup' });
           }
         }
       }
@@ -438,7 +456,7 @@ class ProjectGitManager {
           if (inflight) inflight.debounceTimer = null;
           await run();
           resolve();
-        }, 500); // 500ms 纯事件驱动防抖
+        }, options.debounceMs ?? 500);
       });
     }
   }
@@ -480,7 +498,12 @@ class ProjectGitManager {
 
       // 如果当前 activeRepoRoot 发生有效切换，或者根目录此前判定为非 repo 但实际上发现了子 repo
       if (switchedRepo || (cur.branches && !cur.branches.is_repo && res.repos.length > 0)) {
-        this.scheduleRefresh(key, { immediate: true, forceAll: true, reason: 'repo_activated' });
+        this.scheduleRefresh(key, {
+          immediate: false,
+          debounceMs: 140,
+          forceAll: true,
+          reason: 'repo_activated',
+        });
       }
     } catch {
       // 忽略多仓库探测失败

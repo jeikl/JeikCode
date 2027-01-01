@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSessionChunks,
+  diffSessionChunks,
+  flushPendingPersist,
   getMemorySession,
   getSessionCache,
+  getSessionCacheStats,
   hasMemorySession,
   mergeCachePatch,
   writeSessionCache,
@@ -117,6 +121,23 @@ test('writeSessionCache rejects a stale revision and keeps the newer canvas', as
   await clearAllSessionCache();
 });
 
+test('sessionCache L1 evicts old sessions once byte budget is exceeded while keeping newest', async () => {
+  await clearAllSessionCache();
+  // Each message text is ~10M chars -> ~20 MB in estimateCachedBytes; 3 entries exceed 48 MiB.
+  const bigText = 'a'.repeat(10 * 1024 * 1024);
+  writeSessionCache('proj-mem', 's1', { messages: [{ role: 'assistant', parts: [{ kind: 'text', text: bigText }] }] });
+  writeSessionCache('proj-mem', 's2', { messages: [{ role: 'assistant', parts: [{ kind: 'text', text: bigText }] }] });
+  assert.equal(hasMemorySession('proj-mem', 's1'), true);
+  assert.equal(hasMemorySession('proj-mem', 's2'), true);
+
+  writeSessionCache('proj-mem', 's3', { messages: [{ role: 'assistant', parts: [{ kind: 'text', text: bigText }] }] });
+  assert.equal(hasMemorySession('proj-mem', 's1'), false, 'oldest multi-MB session should evict from L1');
+  assert.equal(hasMemorySession('proj-mem', 's2'), true);
+  assert.equal(hasMemorySession('proj-mem', 's3'), true);
+
+  await clearAllSessionCache();
+});
+
 // ============================================================================
 // 字段合并：undefined = 保留，null = 清空
 // ============================================================================
@@ -217,4 +238,41 @@ test('mergeCachePatch resets inherited lastSeq when operationId changes and clea
 
   const clearedSeq = mergeCachePatch('p-op', 's-op', nextOp, { lastSeq: null });
   assert.equal(clearedSeq.lastSeq, undefined);
+});
+
+test('chunked L2 persistence isolates metadata updates, appends, prepends, and truncations', () => {
+  const mkRows = (start: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `m-${start + i}`,
+      role: (start + i) % 2 === 0 ? 'user' : 'assistant',
+      parts: [{ kind: 'text', text: `row-${start + i}` }],
+    }));
+
+  const base = mkRows(48, 100);
+  const chunks1 = buildSessionChunks(base, 48);
+  assert.equal(chunks1.length, 3);
+  const sigs1 = new Map(chunks1.map((c) => [c.bucket, c.sig]));
+
+  // Identical rows: zero dirty chunks even when metadata changes.
+  const sameDiff = diffSessionChunks(sigs1, buildSessionChunks(base, 48));
+  assert.equal(sameDiff.dirty.length, 0);
+  assert.equal(sameDiff.removedBuckets.length, 0);
+
+  // Append 1 row: only the tail bucket is dirty.
+  const appended = [...base, ...mkRows(148, 1)];
+  const appendDiff = diffSessionChunks(sigs1, buildSessionChunks(appended, 48));
+  assert.deepEqual(appendDiff.dirty.map((c) => c.bucket), [3]);
+  assert.equal(appendDiff.removedBuckets.length, 0);
+
+  // Prepend 48 older rows (`historyOffset: 48 -> 0`): only new bucket 0 is dirty.
+  const prepended = [...mkRows(0, 48), ...base];
+  const prependDiff = diffSessionChunks(sigs1, buildSessionChunks(prepended, 0));
+  assert.deepEqual(prependDiff.dirty.map((c) => c.bucket), [0]);
+  assert.equal(prependDiff.removedBuckets.length, 0);
+
+  // Truncate back to 48 rows: obsolete tail buckets are marked for deletion.
+  const truncated = mkRows(48, 48);
+  const truncDiff = diffSessionChunks(sigs1, buildSessionChunks(truncated, 48));
+  assert.equal(truncDiff.dirty.length, 0);
+  assert.deepEqual(truncDiff.removedBuckets, [2, 3]);
 });

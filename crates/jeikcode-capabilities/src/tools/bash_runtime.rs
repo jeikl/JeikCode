@@ -585,6 +585,14 @@ impl BashRuntimeState {
         }
     }
 
+    /// 当前仍登记在本运行态内的活跃 `LiveBash` 数量（只读，供闲置回收与内存探针使用）。
+    pub fn live_process_count(&self) -> usize {
+        self.registry
+            .try_lock()
+            .map(|guard| guard.len())
+            .unwrap_or(1)
+    }
+
     /// 返回当前运行态中所有仍在后台执行的任务（含 20s 升级的前台托管与 `run_mode="service"` 常驻服务）。
     pub fn active_background_tasks(&self) -> Vec<ActiveBackgroundTask> {
         let snapshot: Vec<Arc<LiveBash>> = self
@@ -642,6 +650,15 @@ impl BashRuntimeState {
             );
     }
 
+    /// 检查自上次 PTY 采样游标推进后是否存在尚未上报的新输出字节。
+    pub fn has_unreported_pty_output(&self, task_id: &str, output_end: u64) -> bool {
+        self.pty_pulse_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_id)
+            .map_or(true, |cursor| output_end > cursor.output_offset)
+    }
+
     fn pty_pulse_delta(
         &self,
         task_id: &str,
@@ -692,13 +709,18 @@ impl BashRuntimeState {
         vitals_line: Option<&str>,
     ) -> Option<(String, String, bool)> {
         let session = crate::tools::bash_pty::lookup(task_id)?;
-        let state = match session.exit_state() {
-            crate::tools::bash_pty::PtyExitState::Running => "running".to_string(),
+        let (state, state_detail) = match session.exit_state() {
+            crate::tools::bash_pty::PtyExitState::Running => (
+                "running".to_string(),
+                "running (outer process; check tail output for prompt)".to_string(),
+            ),
             crate::tools::bash_pty::PtyExitState::Exited { code: Some(code) } => {
-                format!("exited (code {code})")
+                let s = format!("exited (code {code})");
+                (s.clone(), s)
             }
             crate::tools::bash_pty::PtyExitState::Exited { code: None } => {
-                "exited (code unknown)".to_string()
+                let s = "exited (code unknown)".to_string();
+                (s.clone(), s)
             }
         };
         let output_end = session.output_end_offset();
@@ -726,7 +748,7 @@ impl BashRuntimeState {
             "Task [{task_id}] PTY {state} for {elapsed} (PID {pid}), {input_summary}, {output_summary}."
         );
         let mut summary = format!(
-            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state}\n"
+            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state_detail}\n"
         );
         let input_events = session.input_events_since(prev_input_seq);
         if input_events.is_empty() {
@@ -769,10 +791,21 @@ impl BashRuntimeState {
                 prev_output
             };
             let slice = session.output_since(Some(excerpt_start), PTY_OUTPUT_EXCERPT_BYTES);
-            let truncated_note = if out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64 {
+            let total_lines = self
+                .find_live_bash_by_task_id(task_id)
+                .map(|live| live.total_lines_emitted.load(Ordering::SeqCst))
+                .unwrap_or(0);
+            let read_hint = if total_lines > 0 {
+                let tail_start = total_lines.saturating_sub(120).max(1);
                 format!(
-                    "; showing latest {PTY_OUTPUT_EXCERPT_BYTES} bytes; read the raw Log Path if the full range is needed"
+                    "read the raw Log Path near line {tail_start} of {total_lines} if the full range is needed"
                 )
+            } else {
+                "read the raw Log Path if the full range is needed".to_string()
+            };
+            let byte_truncated = out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64;
+            let truncated_note = if byte_truncated {
+                format!("; showing latest {PTY_OUTPUT_EXCERPT_BYTES} bytes; {read_hint}")
             } else {
                 String::new()
             };
@@ -786,7 +819,15 @@ impl BashRuntimeState {
                 let lines: Vec<&str> = trimmed.lines().collect();
                 let line_start = lines.len().saturating_sub(12);
                 if line_start > 0 {
-                    summary.push_str(&format!("    ... {} earlier line(s) omitted\n", line_start));
+                    if byte_truncated {
+                        summary
+                            .push_str(&format!("    ... {} earlier line(s) omitted\n", line_start));
+                    } else {
+                        summary.push_str(&format!(
+                            "    ... {} earlier line(s) omitted; {read_hint}\n",
+                            line_start
+                        ));
+                    }
                 }
                 for line in &lines[line_start..] {
                     let clean = line.trim_end_matches('\r');
@@ -1439,8 +1480,35 @@ pub fn write_user_stdin_for_task_checked(
             current_epoch,
         });
     }
+    let end_off = pty.output_end_offset();
+    let tail_for_mask = pty.output_range(end_off.saturating_sub(256), end_off, 256);
     pty.write_stdin_user(data)
         .map_err(WriteUserStdinError::WriteFailed)?;
+    #[cfg(all(feature = "session", feature = "codeintel", not(test)))]
+    if let Ok(db) = crate::session::telemetry_db::TelemetryDb::open_default() {
+        let masked = if crate::tools::bash_pty::looks_sensitive_input(data, &tail_for_mask) {
+            "[REDACTED]".to_string()
+        } else {
+            data.chars().take(500).collect()
+        };
+        db.record_named_event(
+            &_session_id,
+            "pty_input",
+            target,
+            "sent",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "source": "bash_pty",
+                "input": masked,
+                "input_bytes": data.len(),
+                "raw_log_persisted": false,
+            }),
+        );
+    }
+    let _ = tail_for_mask;
     if let Some(coord) = state.coordinator() {
         coord.note_pty_activity(target);
     }
@@ -2409,5 +2477,14 @@ mod tests {
                 .contains_key("job_pulse_cleanup"),
             "unregister_live_bash must reclaim pulse baseline state"
         );
+    }
+
+    #[test]
+    fn has_unreported_pty_output_tracks_cursor_offset() {
+        let rt = BashRuntimeState::new();
+        assert!(rt.has_unreported_pty_output("job_pty_new", 1));
+        rt.seed_pty_pulse_cursor("job_pty_new", 100, 1, 10, 0);
+        assert!(!rt.has_unreported_pty_output("job_pty_new", 100));
+        assert!(rt.has_unreported_pty_output("job_pty_new", 101));
     }
 }

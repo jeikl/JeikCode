@@ -1,105 +1,106 @@
-# 02 - Models and Providers Configuration Guide (Models & Providers)
+# 02 - Models and Providers Guide
 
-Configuration file path: `~/.jeikcode/config.toml` (or `$JEIKCODE_HOME/config.toml`).
+Config file: `~/.jeikcode/config.toml` or `$JEIKCODE_HOME/config.toml`. Call `jeikcode_config(action="reload")` or run `/reload` after edits.
 
----
+## Providers, Protocols, Accounts, and Endpoints
 
-## 1. Global Language & Incremental Editing
+- **Provider**: vendor identity. Only `custom` is built in; other providers are registered explicitly by a distribution or host.
+- **Protocol**: `chat-completions`, `responses`, `anthropic`, or `gemini`, independent from provider identity.
+- **Account**: stores the API key, TLS settings, and compatibility options; multiple endpoints can share it.
+- **Endpoint**: `account + protocol + base_url`. One account/key can serve several protocols or addresses.
+- **Model**: references an account and optionally a concrete endpoint; otherwise it follows the account default.
 
-UI language is uniformly supported across CLI/TUI, daemon, and WebUI in 11 locales (see `language` values below). When unset, the OS/terminal locale is detected automatically (falling back to `en`); explicit choices and common aliases (such as `vi`, `zh`/`zh-CN`, `zh-TW`) normalize upon persistence. When updating configuration, edit incrementally and preserve existing models and API keys.
+TUI, WebUI, and VS Code use the same backend catalog and setup service instead of maintaining separate vendor lists. Protocol or URL changes are saved directly without an automatic probe; users verify availability through model probing or an actual message.
 
----
-
-## 2. Decoupled Architecture (Accounts & Models Separation)
-
-Define credentials and Base URLs in `provider_accounts`, then declare and configure specific models under `models`:
+## Example
 
 ```toml
-# =============================================================================
-# Global defaults
-# =============================================================================
-default_model = "deepseek/v4-pro"
-language = "en"                             # Global language: "en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar" (auto-detected if unset)
+default_model = "gateway/responses-model"
+language = "en"
 
-# =============================================================================
-# 1. Account Connections [provider_accounts.<account_id>]
-# =============================================================================
-[provider_accounts.deepseek]
-provider = "deepseek"                       # Provider identifier
+[provider_accounts.gateway]
+provider = "custom"
+protocol = "chat-completions"
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 
-[provider_accounts.custom-proxy]
-provider = "chat-completions"               # Standard OpenAI Chat Completions protocol (also accepts chat / openai-compatible)
-api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
-base_url = "https://api.your-proxy.com/v1"
+[provider_endpoints.gateway-chat]
+account = "gateway"
+protocol = "chat-completions"
+base_url = "https://gateway.example/v1"
 
-# =============================================================================
-# 2. Model Profiles [models."<account_id>/<model_alias>"]
-# =============================================================================
-[models."deepseek/v4-pro"]
-account = "deepseek"                        # Bound provider_accounts
-model = "deepseek-v4-pro"                   # Upstream model ID (flagship)
-context_window = 1000000                    # Total context window tokens (DeepSeek V4 supports 1M)
-max_tokens = 384000                         # Maximum output tokens
-reasoning_model = true                      # Declared as reasoning/thinking model
-reasoning_history = "include"               # Back-transmit thinking history in turns: "exclude" | "include"
-reasoning_effort = "max"                    # Thinking effort: "low" | "high" | "max"
-reasoning_levels = ["low", "high", "max"]   # Candidate list for cycling gears
+[provider_endpoints.gateway-responses]
+account = "gateway"
+protocol = "responses"
+base_url = "https://gateway.example/v1"
 
-[models."deepseek/flash"]
-account = "deepseek"
-model = "deepseek-flash"                    # Upstream model ID (cost-efficient fast tier)
-context_window = 1000000
-max_tokens = 384000
+[models."gateway/chat-model"]
+account = "gateway"
+endpoint = "gateway-chat"
+model = "chat-model"
+context_window = 128000
+max_tokens = 65536
+
+[models."gateway/responses-model"]
+account = "gateway"
+endpoint = "gateway-responses"
+model = "responses-model"
+# Omitting context_window uses model capability recommendations, then the protocol default.
 reasoning_model = true
 reasoning_history = "include"
 reasoning_effort = "high"
-reasoning_levels = ["low", "high", "max"]
-
-[models."custom/gpt4o"]
-account = "custom-proxy"
-model = "gpt-4o"
-context_window = 128000
-image_input = true                          # Enable direct image input (multimodal vision)
+image_input = true
+extra_headers = { "X-Title" = "JeikCode" }
+extra_body = { provider = { order = ["openai"] } }
 ```
 
----
+## Parameters
 
-## 3. Core Parameters & Behavioral Differences
+| Parameter | Purpose |
+| :--- | :--- |
+| `default_model` | Current default model selection ID |
+| `provider_accounts.*.provider` | Provider identity; normally `custom` for new configuration |
+| `provider_accounts.*.protocol` | Account default protocol, overridable per endpoint |
+| `provider_accounts.*.default_endpoint` | Account default endpoint ID |
+| `provider_accounts.*.api_key` | Account API key, shared by multiple endpoints |
+| `provider_endpoints.*.account` | Account that owns the endpoint |
+| `provider_endpoints.*.protocol` | Endpoint protocol |
+| `provider_endpoints.*.base_url` | Endpoint URL |
+| `models.*.account` | Account that owns the model |
+| `models.*.endpoint` | Optional concrete endpoint; empty follows the account default |
+| `context_window` | Explicit context window; omitted values resolve from model capabilities |
+| `max_tokens` | Maximum output tokens, default `65536` |
+| `reasoning_model` | Marks a reasoning model |
+| `reasoning_history` | Sends prior thinking blocks across turns |
+| `reasoning_effort` | Current reasoning depth |
+| `reasoning_levels` | Levels cycled via `Ctrl+T` in TUI |
+| `thinking_budget` | Thinking token budget for Claude <= 4.6 and Gemini 2.5; `0` disables |
+| `thinking_enabled` | Explicit thinking toggle |
+| `image_input` | Enables direct image input, alias `supports_vision` |
+| `video_input` | Enables direct video input, alias `supports_video` |
+| `audio_input` | Enables direct audio input, alias `supports_audio` |
+| `rich_media_input` | Enables direct PDF/document/rich-media input, alias `supports_rich_media` |
+| `skip_tls_verify` | Skips TLS certificate verification |
+| `vision_preprocessor_provider` | Top-level key specifying an OCR model for text-only primary models |
+| `evaluator_provider` | Top-level key specifying the `/goal` evaluation model |
 
-| Parameter | Type / Values | Detailed Behavior & Semantics |
-| :--- | :--- | :--- |
-| `context_window` | Integer | Total context window token budget (e.g. 64000, 128000). Auto-compaction thresholds can be adjusted via `[coding]` `compact_threshold` or `/compact threshold`; `max_tokens` does not count toward context window usage. |
-| `max_tokens` | Integer | **Model output limit declaration** (default 64K if unset), sent to the upstream model as its max output budget. **Does not participate in context accounting**. |
-| `reasoning_model` | Boolean | Declares whether the model is a deep reasoning/thinking model (such as DeepSeek R1, o1, GLM-Zero). |
-| **`reasoning_history`** | `"exclude"` \| `"include"` | **Thinking history transmission across turns**:<br>• `"exclude"` (default when adding models in WebUI / TUI): Prior thinking blocks are omitted in subsequent turns to save tokens and avoid legacy API errors.<br>• `"include"`: Preserves and resends prior thinking items within the same model/protocol scope, filtering them automatically if incompatible across switches. |
-| **`reasoning_effort`** | `"low"` \| `"medium"` \| `"high"` \| `"max"` | **Reasoning depth gear**. Supported by OpenAI, DeepSeek, Gemini 3+, and Claude 4.7+. |
-| `reasoning_levels` | Array of strings | Candidate list for cycling thinking effort via `Ctrl+T` shortcut in the TUI (e.g. `["low", "medium", "high", "max"]`). |
-| **`thinking_budget`** | Integer | **Numeric thinking token budget**. Configures `thinking.budget_tokens` for Claude <= 4.6 and `thinkingBudget` for Gemini 2.5 (set `0` to disable), without inflating `max_tokens`. Unused by Claude 4.7+, Gemini 3+, OpenAI, and Responses. |
-| `thinking_enabled` | Boolean | Explicit thinking switch. Claude follows budget when unspecified; Gemini 2.5 and 3+ enable thinking by default. |
-| **`image_input`** | Boolean | Alias `supports_vision`. When `true`, passes images directly to the model; for text-only models, set top-level `vision_preprocessor_provider = "xxx"` to invoke a vision OCR model for text extraction. |
-| `skip_tls_verify` | Boolean | When `true`, skips TLS certificate validation for self-hosted proxies or internal private gateways with self-signed certs. |
+## Legacy Configuration Compatibility
 
-> **Auxiliary Model Roles (optional top-level keys)**: `vision_preprocessor_provider` selects a vision OCR preprocessor model when the primary model is text-only; `evaluator_provider` selects a lightweight model for `/goal` completion checks (falls back to the default model when unset).
+Legacy `[providers.*]` entries remain supported without automatic migration or changes to existing selection IDs. Reads use temporary account/model projections; new-schema configuration is materialized only when the user explicitly edits the entry or adds an endpoint.
 
----
+## Gateway Compatibility
 
-## 4. Generic Gateway Compatibility Knobs
+Place these fields under `[provider_accounts.*]`, `[provider_endpoints.*]`, or `[models.*]`. Model values override endpoint values, and endpoint values override account values:
 
-When connecting directly to custom proxies, aggregators, or local engines, you can place the optional fields below flatly under `[provider_accounts.*]` or `[models.*]`. Model-level non-empty scalar fields override account-level ones, while `extra_headers` and `extra_body` merge by key:
-
-| Parameter | Type / Values | Protocol Scope & Behavior |
-| :--- | :--- | :--- |
-| `coalesce_system` | Boolean | **System prompt merging switch** (`chat-completions`): `false` (default) preserves multiple separate `role: "system"` messages for prefix KV cache hits; `true` merges leading system segments and folds mid-conversation system messages for stricter gateways. |
-| `supports_strict_mode` | Boolean | **Tool `strict` field switch** (`chat-completions` / `responses`): Controls whether `strict: false` is sent on tool definitions. Defaults to adapter policy and automatically downgrades within the session if rejected with HTTP 400. |
-| `send_sampling_params` | Boolean | **Sampling parameter toggle** (`anthropic` / `gemini`): Controls sending `temperature` and related sampling fields outside thinking modes; Anthropic defaults to `false`. |
-| `stream_usage` | Boolean | **Streaming usage toggle** (`chat-completions`): Defaults to `true` (sends `stream_options.include_usage = true`). Automatically disables within the session if a legacy proxy rejects `stream_options`, or can be set to `false` explicitly. |
-| `max_tokens_field` | `"max_tokens"` \| `"max_completion_tokens"` | **Output limit field override** (`chat-completions`): Unset auto-selects `max_completion_tokens` for `o1`/`o3`/`o4`/`gpt-5*` reasoning models (auto-swapping on HTTP 400 within the session) and `max_tokens` elsewhere. |
-| `auth_mode` | `"x-api-key"` \| `"bearer"` \| `"both"` \| `"none"` | **Anthropic auth header format**: Defaults to `x-api-key`. Use `bearer` or `both` for OpenRouter/third-party Anthropic gateways, or `none` (or omit `api_key`) for unauthenticated local proxies. |
-| `tool_schema_sanitizer` | `"default"` \| `"gemini"` \| `"moonshot"` \| `"none"` | **Tool schema dialect projection**: Unset auto-detects by protocol/model family; override when an aggregator routes to a different downstream family, or set `"none"` to keep raw JSON Schema (with `type: "object"` root normalization only). |
-| `extra_headers` | Key-value table | Custom HTTP headers merged onto every outbound request (e.g. `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`). |
-| `extra_body` | Key-value table | Top-level JSON object merged onto outbound request bodies (e.g. `{ provider = { order = ["anthropic"] } }`). |
-
----
-
-> After editing `config.toml`, call `jeikcode_config(action="reload")` or enter `/reload` to apply changes without restarting (see `00`).
+| Parameter | Purpose |
+| :--- | :--- |
+| `coalesce_system` | Merges multiple `system` messages, default `false` |
+| `supports_strict_mode` | Controls sending `strict: false` on tool schemas |
+| `send_sampling_params` | Controls sending sampling parameters outside thinking mode |
+| `stream_usage` | Controls sending `stream_options.include_usage = true`, default `true` |
+| `max_tokens_field` | Overrides the `chat-completions` output-limit field: `max_tokens` or `max_completion_tokens` |
+| `auth_mode` | Anthropic auth header format: `x-api-key` / `bearer` / `both` / `none` |
+| `tool_schema_sanitizer` | Tool-schema dialect: `default` / `gemini` / `moonshot` / `none` |
+| `full_url` | Uses `base_url` verbatim as the complete request URL without appending protocol paths or version prefixes (disables upstream `/models` discovery; add model IDs manually) |
+| `prompt_cache_ttl` | Optional request-level prompt cache TTL (omitted by default): `"24h"` sends `prompt_cache_retention`, other values (e.g. `"12h"`) send `prompt_cache_options.ttl` |
+| `extra_headers` | Adds custom HTTP headers |
+| `extra_body` | Merges custom top-level request body fields |

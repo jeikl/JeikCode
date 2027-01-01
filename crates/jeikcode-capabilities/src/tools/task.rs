@@ -756,12 +756,15 @@ impl Tool for TaskTool {
                 } else {
                     "subagent-fast"
                 };
-                let trace_hook = Arc::new(SessionTraceHook::new(
-                    mgr.clone(),
-                    &child_id,
-                    provider_label,
-                    &model,
-                ));
+                let trace_hook = Arc::new(
+                    SessionTraceHook::new(mgr.clone(), &child_id, provider_label, &model)
+                        .with_parent_context(
+                            parent_sid.as_str(),
+                            &child_id,
+                            parent_call_id.clone(),
+                            None,
+                        ),
+                );
                 let snap_hook = Arc::new(SnapshotHook::new(mgr.clone(), &child_id, &wd_str));
                 (
                     parent_sid.clone(),
@@ -1789,7 +1792,7 @@ async fn run_child_to_completion(
                     l.record_tool_started(&call);
                 }
             }
-            AgentEvent::ToolResult { result } => {
+            AgentEvent::ToolResult { result, .. } => {
                 progress.tool_finished(&result);
                 if let Ok(mut l) = ledger.lock() {
                     l.record_tool_result(&result);

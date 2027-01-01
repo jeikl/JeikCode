@@ -767,7 +767,9 @@ pub(crate) fn replay_session(
         } else if m.role == Role::Assistant {
             for tc in &m.tool_calls {
                 if !tc.id.is_empty() {
-                    call_name_by_id.insert(tc.id.clone(), tc.name.clone());
+                    let mut display_tc = tc.clone();
+                    jeikcode_capabilities::mcp::unwrap_mcp_call_for_display(&mut display_tc);
+                    call_name_by_id.insert(tc.id.clone(), display_tc.name);
                 }
             }
         }
@@ -907,6 +909,16 @@ pub(crate) fn replay_session(
                         renderer.render(UiLine::AssistantText(m.text.clone()));
                         renderer.render(UiLine::AssistantLineBreak);
                     }
+                    // 展示层解包 mcp_call，不修改持久化历史或去重计数口径。
+                    let display_calls: Vec<jeikcode_kernel::tool::ToolCall> = m
+                        .tool_calls
+                        .iter()
+                        .cloned()
+                        .map(|mut tc| {
+                            jeikcode_capabilities::mcp::unwrap_mcp_call_for_display(&mut tc);
+                            tc
+                        })
+                        .collect();
                     // Group iff this step actually ran as a batch live. The kernel
                     // emits a batch only when ≥2 calls are DISTINCT by identity
                     // (name + canonicalized args); a step whose duplicate calls it
@@ -920,17 +932,16 @@ pub(crate) fn replay_session(
                         // RESULT rows are suppressed below — matching the compact live
                         // batch view the user saw before the resume.
                         let batch = crate::event_loop::build_replay_tool_batch(
-                            &m.tool_calls,
+                            &display_calls,
                             &result_of,
                             &state.todo_titles,
                         );
-                        for tc in &m.tool_calls {
+                        for tc in &display_calls {
                             if !tc.id.is_empty() {
                                 batched_result_ids.insert(tc.id.clone());
                             }
                         }
-                        let has_diff_tools = m
-                            .tool_calls
+                        let has_diff_tools = display_calls
                             .iter()
                             .any(|tc| crate::event_loop::is_batch_diff_tool(&tc.name));
                         let all_results = batch
@@ -1008,7 +1019,7 @@ pub(crate) fn replay_session(
                             });
                         }
                     } else {
-                        for tc in &m.tool_calls {
+                        for tc in &display_calls {
                             // todowrite → no inline block; the persistent panel is the sole
                             // view. Suppress the (successful) tool RESULT below by remembering
                             // the call id. Mirror the live path: only a PARSEABLE call is
@@ -2261,6 +2272,84 @@ mod tests {
             line,
             UiLine::SystemEventCard { text, tone: crate::render::SystemEventTone::Failed }
                 if text.contains("job_9")
+        )));
+    }
+
+    #[test]
+    fn replay_unwraps_single_and_batch_mcp_calls_for_display() {
+        use jeikcode_kernel::message::Message;
+
+        #[derive(Default)]
+        struct Rec {
+            lines: Vec<UiLine>,
+        }
+        impl Renderer for Rec {
+            fn render(&mut self, line: UiLine) {
+                self.lines.push(line);
+            }
+            fn flush(&mut self) {}
+            fn shutdown(&mut self) {}
+            fn reset(&mut self) {}
+            fn clear_screen(&mut self) {}
+            fn suspend_for_external(&mut self) {}
+            fn resume_from_external(&mut self) {}
+            fn flush_deferred(&mut self) {}
+        }
+
+        let mut session = Session::new(PathBuf::from("/tmp/x"));
+        session.messages = vec![
+            Message::user("check binary"),
+            Message::assistant(
+                "",
+                vec![jeikcode_kernel::tool::ToolCall {
+                    id: "m1".into(),
+                    name: "mcp_call".into(),
+                    arguments:
+                        r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#
+                            .into(),
+                }],
+            ),
+            Message::tool_result("m1", "ok", false),
+            Message::assistant(
+                "",
+                vec![
+                    jeikcode_kernel::tool::ToolCall {
+                        id: "m2".into(),
+                        name: "mcp_call".into(),
+                        arguments:
+                            r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"foo"}}"#
+                                .into(),
+                    },
+                    jeikcode_kernel::tool::ToolCall {
+                        id: "m3".into(),
+                        name: "mcp_call".into(),
+                        arguments:
+                            r#"{"tool":"mcp__rea__open_binary","params":{"path":"/tmp/a.bin"}}"#
+                                .into(),
+                    },
+                ],
+            ),
+            Message::tool_result("m2", "ok", false),
+            Message::tool_result("m3", "ok", false),
+        ];
+        let mut rec = Rec::default();
+        let mut state = UiState::with_unicode(true);
+        replay_session(&mut rec, &mut state, &session, false);
+
+        assert!(rec.lines.iter().any(|line| matches!(
+            line,
+            UiLine::ToolCall { name, detail }
+                if name.contains("analyze_function")
+                    && !name.contains("mcp_call")
+                    && detail.contains("main")
+                    && !detail.contains("params")
+        )));
+        assert!(rec.lines.iter().any(|line| matches!(
+            line,
+            UiLine::ToolGroupRender { children, header, .. }
+                if !header.contains("mcp_call")
+                    && children.iter().any(|c| c.text.contains("analyze_function") && !c.text.contains("mcp_call"))
+                    && children.iter().any(|c| c.text.contains("open_binary") && !c.text.contains("mcp_call"))
         )));
     }
 }

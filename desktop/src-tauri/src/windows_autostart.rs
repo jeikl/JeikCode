@@ -129,17 +129,37 @@ fn apply_with_ops(enabled: bool, exe: &Path, ops: &impl AutostartOps) -> Result<
     }
 }
 
+fn should_fallback_to_powershell(
+    success: bool,
+    code: Option<i32>,
+    stderr_empty: bool,
+    stdout_empty: bool,
+) -> bool {
+    !success && (matches!(code, None | Some(-1)) || (stderr_empty && stdout_empty))
+}
+
 #[cfg(windows)]
 mod platform {
-    use super::{apply_with_ops, render_logon_task_xml, AutostartOps};
+    use super::{
+        apply_with_ops, render_logon_task_xml, should_fallback_to_powershell, AutostartOps,
+    };
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION: u32 = 20;
     const NAME_SAM_COMPATIBLE: u32 = 2;
+
+    const PS_QUERY_TASK_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+$t = Get-ScheduledTask -TaskName $env:JEIK_TASK_NAME -TaskPath '\\' -ErrorAction SilentlyContinue; \
+if ($null -ne $t) { exit 0 } else { exit 3 }";
+    const PS_CREATE_TASK_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+$xml = [System.IO.File]::ReadAllText($env:JEIK_TASK_XML_PATH, [System.Text.Encoding]::Unicode); \
+Register-ScheduledTask -TaskName $env:JEIK_TASK_NAME -TaskPath '\\' -Xml $xml -Force | Out-Null";
+    const PS_DELETE_TASK_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+Unregister-ScheduledTask -TaskName $env:JEIK_TASK_NAME -TaskPath '\\' -Confirm:$false";
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -192,22 +212,64 @@ mod platform {
         Ok(TempXmlGuard(path))
     }
 
+    fn output_detail(output: &Output) -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stderr.is_empty() {
+            stdout
+        } else {
+            stderr
+        }
+    }
+
+    fn needs_powershell_fallback(output: &Output) -> bool {
+        let stderr_empty = String::from_utf8_lossy(&output.stderr).trim().is_empty();
+        let stdout_empty = String::from_utf8_lossy(&output.stdout).trim().is_empty();
+        should_fallback_to_powershell(
+            output.status.success(),
+            output.status.code(),
+            stderr_empty,
+            stdout_empty,
+        )
+    }
+
     fn schtasks(args: &[&str]) -> Result<Output, String> {
         Command::new("schtasks.exe")
             .args(args)
+            .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("schtasks failed: {e}"))
     }
 
-    fn checked(output: Output) -> Result<(), String> {
+    fn run_powershell(script: &str, envs: &[(&str, &str)]) -> Result<Output, String> {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.output()
+            .map_err(|e| format!("powershell ScheduledTasks failed: {e}"))
+    }
+
+    fn checked_with_label(label: &str, output: Output) -> Result<(), String> {
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if stderr.is_empty() { stdout } else { stderr };
-            Err(format!("schtasks failed ({}): {detail}", output.status))
+            Err(format!(
+                "{label} failed ({}): {}",
+                output.status,
+                output_detail(&output)
+            ))
         }
     }
 
@@ -256,7 +318,24 @@ mod platform {
         }
 
         fn task_exists(&self, name: &str) -> Result<bool, String> {
-            Ok(schtasks(&["/Query", "/TN", name])?.status.success())
+            match schtasks(&["/Query", "/TN", name]) {
+                Ok(output) if output.status.success() => Ok(true),
+                Ok(output) if !needs_powershell_fallback(&output) => Ok(false),
+                Ok(_) | Err(_) => {
+                    // 部分 Windows 构建（如 26H1 Build 28000）上 schtasks.exe 会静默返回 -1，
+                    // 回退到 ScheduledTasks PowerShell 模块直接经 COM/RPC 查询。
+                    let output = run_powershell(PS_QUERY_TASK_SCRIPT, &[("JEIK_TASK_NAME", name)])?;
+                    match output.status.code() {
+                        Some(0) => Ok(true),
+                        Some(3) => Ok(false),
+                        _ => Err(format!(
+                            "Get-ScheduledTask failed ({}): {}",
+                            output.status,
+                            output_detail(&output)
+                        )),
+                    }
+                }
+            }
         }
 
         fn create_elevated_task(
@@ -268,11 +347,33 @@ mod platform {
             let xml = render_logon_task_xml(account, exe);
             let temp_xml = write_utf16le_temp_xml(&xml)?;
             let xml_arg = temp_xml.0.to_string_lossy().into_owned();
-            checked(schtasks(&["/Create", "/TN", name, "/XML", &xml_arg, "/F"])?)
+            match schtasks(&["/Create", "/TN", name, "/XML", &xml_arg, "/F"]) {
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) if !needs_powershell_fallback(&output) => {
+                    checked_with_label("schtasks", output)
+                }
+                Ok(_) | Err(_) => {
+                    let output = run_powershell(
+                        PS_CREATE_TASK_SCRIPT,
+                        &[("JEIK_TASK_NAME", name), ("JEIK_TASK_XML_PATH", &xml_arg)],
+                    )?;
+                    checked_with_label("Register-ScheduledTask", output)
+                }
+            }
         }
 
         fn delete_task(&self, name: &str) -> Result<(), String> {
-            checked(schtasks(&["/Delete", "/TN", name, "/F"])?)
+            match schtasks(&["/Delete", "/TN", name, "/F"]) {
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) if !needs_powershell_fallback(&output) => {
+                    checked_with_label("schtasks", output)
+                }
+                Ok(_) | Err(_) => {
+                    let output =
+                        run_powershell(PS_DELETE_TASK_SCRIPT, &[("JEIK_TASK_NAME", name)])?;
+                    checked_with_label("Unregister-ScheduledTask", output)
+                }
+            }
         }
 
         fn set_registry(&self, enabled: bool) -> Result<(), String> {
@@ -300,7 +401,10 @@ pub(super) fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_with_ops, clean_exe_path, render_logon_task_xml, task_name, AutostartOps};
+    use super::{
+        apply_with_ops, clean_exe_path, render_logon_task_xml, should_fallback_to_powershell,
+        task_name, AutostartOps,
+    };
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
@@ -432,5 +536,14 @@ mod tests {
         assert!(*unelevated_ops.task_present.borrow());
         // 注册表旧项仍应被清理，不能因为计划任务删除失败而跳过。
         assert_eq!(*unelevated_ops.registry_calls.borrow(), vec![false]);
+    }
+
+    #[test]
+    fn powershell_fallback_triggers_on_silent_or_minus_one_schtasks_failure() {
+        assert!(!should_fallback_to_powershell(true, Some(0), true, true));
+        assert!(!should_fallback_to_powershell(false, Some(1), false, true));
+        assert!(should_fallback_to_powershell(false, Some(-1), false, true));
+        assert!(should_fallback_to_powershell(false, Some(1), true, true));
+        assert!(should_fallback_to_powershell(false, None, false, true));
     }
 }

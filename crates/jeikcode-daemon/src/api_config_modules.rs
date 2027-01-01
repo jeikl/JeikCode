@@ -138,6 +138,7 @@ pub(crate) struct RuntimeSettingsPayload {
     pub bash: BashRuntimePayload,
     pub tool_timeouts: ToolTimeoutsPayload,
     pub mcp_session_idle_ttl_secs: u64,
+    pub mcp_initial_connect_wait_secs: u64,
     pub coding: CodingTimeoutsPayload,
     pub subagent: SubagentRuntimePayload,
     pub tool_output_no_fold_tools: Vec<String>,
@@ -154,6 +155,7 @@ impl From<&Config> for RuntimeSettingsPayload {
             },
             tool_timeouts: ToolTimeoutsPayload::from(&cfg.tools.timeouts),
             mcp_session_idle_ttl_secs: cfg.mcp.session.idle_ttl_secs,
+            mcp_initial_connect_wait_secs: cfg.mcp.session.sanitized().initial_connect_wait_secs,
             coding: CodingTimeoutsPayload {
                 connect_timeout_secs: cfg.coding.connect_timeout_secs.max(1),
                 open_timeout_secs: cfg.coding.open_timeout_secs.max(1),
@@ -245,6 +247,8 @@ pub(crate) struct RuntimeSettingsPatch {
     #[serde(default)]
     pub mcp_session_idle_ttl_secs: Option<u64>,
     #[serde(default)]
+    pub mcp_initial_connect_wait_secs: Option<u64>,
+    #[serde(default)]
     pub coding: Option<CodingTimeoutsPatch>,
     #[serde(default)]
     pub subagent: Option<SubagentRuntimePatch>,
@@ -294,6 +298,12 @@ fn apply_runtime_patch_to_config(
     }
     if let Some(ttl) = patch.mcp_session_idle_ttl_secs {
         cfg.mcp.session.idle_ttl_secs = ttl;
+    }
+    if let Some(wait_secs) = patch.mcp_initial_connect_wait_secs {
+        cfg.mcp.session.initial_connect_wait_secs = wait_secs.clamp(
+            jeikcode_config::config::MIN_MCP_INITIAL_CONNECT_WAIT_SECS,
+            jeikcode_config::config::MAX_MCP_INITIAL_CONNECT_WAIT_SECS,
+        );
     }
     if let Some(coding) = patch.coding {
         if let Some(v) = coding.connect_timeout_secs {
@@ -639,6 +649,7 @@ mod tests {
             "bash": { "max_timeout_secs": 3, "wakeup_ladder_secs": [300, 10, 20], "pty_pulse_interval_secs": 999 },
             "tool_timeouts": { "web_request_secs": 120, "mcp_secs": 0 },
             "mcp_session_idle_ttl_secs": 0,
+            "mcp_initial_connect_wait_secs": 10,
             "coding": { "connect_timeout_secs": 25, "transition_secs": 420 },
             "subagent": { "max_rounds": 150 },
             "tool_output_no_fold_tools": [],
@@ -662,6 +673,10 @@ mod tests {
         assert_eq!(payload.tool_timeouts.web_request_secs, 120);
         assert_eq!(payload.tool_timeouts.mcp_secs, 1, "normalized min 1s");
         assert_eq!(payload.mcp_session_idle_ttl_secs, 0);
+        assert_eq!(
+            payload.mcp_initial_connect_wait_secs, 20,
+            "values below 20s are clamped up"
+        );
         assert_eq!(payload.coding.connect_timeout_secs, 25);
         assert_eq!(payload.coding.transition_secs, 420);
         assert_eq!(payload.subagent.max_rounds, 150);

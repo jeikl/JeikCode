@@ -31,6 +31,7 @@ struct PendingSwap {
     provider_name: String,
     model: String,
     chat_options: Option<ChatOptions>,
+    thinking_budget: Option<u32>,
     requested_at_ms: u64,
     on_applied: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -43,6 +44,8 @@ pub struct SwappableProvider {
     model_name: RwLock<&'static str>,
     /// 与当前生效或已入队切换保持同步的请求参数，确保运行中热切换时新轮次同时取得新参数。
     chat_options: RwLock<Option<ChatOptions>>,
+    /// 空闲 `/model` 重装时留存的旧大窗口跨模型快照（同一模型调小窗口不写入）。
+    previous_downshift: RwLock<Option<PinnedProviderSnapshot>>,
     pending: Mutex<Option<PendingSwap>>,
     session_id: OnceLock<String>,
     event_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<CodingRuntimeEvent>>>,
@@ -66,6 +69,7 @@ impl SwappableProvider {
             inner: RwLock::new(provider),
             model_name: RwLock::new(leak_model(model)),
             chat_options: RwLock::new(None),
+            previous_downshift: RwLock::new(None),
             pending: Mutex::new(None),
             session_id: OnceLock::new(),
             event_tx: Mutex::new(None),
@@ -82,6 +86,7 @@ impl SwappableProvider {
             inner: RwLock::new(provider),
             model_name: RwLock::new(leak_model(model)),
             chat_options: RwLock::new(options),
+            previous_downshift: RwLock::new(None),
             pending: Mutex::new(None),
             session_id: OnceLock::new(),
             event_tx: Mutex::new(None),
@@ -127,6 +132,26 @@ impl SwappableProvider {
         chat_options: Option<ChatOptions>,
         on_applied: Option<Box<dyn FnOnce() + Send>>,
     ) -> u64 {
+        self.swap_pending_with_meta_and_hook(
+            provider,
+            provider_name,
+            model,
+            chat_options,
+            None,
+            on_applied,
+        )
+    }
+
+    /// 排队登记下一轮切换的目标 provider、新模型参数与生效回调（含 `thinking_budget` 元数据）。
+    pub fn swap_pending_with_meta_and_hook(
+        &self,
+        provider: Arc<dyn LlmProvider>,
+        provider_name: impl Into<String>,
+        model: impl Into<String>,
+        chat_options: Option<ChatOptions>,
+        thinking_budget: Option<u32>,
+        on_applied: Option<Box<dyn FnOnce() + Send>>,
+    ) -> u64 {
         let requested_at_ms = now_ms();
         *self
             .pending
@@ -136,6 +161,7 @@ impl SwappableProvider {
             provider_name: provider_name.into(),
             model: model.into(),
             chat_options,
+            thinking_budget,
             requested_at_ms,
             on_applied,
         });
@@ -158,6 +184,16 @@ impl SwappableProvider {
         if let Some(sid) = self.session_id.get() {
             provider.bind_session_id(sid);
         }
+        let prev_snap = self.pinned_snapshot();
+        let new_scope = provider.provider_scope();
+        let new_window = provider.context_window();
+        let save_downshift = new_window > 0
+            && prev_snap.context_window > new_window
+            && (prev_snap.provider_scope != new_scope || prev_snap.model_name != model);
+        *self
+            .previous_downshift
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = save_downshift.then_some(prev_snap);
         *self
             .inner
             .write()
@@ -170,6 +206,14 @@ impl SwappableProvider {
             .chat_options
             .write()
             .unwrap_or_else(|error| error.into_inner()) = chat_options;
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// 清空尚未消费的热切换候选；仅清理 `pending`，不影响当前生效连接 `self.inner`。
+    pub fn clear_pending(&self) {
         *self
             .pending
             .lock()
@@ -209,6 +253,16 @@ impl SwappableProvider {
         if let Some(sid) = self.session_id.get() {
             swap.provider.bind_session_id(sid);
         }
+        let prev_snap = self.pinned_snapshot();
+        let new_scope = swap.provider.provider_scope();
+        let new_window = swap.provider.context_window();
+        let save_downshift = new_window > 0
+            && prev_snap.context_window > new_window
+            && (prev_snap.provider_scope != new_scope || prev_snap.model_name != swap.model);
+        *self
+            .previous_downshift
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = save_downshift.then_some(prev_snap);
         *self
             .inner
             .write()
@@ -222,12 +276,13 @@ impl SwappableProvider {
             .as_ref()
             .and_then(|opts| opts.reasoning_effort.as_ref())
             .map(|effort| effort.as_str().to_string());
-        if swap.chat_options.is_some() {
-            *self
-                .chat_options
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = swap.chat_options;
-        }
+        let context_window = (new_window > 0).then_some(new_window);
+        let max_tokens = swap.chat_options.as_ref().and_then(|opts| opts.max_tokens);
+        let thinking_budget = swap.thinking_budget;
+        *self
+            .chat_options
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = swap.chat_options;
         if let Some(on_applied) = swap.on_applied {
             on_applied();
         }
@@ -242,6 +297,9 @@ impl SwappableProvider {
                 provider: swap.provider_name,
                 model: swap.model,
                 reasoning_effort,
+                context_window,
+                max_tokens,
+                thinking_budget,
                 requested_at: swap.requested_at_ms,
                 applied_at,
             });
@@ -336,6 +394,55 @@ impl LlmProvider for SwappableProvider {
         // 严格只克隆当前已生效连接，绝不读取或消费 `self.pending` 切模型队列。
         let provider = self.current();
         provider.chat_stream_pinned(messages, tools, options).await
+    }
+
+    fn effective_model_name(&self) -> String {
+        if let Some(swap) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            return swap.model.clone();
+        }
+        self.model_name().to_string()
+    }
+
+    fn downshift_snapshot(&self, target_window: u32) -> Option<PinnedProviderSnapshot> {
+        if target_window == 0 {
+            return None;
+        }
+        // 热切换尚未应用时，直接比较当前 `current()` 与排队中的 `pending`。
+        let pending_info = {
+            self.pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|swap| (swap.provider.provider_scope(), swap.model.clone()))
+        };
+        if let Some((next_scope, next_model)) = pending_info {
+            let current_snap = self.pinned_snapshot();
+            if current_snap.context_window > target_window
+                && (current_snap.provider_scope != next_scope
+                    || current_snap.model_name != next_model)
+            {
+                return Some(current_snap);
+            }
+            return None;
+        }
+        // 空闲 `/model` 重装场景：返回 `replace_now_with_options` 保存的旧跨模型快照。
+        self.previous_downshift
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .filter(|snap| snap.context_window > target_window)
+    }
+
+    fn clear_downshift_snapshot(&self) {
+        *self
+            .previous_downshift
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     fn pinned_snapshot(&self) -> PinnedProviderSnapshot {
@@ -503,5 +610,134 @@ mod tests {
             wrapper.effective_chat_options().and_then(|o| o.max_tokens),
             Some(32768)
         );
+    }
+
+    struct WindowedProvider {
+        name: &'static str,
+        scope: &'static str,
+        window: u32,
+    }
+
+    #[async_trait]
+    impl LlmProvider for WindowedProvider {
+        fn model_name(&self) -> &str {
+            self.name
+        }
+
+        fn provider_scope(&self) -> String {
+            self.scope.to_string()
+        }
+
+        fn context_window(&self) -> u32 {
+            self.window
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            Ok(futures::stream::empty().boxed())
+        }
+    }
+
+    #[test]
+    fn downshift_snapshot_only_activates_for_cross_model_shrink() {
+        let wrapper = SwappableProvider::new(
+            Arc::new(WindowedProvider {
+                name: "big-model",
+                scope: "scope-a",
+                window: 1_000_000,
+            }),
+            "big-model",
+        );
+
+        // 1. 同一模型手动把窗口从 1M 改成 256K：严禁越界走旧 1M，返回 None。
+        let _ = wrapper.swap_pending(
+            Arc::new(WindowedProvider {
+                name: "big-model",
+                scope: "scope-a",
+                window: 256_000,
+            }),
+            "provider-a",
+            "big-model",
+        );
+        assert!(wrapper.downshift_snapshot(256_000).is_none());
+
+        // 2. 热切到另一款 256K 模型：保留旧 1M 快照，effective_model_name 指向新模型。
+        let _ = wrapper.swap_pending(
+            Arc::new(WindowedProvider {
+                name: "small-model",
+                scope: "scope-b",
+                window: 256_000,
+            }),
+            "provider-b",
+            "small-model",
+        );
+        let snap = wrapper
+            .downshift_snapshot(256_000)
+            .expect("cross-model downshift snapshot");
+        assert_eq!(snap.model_name, "big-model");
+        assert_eq!(snap.context_window, 1_000_000);
+        assert_eq!(wrapper.effective_model_name(), "small-model");
+
+        // 3. 空闲重装 replace_now 跨模型降窗同样留存旧快照，clear 后清除。
+        wrapper.replace_now(
+            Arc::new(WindowedProvider {
+                name: "tiny-model",
+                scope: "scope-c",
+                window: 128_000,
+            }),
+            "tiny-model",
+        );
+        let idle_snap = wrapper
+            .downshift_snapshot(128_000)
+            .expect("idle cross-model downshift snapshot");
+        assert_eq!(idle_snap.model_name, "big-model");
+        wrapper.clear_downshift_snapshot();
+        assert!(wrapper.downshift_snapshot(128_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_pending_drops_candidate_without_touching_current_provider() {
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let hook_dropped = Arc::new(AtomicUsize::new(0));
+        struct DropFlag(Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let flag = DropFlag(Arc::clone(&hook_dropped));
+        let wrapper = SwappableProvider::new(
+            Arc::new(NamedProvider {
+                name: "model-a",
+                calls: Arc::clone(&calls_a),
+            }),
+            "model-a",
+        );
+        let _ = wrapper.swap_pending_with_hook(
+            Arc::new(NamedProvider {
+                name: "model-b",
+                calls: Arc::clone(&calls_b),
+            }),
+            "provider-b",
+            "model-b",
+            Some(Box::new(move || {
+                let _ = &flag;
+            })),
+        );
+
+        wrapper.clear_pending();
+        assert_eq!(hook_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(wrapper.model_name(), "model-a");
+        let _ = wrapper
+            .chat_stream_pinned(&[], &[], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(calls_a.load(Ordering::Relaxed), 1);
+        assert_eq!(calls_b.load(Ordering::Relaxed), 0);
     }
 }

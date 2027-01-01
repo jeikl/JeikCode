@@ -1,45 +1,45 @@
-# 03 - MCP and Skills Configuration Guide (MCP & Skills)
+# 03 - MCP and Skills Configuration Guide
 
 ---
 
-## 1. MCP (Model Context Protocol) External Tool Integration
+## 1. MCP External Tools
 
-### 1.1 Configuration File Locations & Priority
-1. **Workspace Project-Level**: `<workspace>/.jeikcode/mcp.json` (preferred when present) or `<workspace>/.mcp.json` (scoped strictly to the current project; CLI `jeikcode mcp add` writes `.jeikcode/mcp.json` when it already exists, otherwise falls back to `.mcp.json`).
-2. **User Global-Level**: `~/.jeikcode/mcp.json` (Shared globally, accessible by all projects).
-3. **Priority**: For identical server names, project-level configuration overrides global-level configuration.
+### 1.1 Config Files & Priority
 
-### 1.2 CLI Quick Management for MCP Tools
-Use the `jeikcode mcp` commands to manage tools automatically without manual JSON editing:
+1. Project: `<workspace>/.jeikcode/mcp.json` or `<workspace>/.mcp.json`.
+2. Global: `~/.jeikcode/mcp.json`.
+3. Project overrides global on identical server names.
+
+### 1.2 CLI Commands
 
 ```bash
-# Add to current project .jeikcode/mcp.json (or legacy root .mcp.json if present alone)
+# Add to current project
 jeikcode mcp add playwright npx @playwright/mcp@latest
 
-# Add HTTP / SSE remote MCP server (supports headers and trust flag)
+# Add HTTP / SSE remote server
 jeikcode mcp add-http remote-api https://mcp.example.com/sse -H "Authorization: Bearer secret-token" --trust
 
-# Add to global ~/.jeikcode/mcp.json
+# Add globally
 jeikcode mcp add playwright npx -y @playwright/mcp@latest --global
 
-# List configured MCP servers
+# List configured servers
 jeikcode mcp list
 jeikcode mcp ls --json
 
-# Remove an MCP server (safely removes and cleans keys)
+# Remove a server
 jeikcode mcp remove playwright
 jeikcode mcp rm remote-api --global
 
-# Specify workspace target directory
+# Target a workspace directory
 jeikcode mcp add playwright npx @playwright/mcp@latest -C /path/to/repo
 
-# GitHub Official OAuth MCP
+# GitHub OAuth MCP
 jeikcode mcp add-github-oauth github --global
 jeikcode mcp login github
 jeikcode mcp logout github
 ```
 
-### 1.3 `mcp.json` Standard Schema
+### 1.3 `mcp.json` Example
 
 ```json
 {
@@ -49,7 +49,8 @@ jeikcode mcp logout github
       "headers": {
         "Authorization": "Bearer secret-token"
       },
-      "trust": true
+      "trust": true,
+      "description": "Remote API integration"
     },
     "filesystem": {
       "command": "npx",
@@ -71,76 +72,82 @@ jeikcode mcp logout github
 }
 ```
 
-### 1.4 Core Parameter Nuances & Behavioral Differences
+### 1.4 Common Fields
 
-- **`scope` Lifecycle Mode (`"global"` vs `"project"` vs `"session"`)**:
-  - `"global"`: Application-wide shared singleton. Reused across all projects and sessions, with lifecycle spanning the entire application. Best for stateless cloud or public APIs (Brave web search, translation) for maximum resource efficiency.
-  - `"project"` (default): Project-shared singleton. All sessions under the same project share one background child process, with lifecycle tied to the project. Best for stateless or workspace tools (filesystem, git, code analysis).
-  - `"session"`: Isolated per session. Each session spawns an independent child process, injecting `JEIKCODE_SESSION_ID=<current_session_id>` into the child environment. Best for browsers (Playwright), stateful debuggers, or tools requiring dedicated sandboxes.
-  - **Process Idle Reclamation**: Idle timeout for `scope: "session"` processes is configured via `[mcp.session] idle_ttl_secs` in `05`.
-- **`maxConcurrentCalls` Concurrency Cap (Per-Server Concurrency Control)**:
-  - **Default Value**: `8` (Unset defaults to 8, allowing up to 8 concurrent requests simultaneously; optimal for stateless read-heavy services like filesystem or web search);
-  - **Valid Range**: `1` to `64`;
-  - **When to Explicitly Set to `1` (FIFO Queue / Serial Mode)**:
-    1. **Stateful Exclusive Tools**: Browser automation (Playwright, Puppeteer), screen control, debuggers; serial execution prevents race conditions and UI collision;
-    2. **Single-threaded / Lightweight Scripts**: Custom Python/Bash MCP servers lacking multiplexing support; setting to `1` prevents process overload or packet cross-talk.
-- **`disabled` Temporary Disable**:
-  - Set to `true` to temporarily disable a server without removing its configuration.
+- `description`: Optional. Summarize the MCP server's overall purpose in one short, concise sentence so the agent can understand and configure it correctly; describe only its purpose, not internal implementation details. When omitted, only the server name is shown, followed by all discovered tool names.
+- `scope`: Process sharing boundary. The default when omitted depends on which config file declares the server:
+  - `"global"`: Shares one process across all projects; default in `~/.jeikcode/mcp.json`. Best for stateless, workspace-independent tools (such as search, docs lookup, or general analysis utilities). If a server in `~/.jeikcode/mcp.json` depends on the workspace working directory, relative paths, or repository-specific environment variables, set `"scope": "project"` explicitly.
+  - `"project"`: Isolated per workspace and shared across sessions within that project; default in `<workspace>/.jeikcode/mcp.json` or `<workspace>/.mcp.json`. Best for tools bound to a repository path or workspace context.
+  - `"session"`: Spawns one isolated process per session with `JEIKCODE_SESSION_ID` injected; must be set explicitly. Best for stateful tools (such as browser automation) whose state must not leak across sessions.
+  - Note: All scopes support idle reclamation controlled by `[mcp.session] idle_ttl_secs` in `config.toml` (default `600` seconds; `0` disables it) and start on demand on the first tool call. Initial cold-start discovery wait is controlled by `[mcp.session] initial_connect_wait_secs` (default `20` seconds, customizable up to `300` seconds; values below `20` are enforced to `20`, also editable in WebUI runtime settings). If upgrading from earlier versions (where omitting `scope` in `~/.jeikcode/mcp.json` defaulted to `"project"`), review any workspace-dependent servers there and set `"scope": "project"` explicitly.
+- `maxConcurrentCalls`: Concurrency cap per server, range `1 ~ 64`, default `8`; set `1` for stateful or single-threaded servers.
+- `disabled`: Set `true` to disable a server without deleting it. Enable/disable precedence is project over global: `{ "disabled": false }` at project scope overrides a global disable, `{ "disabled": true }` overrides a global enable, and omitting it inherits the global state.
 
-### 1.5 Reload & Effective Semantics
+### 1.5 Custom Thesaurus
 
-Modifying MCP configuration **never requires restarting JeikCode**:
+MCP tool discovery reuses the code graph's thesaurus configuration. Add `.txt`, `.dict`, or `.md` files to either directory:
 
-| Action Channel | Command / Gesture | Semantics |
+1. `~/.jeikcode/thesaurus/` (user-level)
+2. `<workspace>/.jeikcode/thesaurus/` (project-level; loaded later overrides user terms)
+
+Each line uses `Chinese term 1, Chinese term 2 = english_term1, english_term2`, for example:
+
+```text
+压力验证, 压测 = stresscheck, loadcheck
+```
+
+Run `/mcp reload` after editing.
+
+### 1.6 Status, Trust & Reload
+
+| Action | Trigger | Effect |
 | :--- | :--- | :--- |
-| **Agent Tool** | `jeikcode_config(action="reload")` | Invoked after saving files; reloads when turn finishes, available on the next turn. |
-| **Terminal Command** | `/mcp reload` | WebUI / TUI rereads configuration and reconnects in background. |
-| **WebUI Interface** | Sidebar MCP menu "Refresh button" | Immediate remounting upon click. |
-| **Status Inspection** | `/mcp` | Displays status of all configured MCP server connections. |
-| **Trust Gate** | `/mcp trust` | Workspace `.jeikcode/mcp.json` / `.mcp.json` is blocked in untrusted workspaces until authorized via `/mcp trust` in TUI / CLI (WebUI trusts automatically when toggled). Server enablement uses `disabled` in `mcp.json`, while Skill toggles persist in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json`. |
+| Reload | `jeikcode_config(action="reload")` | Remounts after this turn; active next turn |
+| Reload | `/mcp reload` | Rereads config and reconnects |
+| Reload | WebUI sidebar MCP "Refresh button" | Remounts immediately |
+| Status | `/mcp` | Lists connection status of MCP servers |
+| Trust | `/mcp trust` | Authorizes workspace MCP config in TUI / CLI |
+
+Skill enablement persists in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json` (using the same project-over-global precedence: the project file may list globally-disabled skill IDs under `enabled` to re-enable them, or list skill IDs under `disabled` to disable them locally).
 
 ---
 
-## 2. Skills System
+## 2. Skills
 
-Skills allow injecting specialized engineering workflows into the Agent via Markdown + YAML.
+### 2.1 Search Priority
 
-### 2.1 Directory Layout & Priority
-Searched in order from highest to lowest precedence (higher priority overrides identical names):
-1. **Project Specific**: `<workspace>/.jeikcode/skills/<name>/SKILL.md` or `<workspace>/.skills/<name>/SKILL.md`
-2. **Global User**: `~/.jeikcode/skills/<name>/SKILL.md`
-3. **Plugin Marketplace**: `~/.jeikcode/plugins/marketplaces/...`
+1. Project: `<workspace>/.jeikcode/skills/<name>/SKILL.md` or `<workspace>/.skills/<name>/SKILL.md`
+2. Global: `~/.jeikcode/skills/<name>/SKILL.md`
+3. Plugin marketplace: `~/.jeikcode/plugins/marketplaces/...`
 
-### 2.2 `SKILL.md` Standard Structure
-
-Each skill is a standalone directory, with its entrypoint strictly named `SKILL.md`:
+### 2.2 `SKILL.md` Example
 
 ```markdown
 ---
 name: feature-reviewer
-description: Specialized in code review and architecture rule compliance. Activated when reviewing code or enforcing standards.
+description: Code review and architecture compliance. Activates when reviewing code or checking standards.
 ---
 
 # Skill Execution Guide
 
 ## 1. Core Workflow
-1. Use `code_explore` to locate modified files.
-2. Run test suites to verify behavioral completeness.
+1. Use `code_explore` to locate changed files.
+2. Run tests to verify behavior.
 
-## 2. Constraints & Rules
-- Adhere to single responsibility and standard error handling.
+## 2. Constraints
+- Follow single responsibility and error-handling standards.
 ```
 
-### 2.3 Progressive Subdirectories (Recommended)
-- `SKILL.md`: Core workflow and concise description (100–300 tokens).
-- `references/`: Detailed technical documentation and API specifications (Agent reads on demand via `read`).
-- `scripts/`: Supporting utility scripts or templates.
+### 2.3 Recommended Subdirectories
 
-### 2.4 Browsing & Reloading
-- Enter `/skills` in WebUI or TUI to browse mounted skills; after editing, reload via any channel in section `1.5`.
+- `SKILL.md`: Core workflow and description, keeping around 100–300 tokens.
+- `references/`: Detailed references read on demand.
+- `scripts/`: Helper scripts or templates.
+
+Enter `/skills` to browse mounted skills; reload after editing.
 
 ---
 
-## 3. Plugins Management
+## 3. Plugins
 
-- Plugins directory: `~/.jeikcode/plugins/`. Manage plugins with `/plugin` in TUI or `jeikcode plugin` in CLI, then reload to apply without restart.
+Plugins directory: `~/.jeikcode/plugins/`. Manage with `/plugin` in TUI or `jeikcode plugin` in CLI, then reload.

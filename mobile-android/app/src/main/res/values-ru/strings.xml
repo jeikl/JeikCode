@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">Подключение к JeikCode WebUI</string>
+    <string name="label_server_url">Адрес сервера или домен</string>
+    <string name="hint_server_url">192.168.1.10:13457 или https://example.com</string>
+    <string name="label_token">Токен доступа (необязательно)</string>
+    <string name="hint_token">Оставьте пустым, если сессия ещё активна</string>
+    <string name="label_alias">Отображаемое имя (необязательно)</string>
+    <string name="hint_alias">Рабочая станция</string>
+    <string name="btn_connect">Подключиться</string>
+    <string name="btn_scan_qr">Сканировать QR-код</string>
+    <string name="section_saved_hosts">Сохранённые хосты</string>
+    <string name="empty_saved_hosts">Сохранённых хостов пока нет</string>
+    <string name="btn_delete">Удалить</string>
+    <string name="error_invalid_url">Введите корректный адрес HTTP или HTTPS</string>
+    <string name="error_qr_invalid">Неподдерживаемое содержимое QR-кода</string>
+    <string name="qr_prompt">Поместите QR-код JeikCode WebUI в рамку</string>
+    <string name="http_warning_title">Незашифрованное соединение HTTP</string>
+    <string name="http_warning_message">Этот адрес не относится к локальной сети. Трафик и токены будут передаваться без TLS. Продолжить?</string>
+    <string name="ssl_error_title">Ошибка проверки сертификата</string>
+    <string name="ssl_error_message">TLS-сертификат сервера не является доверенным. Соединение отменено для защиты сессии.</string>
+    <string name="action_continue">Продолжить</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="action_ok">ОК</string>
+    <string name="error_load_title">Не удалось подключиться</string>
+    <string name="error_auth_message">Сессия истекла или доступ запрещён. Вернитесь и подключитесь с действующим токеном.</string>
+    <string name="btn_retry">Повторить</string>
+    <string name="btn_switch_host">Сменить хост</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">Обновить</string>
+    <string name="menu_switch_host">Сменить хост</string>
+    <string name="menu_clear_session">Сбросить сессию и переподключиться</string>
+    <string name="menu_exit">Выйти</string>
+    <string name="btn_file_chooser_error">Не удалось открыть выбор файла</string>
+    <string name="toast_download_started">Загрузка начата</string>
+    <string name="toast_download_failed">Не удалось начать загрузку</string>
+    <string name="toast_qr_filled">Адрес загружен из QR-кода</string>
+</resources>

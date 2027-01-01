@@ -13,6 +13,8 @@ pub struct UpstreamListSpec {
     pub base_url: String,
     pub api_key: String,
     pub skip_tls_verify: bool,
+    /// Provider identity from the account, independent from protocol.
+    pub provider_id: String,
 }
 
 /// Build the catalog URL for `protocol` at `base_url`.
@@ -36,13 +38,23 @@ pub async fn fetch_upstream_models(
             .map_err(str::to_string)?;
         return Err("no base_url".into());
     }
-    jeikcode_daemon::fetch_upstream_models(
+    let mut models = jeikcode_daemon::fetch_upstream_models(
         &spec.protocol,
         &spec.base_url,
         &spec.api_key,
         spec.skip_tls_verify,
     )
-    .await
+    .await?;
+    for model in &mut models {
+        model.recommended_endpoint = jeikcode_capabilities::provider::is_recommended_model_endpoint(
+            &spec.provider_id,
+            &spec.base_url,
+            &spec.protocol,
+            &model.id,
+            Some(model),
+        );
+    }
+    Ok(models)
 }
 
 /// GET the catalog using shared multi-endpoint discovery.
@@ -154,6 +166,7 @@ mod tests {
             base_url: "http://127.0.0.1:8000".into(),
             api_key: String::new(),
             skip_tls_verify: false,
+            provider_id: "custom".into(),
         })
         .await
         .unwrap_err();
@@ -222,6 +235,7 @@ mod tests {
             base_url: format!("http://{addr}/anthropic"),
             api_key: "sk-mimo".into(),
             skip_tls_verify: false,
+            provider_id: "custom".into(),
         })
         .await
         .expect("should succeed via /models fallback");

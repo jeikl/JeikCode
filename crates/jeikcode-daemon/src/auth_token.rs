@@ -7,16 +7,37 @@
 use axum::{
     extract::State,
     http::{
-        header::{AUTHORIZATION, COOKIE},
-        StatusCode,
+        header::{AUTHORIZATION, COOKIE, SET_COOKIE},
+        HeaderValue, StatusCode,
     },
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::collections::HashSet;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+/// 浏览器凭据缓存默认周期（7 天，秒）；`0` 表示不落盘缓存。
+pub const DEFAULT_WEBUI_TOKEN_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+static WEBUI_TOKEN_TTL_SECS: AtomicU64 = AtomicU64::new(DEFAULT_WEBUI_TOKEN_TTL_SECS);
+
+pub fn set_webui_token_ttl_secs(secs: u64) {
+    WEBUI_TOKEN_TTL_SECS.store(secs, Ordering::Relaxed);
+}
+
+pub fn get_webui_token_ttl_secs() -> u64 {
+    WEBUI_TOKEN_TTL_SECS.load(Ordering::Relaxed)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// `X-JeikCode-User-Id` 请求头名，App 端通过中继透传桌面端进行双向校验。
 const APP_USER_ID_HEADER: &str = "x-jeikcode-user-id";
@@ -44,22 +65,69 @@ pub fn webui_cookie_name(port: u16) -> String {
     format!("{WEBUI_COOKIE}_{port}")
 }
 
+/// 构造浏览器 HttpOnly 会话 Cookie（与原始 `--token` 分层）；`ttl == 0` 返回清空指令。
+pub(crate) fn build_browser_session_cookie(
+    state: &crate::AppState,
+    raw_token: &str,
+    is_tls: bool,
+) -> String {
+    let ttl_secs = get_webui_token_ttl_secs();
+    let secure_attr = if is_tls { "; Secure" } else { "" };
+    if ttl_secs == 0 {
+        return format!(
+            "{}=; Path=/; HttpOnly; SameSite=Lax{}; Max-Age=0",
+            state.webui_cookie_name, secure_attr
+        );
+    }
+    let cookie_val = state
+        .webui_tokens
+        .mint_browser_session(raw_token)
+        .unwrap_or_else(|| raw_token.to_string());
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax{}; Max-Age={}",
+        state.webui_cookie_name, cookie_val, secure_attr, ttl_secs
+    )
+}
+
+struct BrowserSession {
+    token: String,
+    issued_at_secs: u64,
+}
+
 #[derive(Default)]
 struct TokenInner {
     values: HashSet<String>,
     /// Token shown in the desktop panel and in the startup URL.
     display: Option<String>,
+    /// 浏览器 HttpOnly 会话凭证（与原始 `--token` 分层，受 `webui_token_ttl_secs` 控制）。
+    sessions: HashMap<String, BrowserSession>,
 }
 
 /// 进程内有效 webui token 集合。线程安全，可放进 `AppState`。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WebuiTokenStore {
     inner: Arc<RwLock<TokenInner>>,
+    /// Token 原子轮换版本号，用于主动断开旧 Token 的 SSE 长连接。
+    generation: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for WebuiTokenStore {
+    fn default() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            inner: Arc::new(RwLock::new(TokenInner::default())),
+            generation: Arc::new(tx),
+        }
+    }
 }
 
 impl WebuiTokenStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// 生成并登记一个新 token，返回其字符串。
@@ -91,6 +159,69 @@ impl WebuiTokenStore {
         true
     }
 
+    /// 原子替换为单一有效 token，并立即作废所有旧 token 与旧浏览器会话。
+    pub fn replace(&self, token: &str) -> bool {
+        let token = token.trim();
+        if token.is_empty() {
+            return false;
+        }
+        {
+            let mut guard = self.inner.write().unwrap();
+            guard.values.clear();
+            guard.sessions.clear();
+            guard.values.insert(token.to_string());
+            guard.display = Some(token.to_string());
+        }
+        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+        true
+    }
+
+    /// 为通过原始 token 校验的浏览器访问签发独立的不透明会话 ID（`s_<uuid>`）。
+    pub fn mint_browser_session(&self, raw_token: &str) -> Option<String> {
+        let raw_token = raw_token.trim();
+        if raw_token.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.write().unwrap();
+        if !guard.values.contains(raw_token) {
+            return None;
+        }
+        let sid = format!("s_{}", Uuid::new_v4().simple());
+        guard.sessions.insert(
+            sid.clone(),
+            BrowserSession {
+                token: raw_token.to_string(),
+                issued_at_secs: now_unix_secs(),
+            },
+        );
+        Some(sid)
+    }
+
+    /// 校验浏览器会话 ID 是否未到期且底层 token 仍然有效；到期或失效立即移除。
+    pub fn is_valid_browser_session(&self, sid: &str, ttl_secs: u64) -> bool {
+        self.is_valid_browser_session_at(sid, ttl_secs, now_unix_secs())
+    }
+
+    fn is_valid_browser_session_at(&self, sid: &str, ttl_secs: u64, now_secs: u64) -> bool {
+        if sid.is_empty() || ttl_secs == 0 {
+            if !sid.is_empty() {
+                self.inner.write().unwrap().sessions.remove(sid);
+            }
+            return false;
+        }
+        let mut guard = self.inner.write().unwrap();
+        let Some(entry) = guard.sessions.get(sid) else {
+            return false;
+        };
+        let expired = now_secs.saturating_sub(entry.issued_at_secs) >= ttl_secs;
+        let revoked = !guard.values.contains(&entry.token);
+        if expired || revoked {
+            guard.sessions.remove(sid);
+            return false;
+        }
+        true
+    }
+
     /// Remember which token the panel and the startup URL should show.
     pub fn set_display(&self, token: &str) {
         let token = token.trim();
@@ -113,18 +244,10 @@ impl WebuiTokenStore {
     }
 }
 
-pub(crate) fn is_loopback_bind_host(host: &str) -> bool {
-    let host = host.trim();
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let literal = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    literal
-        .parse::<IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
+pub fn is_loopback_bind_host(host: &str) -> bool {
+    crate::cidr_host::HostBindSpec::parse(host)
+        .map(|spec| spec.is_loopback_only())
+        .unwrap_or(false)
 }
 
 /// Resolve authentication for the standalone daemon entrypoints.
@@ -269,17 +392,40 @@ pub async fn require_webui_token(
             }
         })
     });
+    let cookie_token = token_from_cookie(cookie, &state.webui_cookie_name);
     // Read THIS instance's port-scoped cookie name so a sibling `/webui` on a
     // different localhost port (which shares the cookie jar) can't shadow us.
-    let token = token_from_header(header)
+    let direct_token = token_from_header(header)
         .or_else(|| token_from_x_api_key_header(x_api_key))
         .or_else(|| token_from_api_key_header(api_key))
-        .or_else(|| token_from_cookie(cookie, &state.webui_cookie_name))
-        .or_else(|| query_token);
-    match token {
-        Some(tok) if state.webui_tokens.is_valid(&tok) => next.run(req).await,
-        _ => unauthorized_payload().into_response(),
+        .or(query_token);
+    if let Some(tok) = direct_token {
+        if state.webui_tokens.is_valid(&tok) {
+            return next.run(req).await;
+        }
+        return unauthorized_payload().into_response();
     }
+    if let Some(tok) = cookie_token {
+        let ttl = get_webui_token_ttl_secs();
+        let valid = if tok.starts_with("s_") {
+            state.webui_tokens.is_valid_browser_session(&tok, ttl)
+        } else {
+            ttl > 0 && state.webui_tokens.is_valid(&tok)
+        };
+        if valid {
+            return next.run(req).await;
+        }
+        let mut resp = unauthorized_payload().into_response();
+        let clear = format!(
+            "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            state.webui_cookie_name
+        );
+        if let Ok(value) = HeaderValue::from_str(&clear) {
+            resp.headers_mut().insert(SET_COOKIE, value);
+        }
+        return resp;
+    }
+    unauthorized_payload().into_response()
 }
 
 /// Axum 中间件：校验 `X-JeikCode-User-Id` 请求头是否与桌面端当前登录账号一致。
@@ -527,5 +673,35 @@ mod tests {
         );
         // A third instance whose cookie was never set sees nothing (→ 401, correct).
         assert_eq!(token_from_cookie(Some(jar), &webui_cookie_name(3333)), None);
+    }
+
+    #[test]
+    fn replace_token_revokes_old_token_and_browser_sessions() {
+        let store = WebuiTokenStore::new();
+        assert!(store.register("old-tok"));
+        let sid = store
+            .mint_browser_session("old-tok")
+            .expect("session minted for valid token");
+        assert!(store.is_valid_browser_session_at(&sid, 60, now_unix_secs()));
+        let mut gen_rx = store.subscribe_generation();
+        assert!(store.replace("new-tok"));
+        assert!(!store.is_valid("old-tok"));
+        assert!(store.is_valid("new-tok"));
+        assert_eq!(store.display().as_deref(), Some("new-tok"));
+        assert!(!store.is_valid_browser_session_at(&sid, 60, now_unix_secs()));
+        assert!(gen_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn browser_session_expires_after_ttl_without_revoking_fixed_token() {
+        let store = WebuiTokenStore::new();
+        assert!(store.register("fixed-tok"));
+        let sid = store
+            .mint_browser_session("fixed-tok")
+            .expect("session minted");
+        let issued = now_unix_secs();
+        assert!(store.is_valid_browser_session_at(&sid, 60, issued + 59));
+        assert!(!store.is_valid_browser_session_at(&sid, 60, issued + 60));
+        assert!(store.is_valid("fixed-tok"));
     }
 }

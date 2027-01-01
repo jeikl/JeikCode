@@ -60,14 +60,21 @@ function readOptionalSig(files, assetPath) {
   return found ? fs.readFileSync(found, 'utf8').trim() : '';
 }
 
-function buildDesktopManifest({ tag, distDir, repo = 'jeikl/JeikCode', pubDate, notes }) {
+function buildDesktopManifest({
+  tag,
+  distDir,
+  repo = 'jeikl/JeikCode',
+  pubDate,
+  notes,
+  existingManifest,
+}) {
   const normalizedTag = tag.startsWith('v') || tag.startsWith('V') ? tag : `v${tag}`;
   const cleanVersion = normalizedTag.replace(/^v/i, '');
   const downloadBase = `https://github.com/${repo}/releases/download/${normalizedTag}`;
   const files = walkFiles(distDir);
 
-  const platforms = {};
-  const installers = {};
+  const platforms = { ...(existingManifest?.platforms || {}) };
+  const installers = { ...(existingManifest?.installers || {}) };
 
   for (const spec of DESKTOP_SPECS) {
     const filePath = findMatchingAsset(files, spec.match);
@@ -95,8 +102,11 @@ function buildDesktopManifest({ tag, distDir, repo = 'jeikl/JeikCode', pubDate, 
 
   return {
     version: cleanVersion,
-    notes: notes || 'See release page for details',
-    pub_date: pubDate || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    notes: existingManifest?.notes || notes || 'See release page for details',
+    pub_date:
+      existingManifest?.pub_date ||
+      pubDate ||
+      new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     platforms,
     installers,
   };
@@ -108,6 +118,7 @@ function parseArgs(argv) {
     dist: 'desktop-dist',
     repo: process.env.GITHUB_REPOSITORY || 'jeikl/JeikCode',
     outFile: '',
+    mergeManifest: '',
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -115,6 +126,7 @@ function parseArgs(argv) {
     else if (arg === '--dist') out.dist = argv[++i];
     else if (arg === '--repo') out.repo = argv[++i];
     else if (arg === '--out') out.outFile = argv[++i];
+    else if (arg === '--merge-manifest') out.mergeManifest = argv[++i];
   }
   return out;
 }
@@ -122,14 +134,21 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.tag) {
-    console.error('Usage: node scripts/publish-desktop-manifest.js --tag vX.Y.Z [--dist desktop-dist] [--repo owner/repo]');
+    console.error(
+      'Usage: node scripts/publish-desktop-manifest.js --tag vX.Y.Z [--dist desktop-dist] [--repo owner/repo] [--merge-manifest desktop-updater.json]',
+    );
     process.exit(1);
   }
   const distDir = path.resolve(args.dist);
+  const existingManifest =
+    args.mergeManifest && fs.existsSync(args.mergeManifest)
+      ? JSON.parse(fs.readFileSync(args.mergeManifest, 'utf8'))
+      : null;
   const manifest = buildDesktopManifest({
     tag: args.tag,
     distDir,
     repo: args.repo,
+    existingManifest,
   });
   const outPath = args.outFile ? path.resolve(args.outFile) : path.join(distDir, 'desktop-updater.json');
   fs.mkdirSync(path.dirname(outPath), { recursive: true });

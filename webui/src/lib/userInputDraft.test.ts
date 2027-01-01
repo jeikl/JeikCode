@@ -218,10 +218,22 @@ test('numeric option keys 1..9 handle single/multiple/other while never hijackin
 });
 
 test('action shortcuts map Enter (next), Ctrl+Enter (submit on last/single), Esc (skip), and Ctrl+- / Ctrl+Quote (prev)', () => {
-  // 非最后一题：Enter 进入下一题，Shift+Enter 保留文本换行，Ctrl+Enter 不提前翻页
+  // 非最后一题：Enter 进入下一题，但在 Other 文本框内保留换行且忽略 IME 229 组字确认
   assert.equal(
     resolveUserInputActionShortcut({ key: 'Enter' }, { canGoBack: false, isLastStep: false }),
     'next',
+  );
+  assert.equal(
+    resolveUserInputActionShortcut({ key: 'Enter' }, { canGoBack: false, isLastStep: false, inTextInput: true }),
+    null,
+  );
+  assert.equal(
+    resolveUserInputActionShortcut({ key: 'Enter', keyCode: 229 }, { canGoBack: false, isLastStep: false }),
+    null,
+  );
+  assert.equal(
+    resolveUserInputOptionIndex({ key: '1', keyCode: 229 }, 3, true, false),
+    null,
   );
   assert.equal(
     resolveUserInputActionShortcut({ key: 'Enter', shiftKey: true }, { canGoBack: false, isLastStep: false }),

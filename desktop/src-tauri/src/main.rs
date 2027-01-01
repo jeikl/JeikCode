@@ -24,11 +24,30 @@ use tauri_plugin_updater::UpdaterExt;
 mod windows_autostart;
 
 static DESKTOP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static MIGRATION_QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// 与 `jeikcode_updater::RESTART_REQUESTED_EXIT_CODE` 对齐的显式重启退出码。
 /// 仅当子进程因「软件更新」或「小地球更换端口/地址立即重启」主动以该退出码退出时，
 /// 桌面壳才重新拉起新实例，避免异常崩溃时陷入无条件死循环。
 const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
+/// 与 `jeikcode_updater::DESKTOP_INSTALLER_EXIT_CODE` 对齐的桌面安装包交接退出码。
+/// 仅当分离的桌面安装/替换器确认启动成功后，桌面壳才优雅退出并交由安装器重启。
+const DESKTOP_INSTALLER_EXIT_CODE: i32 = 76;
+const DESKTOP_RESTART_ENV: &str = "JEIKCODE_DESKTOP_RESTART";
+const MAX_DROPPED_ALLOWLIST: usize = 64;
+const MAX_DESKTOP_DROP_IPC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Recently dropped host paths allowed for `desktop_read_dropped_file`.
+struct DroppedPathsSlot(Arc<Mutex<std::collections::VecDeque<PathBuf>>>);
+
+#[derive(Debug, serde::Serialize)]
+struct DesktopDroppedFilePayload {
+    name: String,
+    mime: String,
+    base64: String,
+    size: u64,
+}
 
 /// 这次桌面壳拉起的 WebUI。端口可能因占用从 13457 顺延。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,22 +135,38 @@ fn new_window_action(url: &tauri::Url) -> LinkAction {
 }
 
 fn remember_webui_origin(slot: &Mutex<Option<WebuiOrigin>>, url: &str) {
+    remember_webui_origin_with_lock(slot, url, false);
+}
+
+fn remember_webui_origin_with_lock(
+    slot: &Mutex<Option<WebuiOrigin>>,
+    url: &str,
+    clear_token: bool,
+) {
     let Ok(parsed) = url.parse::<tauri::Url>() else {
         return;
     };
     let (Some(host), Some(port)) = (parsed.host_str(), parsed.port()) else {
         return;
     };
-    let token = parsed
-        .query_pairs()
-        .find(|(k, _)| k == "token")
-        .map(|(_, v)| v.into_owned())
-        .filter(|v| !v.is_empty());
+    let token = if clear_token {
+        None
+    } else {
+        parsed
+            .query_pairs()
+            .find(|(k, _)| k == "token")
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty())
+    };
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let preserved_token = guard
-        .as_ref()
-        .filter(|prev| prev.port == port && prev.host.eq_ignore_ascii_case(host))
-        .and_then(|prev| prev.token.clone());
+    let preserved_token = if clear_token {
+        None
+    } else {
+        guard
+            .as_ref()
+            .filter(|prev| prev.port == port && prev.host.eq_ignore_ascii_case(host))
+            .and_then(|prev| prev.token.clone())
+    };
     *guard = Some(WebuiOrigin {
         host: host.to_string(),
         port,
@@ -261,6 +296,269 @@ fn send_desktop_shutdown(port: u16, token: Option<&str>) {
     let _ = stream.write_all(req.as_bytes());
 }
 
+fn decode_chunked_http_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let rest = raw.get(pos..)?;
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += line_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        let chunk = raw.get(pos..end)?;
+        out.extend_from_slice(chunk);
+        pos = end;
+        if raw.get(pos..pos + 2) != Some(b"\r\n") {
+            return None;
+        }
+        pos += 2;
+    }
+}
+
+fn extract_storage_busy_from_http_response(raw: &[u8]) -> bool {
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let first_line = headers.lines().next().unwrap_or("");
+    if !first_line.starts_with("HTTP/1.1 200") && !first_line.starts_with("HTTP/1.0 200") {
+        return false;
+    }
+    let body_raw = &raw[header_end + 4..];
+    let is_chunked = headers.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let owned;
+    let body = if is_chunked {
+        let Some(decoded) = decode_chunked_http_body(body_raw) else {
+            return false;
+        };
+        owned = decoded;
+        owned.as_slice()
+    } else {
+        body_raw
+    };
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("progress")
+                .and_then(|p| p.get("busy"))
+                .and_then(|b| b.as_bool())
+        })
+        .unwrap_or(false)
+}
+
+fn query_storage_migration_busy_http(port: u16, token: Option<&str>) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let auth_header = match token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!(
+        "GET /api/system/storage-status HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Connection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    const MAX_BYTES: usize = 64 * 1024;
+    while buf.len() < MAX_BYTES {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    extract_storage_busy_from_http_response(&buf)
+}
+
+fn is_migration_busy_for_desktop(app: &tauri::AppHandle) -> bool {
+    let marker_path = jeikcode_dir().join("data").join(".migration-busy");
+    if let Ok(text) = std::fs::read_to_string(&marker_path) {
+        if let Ok(marker_pid) = text.trim().parse::<u32>() {
+            let child_pid = app.try_state::<ChildSlot>().and_then(|slot| {
+                slot.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(std::process::Child::id)
+            });
+            if child_pid == Some(marker_pid) {
+                return true;
+            }
+        }
+    }
+    let live_origin = app
+        .try_state::<WebuiOriginSlot>()
+        .and_then(|slot| slot.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let (_host, cfg_port, cfg_token) = saved_webui_listen();
+    let (port, token) = match live_origin {
+        Some(origin) if origin.port > 0 => (origin.port, cfg_token.or(origin.token)),
+        _ => (cfg_port, cfg_token),
+    };
+    query_storage_migration_busy_http(port, token.as_deref())
+}
+
+struct MigrationQuitTexts {
+    title: &'static str,
+    body: &'static str,
+}
+
+fn resolve_migration_quit_texts(lang_raw: &str) -> MigrationQuitTexts {
+    let lang = lang_raw.trim().to_ascii_lowercase();
+    if lang.starts_with("zh-tw")
+        || lang.starts_with("zh-hk")
+        || lang.starts_with("zh-mo")
+        || lang.starts_with("zh-hant")
+    {
+        MigrationQuitTexts {
+            title: "正在遷移工作階段，請勿退出",
+            body: "目前正在遷移工作階段，如果退出可能會中斷升級或導致資料遺失。\n\n點擊「是」仍要退出，點擊「否」繼續在背景遷移。",
+        }
+    } else if lang.starts_with("zh") {
+        MigrationQuitTexts {
+            title: "正在迁移会话，请勿退出",
+            body: "当前正在迁移会话，如果退出可能会中断升级或导致数据丢失。\n\n点击「是」仍要退出，点击「否」继续在后台迁移。",
+        }
+    } else if lang.starts_with("vi") {
+        MigrationQuitTexts {
+            title: "Đang di chuyển phiên, vui lòng không thoát",
+            body: "Hiện đang di chuyển phiên. Nếu thoát ngay bây giờ có thể làm gián đoạn quá trình nâng cấp hoặc mất dữ liệu.\n\nChọn «Có» để vẫn thoát, hoặc «Không» để tiếp tục chạy nền.",
+        }
+    } else if lang.starts_with("ja") {
+        MigrationQuitTexts {
+            title: "セッション移行中です。終了しないでください",
+            body: "現在セッションを移行しています。今終了するとアップグレードが中断されたり、データが失われたりする恐れがあります。\n\n「はい」で強制終了、「いいえ」で移行を続行します。",
+        }
+    } else if lang.starts_with("ko") {
+        MigrationQuitTexts {
+            title: "세션 마이그레이션 중입니다. 종료하지 마세요",
+            body: "현재 세션을 마이그레이션하고 있습니다. 지금 종료하면 업그레이드가 중단되거나 데이터가 손실될 수 있습니다.\n\n「예」를 누르면 강제 종료하고, 「아니요」를 누르면 계속 진행합니다.",
+        }
+    } else if lang.starts_with("ru") {
+        MigrationQuitTexts {
+            title: "Выполняется перенос сессий, не выходите",
+            body: "Сейчас выполняется перенос сессий. Выход может прервать обновление или привести к потере данных.\n\nНажмите «Да», чтобы выйти всё равно, или «Нет», чтобы продолжить перенос.",
+        }
+    } else if lang.starts_with("fr") {
+        MigrationQuitTexts {
+            title: "Migration des sessions en cours",
+            body: "Une migration des sessions est en cours. Quitter maintenant risque d’interrompre la mise à niveau ou d’entraîner une perte de données.\n\nCliquez sur « Oui » pour quitter quand même, ou sur « Non » pour continuer.",
+        }
+    } else if lang.starts_with("es") {
+        MigrationQuitTexts {
+            title: "Migración de sesiones en curso",
+            body: "Actualmente hay una migración de sesiones en curso. Salir ahora puede interrumpir la actualización o provocar pérdida de datos.\n\nHaz clic en «Sí» para salir de todos modos o en «No» para continuar.",
+        }
+    } else if lang.starts_with("de") {
+        MigrationQuitTexts {
+            title: "Sitzungsmigration läuft",
+            body: "Eine Sitzungsmigration läuft derzeit. Ein Beenden kann das Upgrade unterbrechen oder zu Datenverlust führen.\n\nWählen Sie „Ja“, um trotzdem zu beenden, oder „Nein“, um fortzufahren.",
+        }
+    } else if lang.starts_with("ar") {
+        MigrationQuitTexts {
+            title: "جاري نقل الجلسات، يُرجى عدم الإغلاق",
+            body: "يتم حالياً نقل الجلسات. قد يؤدي الإغلاق الآن إلى مقاطعة الترقية أو فقدان البيانات.\n\nاختر «نعم» للإغلاق على أي حال، أو «لا» لمواصلة النقل.",
+        }
+    } else {
+        MigrationQuitTexts {
+            title: "Session migration in progress",
+            body: "A session migration is currently running. Quitting now may interrupt the upgrade or cause data loss.\n\nClick Yes to quit anyway, or No to keep migrating in the background.",
+        }
+    }
+}
+
+fn confirm_quit_during_migration(
+    app: &tauri::AppHandle,
+    window: Option<&tauri::WebviewWindow>,
+    restart: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window;
+        if MIGRATION_QUIT_PROMPT_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let texts = resolve_migration_quit_texts(&detect_user_language());
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+
+            #[link(name = "user32")]
+            extern "system" {
+                fn MessageBoxW(
+                    hWnd: *mut std::ffi::c_void,
+                    lpText: *const u16,
+                    lpCaption: *const u16,
+                    uType: u32,
+                ) -> i32;
+            }
+
+            const MB_YESNO: u32 = 0x0000_0004;
+            const MB_ICONWARNING: u32 = 0x0000_0030;
+            const MB_DEFBUTTON2: u32 = 0x0000_0100;
+            const MB_SETFOREGROUND: u32 = 0x0001_0000;
+            const MB_TOPMOST: u32 = 0x0004_0000;
+            const IDYES: i32 = 6;
+
+            let wide_body: Vec<u16> = std::ffi::OsStr::new(texts.body)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide_title: Vec<u16> = std::ffi::OsStr::new(texts.title)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let result = unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    wide_body.as_ptr(),
+                    wide_title.as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+                )
+            };
+            MIGRATION_QUIT_PROMPT_OPEN.store(false, Ordering::Release);
+            if result == IDYES {
+                terminate_managed_child(&app_clone);
+                if restart {
+                    restart_desktop_process(&app_clone);
+                } else {
+                    app_clone.exit(0);
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = restart;
+        let target = window.cloned().or_else(|| app.get_webview_window("main"));
+        if let Some(win) = target {
+            show_main_window(&win);
+            let _ = win.eval(
+                "window.dispatchEvent(new CustomEvent('jeikcode:desktop:close_prompt', { detail: { migrationBusy: true } }));",
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn cleanup_desktop_owned_children_windows() {
     #[allow(non_snake_case)]
@@ -356,7 +654,7 @@ fn terminate_managed_child(app: &tauri::AppHandle) {
         .and_then(|slot| slot.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let (_host, cfg_port, cfg_token) = saved_webui_listen();
     let (port, token) = match live_origin {
-        Some(origin) if origin.port > 0 => (origin.port, origin.token.or(cfg_token)),
+        Some(origin) if origin.port > 0 => (origin.port, cfg_token.or(origin.token)),
         _ => (cfg_port, cfg_token),
     };
     if port > 0 {
@@ -365,6 +663,23 @@ fn terminate_managed_child(app: &tauri::AppHandle) {
     // 兜底 2：在 Windows 上，强力清理属于本桌面壳 PID 的后台子进程，彻底消除改参数重启后脱离的孤儿子进程
     #[cfg(target_os = "windows")]
     cleanup_desktop_owned_children_windows();
+}
+
+fn restart_desktop_process(app: &tauri::AppHandle) -> ! {
+    // Tauri restart 会继承当前命令行。用环境变量让新进程等待旧实例释放互斥体，
+    // 避免带 --minimized 启动的托盘实例被单实例检查当成重复启动后直接退出
+    std::env::set_var(DESKTOP_RESTART_ENV, "1");
+    app.restart();
+}
+
+fn restart_desktop_app(app: &tauri::AppHandle) {
+    if is_migration_busy_for_desktop(app) {
+        let window = app.get_webview_window("main");
+        confirm_quit_during_migration(app, window.as_ref(), true);
+    } else {
+        terminate_managed_child(app);
+        restart_desktop_process(app);
+    }
 }
 
 fn handle_desktop_shell_action(url: &tauri::Url, app: &tauri::AppHandle) -> bool {
@@ -526,7 +841,7 @@ fn open_in_external_browser(url: &str) {
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_single_instance_windows(silent_start: bool) -> bool {
+fn ensure_single_instance_windows(silent_start: bool, restarting: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -543,6 +858,7 @@ fn ensure_single_instance_windows(silent_start: bool) -> bool {
             lpName: *const u16,
         ) -> *mut std::ffi::c_void;
         fn SetEvent(hEvent: *mut std::ffi::c_void) -> i32;
+        fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
         fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
@@ -562,10 +878,22 @@ fn ensure_single_instance_windows(silent_start: bool) -> bool {
     let mutex_name = wide("Local\\JeikCode_Desktop_SingleInstance_Mutex");
     let event_name = wide("Local\\JeikCode_Desktop_Activate_Event");
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED_0: u32 = 0x0000_0080;
+    const RESTART_MUTEX_WAIT_MS: u32 = 15_000;
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
     let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
     if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if restarting {
+            // Tauri 会先启动新进程再退出旧进程。等待旧进程释放互斥体后，
+            // 当前句柄即可取得所有权并继续正常启动
+            let wait_result = unsafe { WaitForSingleObject(handle, RESTART_MUTEX_WAIT_MS) };
+            if wait_result == WAIT_OBJECT_0 || wait_result == WAIT_ABANDONED_0 {
+                let _ = handle;
+                return false;
+            }
+        }
         if silent_start {
             unsafe {
                 CloseHandle(handle);
@@ -1085,15 +1413,36 @@ fn is_silent_start(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
     args.into_iter().any(|arg| arg.as_ref() == "--minimized")
 }
 
+/// 判断环境变量是否允许启动多个桌面端实例（未设置时默认保持单实例）。
+#[cfg(target_os = "windows")]
+fn allow_multi_instance() -> bool {
+    matches!(
+        std::env::var("JEIKCODE_ALLOW_MULTI_INSTANCE")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1") | Some("true") | Some("on")
+    )
+}
+
 fn main() {
     let silent_start = is_silent_start(std::env::args().skip(1));
+    let restarting = std::env::var(DESKTOP_RESTART_ENV).ok().as_deref() == Some("1");
+    if restarting {
+        // 只消费本次桌面端重启标记，避免后续托管子进程继承无关状态
+        std::env::remove_var(DESKTOP_RESTART_ENV);
+    }
     #[cfg(target_os = "windows")]
-    if ensure_single_instance_windows(silent_start) {
+    let multi_instance = allow_multi_instance();
+    #[cfg(target_os = "windows")]
+    if !multi_instance && ensure_single_instance_windows(silent_start, restarting) {
         return;
     }
 
     let child = Mutex::new(None);
     let webui_origin_slot = Arc::new(Mutex::new(None));
+    let desktop_trust_slot = Arc::new(Mutex::new(DesktopTrustRuntime::default()));
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1112,9 +1461,18 @@ fn main() {
         )
         .manage(ChildSlot(child))
         .manage(WebuiOriginSlot(Arc::clone(&webui_origin_slot)))
+        .manage(DesktopTrustSlot(Arc::clone(&desktop_trust_slot)))
+        .manage(DroppedPathsSlot(Arc::new(Mutex::new(
+            std::collections::VecDeque::new(),
+        ))))
         .manage(PendingDesktopUpdate(tokio::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             desktop_shell_info,
+            desktop_get_trusted_token,
+            desktop_prepare_token_trust,
+            desktop_commit_token_trust,
+            desktop_revert_token_trust,
+            desktop_read_dropped_file,
             terminal_check_status,
             terminal_install_cli,
             terminal_uninstall_cli,
@@ -1208,7 +1566,9 @@ fn main() {
             }
 
             #[cfg(target_os = "windows")]
-            spawn_single_instance_activation_listener(window.clone());
+            if !multi_instance {
+                spawn_single_instance_activation_listener(window.clone());
+            }
 
             watch_host_presence(window.clone());
             let drop_window = window.clone();
@@ -1216,6 +1576,7 @@ fn main() {
             let hide_window = window.clone();
             let app_handle_for_event = app.handle().clone();
             let app_handle_for_close = app.handle().clone();
+            let app_handle_for_drop = app.handle().clone();
 
             let _ = window.listen("jeikcode:desktop:hide_to_tray", move |_| {
                 hide_window_to_tray(&hide_window);
@@ -1239,7 +1600,16 @@ fn main() {
                             hide_window_to_tray(&close_window);
                         }
                         "quit" => {
-                            terminate_managed_child(&app_handle_for_close);
+                            if is_migration_busy_for_desktop(&app_handle_for_close) {
+                                api.prevent_close();
+                                confirm_quit_during_migration(
+                                    &app_handle_for_close,
+                                    Some(&close_window),
+                                    false,
+                                );
+                            } else {
+                                terminate_managed_child(&app_handle_for_close);
+                            }
                         }
                         _ => {
                             api.prevent_close();
@@ -1253,22 +1623,57 @@ fn main() {
                                 hide_window_to_tray(&close_window);
                             } else {
                                 *last = now;
-                                let _ = close_window.eval(
-                                    "window.dispatchEvent(new CustomEvent('jeikcode:desktop:close_prompt'));",
-                                );
+                                let busy = is_migration_busy_for_desktop(&app_handle_for_close);
+                                let _ = close_window.eval(format!(
+                                    "window.dispatchEvent(new CustomEvent('jeikcode:desktop:close_prompt', {{ detail: {{ migrationBusy: {busy} }} }}));"
+                                ));
                             }
                         }
                     }
                 }
                 if let tauri::WindowEvent::DragDrop(drop_event) = event {
-                    if let tauri::DragDropEvent::Drop { paths, .. } = drop_event {
-                        for path in paths {
-                            let p_str = path.to_string_lossy().replace('\\', "/");
-                            let json_path = serde_json::to_string(&p_str).unwrap_or_default();
+                    if let tauri::DragDropEvent::Drop { paths, position } = drop_event {
+                        let slot = app_handle_for_drop.state::<DroppedPathsSlot>();
+                        record_dropped_paths(&slot.0, paths);
+                        let scale = drop_window.scale_factor().unwrap_or(1.0).max(0.5);
+                        let x = position.x / scale;
+                        let y = position.y / scale;
+                        let items: Vec<serde_json::Value> = paths
+                            .iter()
+                            .map(|path| {
+                                let p_str = path.to_string_lossy().replace('\\', "/");
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| p_str.clone());
+                                match std::fs::metadata(path) {
+                                    Ok(meta) => serde_json::json!({
+                                        "path": p_str,
+                                        "name": name,
+                                        "isDir": meta.is_dir(),
+                                        "size": meta.len(),
+                                        "permissionDenied": false,
+                                    }),
+                                    Err(e) => serde_json::json!({
+                                        "path": p_str,
+                                        "name": name,
+                                        "isDir": false,
+                                        "size": 0,
+                                        "permissionDenied": e.kind() == std::io::ErrorKind::PermissionDenied,
+                                    }),
+                                }
+                            })
+                            .collect();
+                        let detail = serde_json::json!({
+                            "x": x,
+                            "y": y,
+                            "items": items,
+                        });
+                        if let Ok(detail_json) = serde_json::to_string(&detail) {
                             let script = format!(
-                                "window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', {{ detail: 'preview' }}));\
-                                 window.dispatchEvent(new CustomEvent('jeikcode:preview:open_file', {{ detail: {{ filePath: {json_path} }} }}));\
-                                 window.dispatchEvent(new CustomEvent('jeikcode:open_file', {{ detail: {{ path: {json_path} }} }}));"
+                                "window.dispatchEvent(new CustomEvent('jeikcode:desktop:drop_paths', {{ detail: {detail_json} }}));"
                             );
                             let _ = drop_window.eval(&script);
                         }
@@ -1303,9 +1708,22 @@ fn main() {
                             *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                         }
                         // 必须先记下地址再导航，否则这次 WebUI 会被当成外链弹出浏览器。
-                        remember_webui_origin(&webui_origin, &url);
+                        // 若 Token 已被外部修改，则保留后台服务运行，但剥离 ?token= 强制停留在验证页。
+                        let trust_path = desktop_trust_path();
+                        let preparing = handle
+                            .try_state::<DesktopTrustSlot>()
+                            .and_then(|s| {
+                                s.0.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .preparing_sha256
+                                    .clone()
+                            });
+                        let (launch_url, locked) =
+                            resolve_desktop_launch_url(&url, &trust_path, preparing.as_deref());
+                        remember_webui_origin_with_lock(&webui_origin, &launch_url, locked);
                         let _ = window.navigate(
-                            url.parse()
+                            launch_url
+                                .parse()
                                 .unwrap_or_else(|_| "about:blank".parse().expect("about:blank")),
                         );
                         supervise_webui(
@@ -1339,6 +1757,7 @@ fn main() {
 struct TrayTexts {
     tooltip: &'static str,
     show_window: &'static str,
+    restart: &'static str,
     quit: &'static str,
 }
 
@@ -1346,20 +1765,23 @@ fn resolve_tray_texts() -> TrayTexts {
     let lang = detect_user_language();
     if lang.starts_with("zh") {
         TrayTexts {
-            tooltip: "JeikCode Desktop - AI 编程助手",
+            tooltip: "JeikCode",
             show_window: "显示主界面",
+            restart: "重启",
             quit: "退出",
         }
     } else if lang.starts_with("vi") {
         TrayTexts {
-            tooltip: "JeikCode Desktop - Trợ lý lập trình AI",
+            tooltip: "JeikCode",
             show_window: "Hiển thị giao diện",
+            restart: "Khởi động lại",
             quit: "Thoát",
         }
     } else {
         TrayTexts {
-            tooltip: "JeikCode Desktop - AI Coding Agent",
+            tooltip: "JeikCode",
             show_window: "Show Window",
+            restart: "Restart",
             quit: "Quit",
         }
     }
@@ -1416,9 +1838,11 @@ fn detect_user_language() -> String {
 fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let texts = resolve_tray_texts();
     let show_item = MenuItemBuilder::with_id("show", texts.show_window).build(app)?;
+    let restart_item = MenuItemBuilder::with_id("restart", texts.restart).build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", texts.quit).build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&show_item)
+        .item(&restart_item)
         .separator()
         .item(&quit_item)
         .build()?;
@@ -1439,9 +1863,17 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
                     show_main_window(&window);
                 }
             }
+            "restart" => {
+                restart_desktop_app(app);
+            }
             "quit" => {
-                terminate_managed_child(app);
-                app.exit(0);
+                if is_migration_busy_for_desktop(app) {
+                    let win = app.get_webview_window("main");
+                    confirm_quit_during_migration(app, win.as_ref(), false);
+                } else {
+                    terminate_managed_child(app);
+                    app.exit(0);
+                }
             }
             _ => {}
         })
@@ -1464,6 +1896,372 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
 struct ChildSlot(Mutex<Option<std::process::Child>>);
 
 struct WebuiOriginSlot(Arc<Mutex<Option<WebuiOrigin>>>);
+
+#[derive(Default)]
+struct DesktopTrustRuntime {
+    preparing_sha256: Option<String>,
+}
+
+struct DesktopTrustSlot(Arc<Mutex<DesktopTrustRuntime>>);
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct DesktopTokenTrust {
+    #[serde(default)]
+    trusted_token_sha256: Option<String>,
+    #[serde(default)]
+    pending_verify: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopTokenStatus {
+    token: Option<String>,
+    locked: bool,
+    reason: Option<String>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.as_bytes().to_vec();
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn desktop_trust_path() -> PathBuf {
+    jeikcode_dir()
+        .join("runtime")
+        .join("desktop-token-trust.json")
+}
+
+fn load_desktop_token_trust(path: &Path) -> Option<DesktopTokenTrust> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_desktop_token_trust_atomic(path: &Path, trust: &DesktopTokenTrust) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(body) = serde_json::to_string_pretty(trust) else {
+        return;
+    };
+    let tmp = path.with_file_name(format!(".desktop-token-trust.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.sync_data()
+    })();
+    if write_res.is_ok() {
+        #[cfg(windows)]
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::rename(&tmp, path);
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn is_token_trusted_against(
+    trust: &DesktopTokenTrust,
+    preparing_sha256: Option<&str>,
+    candidate_token: &str,
+) -> bool {
+    let cand = sha256_hex(candidate_token.trim());
+    if preparing_sha256 == Some(cand.as_str()) {
+        return true;
+    }
+    if trust.pending_verify {
+        return false;
+    }
+    trust.trusted_token_sha256.as_deref() == Some(cand.as_str())
+}
+
+fn strip_token_query_param(url: &str) -> String {
+    let Ok(mut parsed) = url.parse::<tauri::Url>() else {
+        return url.to_string();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "token")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn resolve_desktop_launch_url(
+    url: &str,
+    trust_path: &Path,
+    preparing_sha256: Option<&str>,
+) -> (String, bool) {
+    let token = url
+        .parse::<tauri::Url>()
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        })
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let Some(token) = token else {
+        return (url.to_string(), false);
+    };
+    match load_desktop_token_trust(trust_path) {
+        None => {
+            let trust = DesktopTokenTrust {
+                trusted_token_sha256: Some(sha256_hex(&token)),
+                pending_verify: false,
+            };
+            save_desktop_token_trust_atomic(trust_path, &trust);
+            (url.to_string(), false)
+        }
+        Some(mut trust) => {
+            if is_token_trusted_against(&trust, preparing_sha256, &token) {
+                (url.to_string(), false)
+            } else {
+                trust.pending_verify = true;
+                save_desktop_token_trust_atomic(trust_path, &trust);
+                (strip_token_query_param(url), true)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn desktop_get_trusted_token(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<DesktopTokenStatus, String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let (_, _, saved_token) = saved_webui_listen();
+    let origin_slot = app.state::<WebuiOriginSlot>();
+    let fallback_token = origin_slot
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|o| o.token.clone());
+    let active_token = saved_token.or(fallback_token);
+    let Some(active_token) = active_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(DesktopTokenStatus {
+            token: None,
+            locked: false,
+            reason: None,
+        });
+    };
+    let trust_path = desktop_trust_path();
+    let preparing = app
+        .state::<DesktopTrustSlot>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .preparing_sha256
+        .clone();
+    let mut trust = load_desktop_token_trust(&trust_path).unwrap_or_else(|| {
+        let initial = DesktopTokenTrust {
+            trusted_token_sha256: Some(sha256_hex(&active_token)),
+            pending_verify: false,
+        };
+        save_desktop_token_trust_atomic(&trust_path, &initial);
+        initial
+    });
+    if is_token_trusted_against(&trust, preparing.as_deref(), &active_token) {
+        if let Some(ref mut origin) = *origin_slot.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            origin.token = Some(active_token.clone());
+        }
+        Ok(DesktopTokenStatus {
+            token: Some(active_token),
+            locked: false,
+            reason: None,
+        })
+    } else {
+        if !trust.pending_verify {
+            trust.pending_verify = true;
+            save_desktop_token_trust_atomic(&trust_path, &trust);
+        }
+        if let Some(ref mut origin) = *origin_slot.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            origin.token = None;
+        }
+        Ok(DesktopTokenStatus {
+            token: None,
+            locked: true,
+            reason: Some("external_change".to_string()),
+        })
+    }
+}
+
+#[tauri::command]
+fn desktop_prepare_token_trust(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    token: String,
+) -> Result<(), String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Err("token is empty".to_string());
+    }
+    let trust_path = desktop_trust_path();
+    if load_desktop_token_trust(&trust_path).is_some_and(|t| t.pending_verify) {
+        return Err("desktop token verification required".to_string());
+    }
+    let trust_slot = app.state::<DesktopTrustSlot>();
+    let mut guard = trust_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+    guard.preparing_sha256 = Some(sha256_hex(clean));
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_commit_token_trust(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    token: String,
+) -> Result<(), String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Err("token is empty".to_string());
+    }
+    let cand_hash = sha256_hex(clean);
+    let (_, _, saved_token) = saved_webui_listen();
+    let matches_saved = saved_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_some_and(|t| sha256_hex(t) == cand_hash);
+    let trust_slot = app.state::<DesktopTrustSlot>();
+    let matches_preparing = {
+        let mut guard = trust_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = guard.preparing_sha256.as_deref() == Some(cand_hash.as_str());
+        if ok || matches_saved {
+            guard.preparing_sha256 = None;
+        }
+        ok
+    };
+    if !matches_saved && !matches_preparing {
+        return Err("token does not match active desktop service".to_string());
+    }
+    let trust = DesktopTokenTrust {
+        trusted_token_sha256: Some(cand_hash),
+        pending_verify: false,
+    };
+    save_desktop_token_trust_atomic(&desktop_trust_path(), &trust);
+    if let Some(ref mut origin) = *app
+        .state::<WebuiOriginSlot>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        origin.token = Some(clean.to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_revert_token_trust(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<(), String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let trust_slot = app.state::<DesktopTrustSlot>();
+    trust_slot
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .preparing_sha256 = None;
+    Ok(())
+}
 
 struct PendingDesktopUpdate(tokio::sync::Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>);
 
@@ -1513,6 +2311,148 @@ fn configured_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
 
 fn authorized_webview_url(url: &tauri::Url, origin: Option<&WebuiOrigin>) -> bool {
     is_shell_internal_url(url) || origin.is_some_and(|o| is_launched_webui(url, o))
+}
+
+fn normalize_drop_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw
+        .strip_prefix("//?/")
+        .unwrap_or(&raw)
+        .trim_end_matches('/');
+    if stripped.is_empty() {
+        raw
+    } else if cfg!(target_os = "windows") {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn push_allowlist_entry(queue: &mut std::collections::VecDeque<PathBuf>, path: PathBuf) {
+    let key = normalize_drop_key(&path);
+    queue.retain(|existing| normalize_drop_key(existing) != key);
+    queue.push_back(path);
+    while queue.len() > MAX_DROPPED_ALLOWLIST {
+        queue.pop_front();
+    }
+}
+
+fn record_dropped_paths(slot: &Mutex<std::collections::VecDeque<PathBuf>>, paths: &[PathBuf]) {
+    let mut queue = slot.lock().unwrap_or_else(|e| e.into_inner());
+    for path in paths {
+        push_allowlist_entry(&mut queue, path.clone());
+        if let Ok(canon) = path.canonicalize() {
+            push_allowlist_entry(&mut queue, canon);
+        }
+    }
+}
+
+fn is_dropped_path_allowed(
+    slot: &Mutex<std::collections::VecDeque<PathBuf>>,
+    requested: &Path,
+) -> bool {
+    let req_key = normalize_drop_key(requested);
+    let canon_key = requested
+        .canonicalize()
+        .ok()
+        .map(|p| normalize_drop_key(&p));
+    let queue = slot.lock().unwrap_or_else(|e| e.into_inner());
+    queue.iter().any(|entry| {
+        let entry_key = normalize_drop_key(entry);
+        entry_key == req_key || canon_key.as_deref() == Some(entry_key.as_str())
+    })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn guess_mime_from_ext(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log" | "csv") => "text/plain",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+#[tauri::command]
+fn desktop_read_dropped_file(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    path: String,
+) -> Result<DesktopDroppedFilePayload, String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let requested = PathBuf::from(&path);
+    let slot = app.state::<DroppedPathsSlot>();
+    if !is_dropped_path_allowed(&slot.0, &requested) {
+        return Err("not_allowed: path was not dropped in this session".to_string());
+    }
+    let meta = std::fs::metadata(&requested).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("permission_denied: {e}"),
+        std::io::ErrorKind::NotFound => format!("not_found: {e}"),
+        _ => format!("io_error: {e}"),
+    })?;
+    if !meta.is_file() {
+        return Err("not_a_file: path is not a regular file".to_string());
+    }
+    if meta.len() > MAX_DESKTOP_DROP_IPC_BYTES {
+        return Err(format!(
+            "too_large:{}",
+            MAX_DESKTOP_DROP_IPC_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(&requested).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("permission_denied: {e}"),
+        std::io::ErrorKind::NotFound => format!("not_found: {e}"),
+        _ => format!("io_error: {e}"),
+    })?;
+    let name = requested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("upload.bin")
+        .to_string();
+    Ok(DesktopDroppedFilePayload {
+        mime: guess_mime_from_ext(&requested).to_string(),
+        size: bytes.len() as u64,
+        base64: encode_base64(&bytes),
+        name,
+    })
 }
 
 fn ensure_authorized_webview(
@@ -1874,18 +2814,20 @@ async fn install_desktop_shell_update(
         return Err("没有已就绪的桌面端更新包".to_string());
     };
 
-    // 先标记关停并退出托管子进程，确保安装器覆盖文件时不锁句柄、不触发 supervise_webui 重拉
+    // Windows NSIS 覆盖前需先释放托管子进程句柄；macOS/Linux 原生替换失败时应保留后端存活
+    #[cfg(target_os = "windows")]
     terminate_managed_child(&app);
 
     update
         .install(&bytes)
         .map_err(|e| format!("安装桌面端更新失败: {e}"))?;
 
-    #[cfg(not(windows))]
-    app.restart();
+    #[cfg(not(target_os = "windows"))]
+    terminate_managed_child(&app);
 
-    #[cfg(windows)]
-    Ok(())
+    // 统一走 restart_desktop_process，确保设置 JEIKCODE_DESKTOP_RESTART=1，
+    // 避免带 --minimized 启动的托盘实例被单实例互斥体误判为重复启动
+    restart_desktop_process(&app);
 }
 
 struct WebuiLaunch {
@@ -1937,7 +2879,7 @@ fn start_webui(
             "{{\n  \"host\": \"{}\",\n  \"port\": {probe_port},\n  \"token\": \"{}\"\n}}\n",
             launch.host, launch.token
         );
-        let _ = std::fs::write(dir.join("webui-listen.json"), body);
+        write_webui_listen_atomic(&dir, &body);
     }
     Ok((url, child, eof_rx, launch))
 }
@@ -2167,6 +3109,12 @@ fn supervise_webui(
             if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
                 return;
             }
+            if exit_code == Some(DESKTOP_INSTALLER_EXIT_CODE) {
+                DESKTOP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                terminate_managed_child(&app);
+                app.exit(0);
+                return;
+            }
 
             let intentional_restart = exit_code == Some(RESTART_REQUESTED_EXIT_CODE);
             if !intentional_restart {
@@ -2229,13 +3177,13 @@ fn supervise_webui(
                             launch.host,
                             launch.token
                         );
-                        let _ = std::fs::write(dir.join("webui-listen.json"), body);
+                        write_webui_listen_atomic(&dir, &body);
                     }
                     if let Some(slot) = app.try_state::<ChildSlot>() {
                         *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                     }
                     eof_rx = next_eof_rx;
-                    open_webui_in_shell(&window, &origin, &next_url);
+                    open_webui_in_shell(&app, &window, &origin, &next_url);
                 }
                 Err(err) => {
                     let text =
@@ -2279,12 +3227,21 @@ fn wait_until_health(port: u16, budget: Duration) -> bool {
 }
 
 fn open_webui_in_shell(
+    app: &tauri::AppHandle,
     window: &tauri::WebviewWindow,
     origin: &Mutex<Option<WebuiOrigin>>,
     url: &str,
 ) {
-    remember_webui_origin(origin, url);
-    if let Ok(parsed) = url.parse() {
+    let preparing = app.try_state::<DesktopTrustSlot>().and_then(|s| {
+        s.0.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preparing_sha256
+            .clone()
+    });
+    let (launch_url, locked) =
+        resolve_desktop_launch_url(url, &desktop_trust_path(), preparing.as_deref());
+    remember_webui_origin_with_lock(origin, &launch_url, locked);
+    if let Ok(parsed) = launch_url.parse() {
         let _ = window.navigate(parsed);
     }
 }
@@ -2437,6 +3394,34 @@ fn health_ready(port: u16) -> bool {
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
+fn write_webui_listen_atomic(dir: &Path, body: &str) {
+    let runtime_dir = dir.join("runtime");
+    let _ = std::fs::create_dir_all(&runtime_dir);
+    let path = runtime_dir.join("webui-listen.json");
+    let tmp = runtime_dir.join(format!(".webui-listen.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.sync_data()
+    })();
+    if write_res.is_ok() {
+        #[cfg(windows)]
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
 fn mint_desktop_token(host: &str, port: u16) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2444,10 +3429,9 @@ fn mint_desktop_token(host: &str, port: u16) -> String {
         .unwrap_or(0);
     let token = format!("sk-{:x}-{:x}", std::process::id(), nanos);
     let dir = jeikcode_dir();
-    let _ = std::fs::create_dir_all(&dir);
     let body =
         format!("{{\n  \"host\": \"{host}\",\n  \"port\": {port},\n  \"token\": \"{token}\"\n}}\n");
-    let _ = std::fs::write(dir.join("webui-listen.json"), body);
+    write_webui_listen_atomic(&dir, &body);
     token
 }
 
@@ -2501,11 +3485,15 @@ fn cli_file_name() -> &'static str {
 const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 const WEBUI_DEFAULT_PORT: u16 = 13457;
 
-/// `~/.jeikcode/webui-listen.json` written by the remote-access panel.
+/// `~/.jeikcode/runtime/webui-listen.json` written by the remote-access panel
+/// (with legacy fallback read from `~/.jeikcode/webui-listen.json`).
 /// Defaults to 127.0.0.1 and port 13457; supports user customized host (e.g. 0.0.0.0).
 fn saved_webui_listen() -> (String, u16, Option<String>) {
-    let path = jeikcode_dir().join("webui-listen.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let dir = jeikcode_dir();
+    let runtime_path = dir.join("runtime").join("webui-listen.json");
+    let text = std::fs::read_to_string(&runtime_path)
+        .or_else(|_| std::fs::read_to_string(dir.join("webui-listen.json")));
+    let Ok(text) = text else {
         return (DEFAULT_LISTEN_HOST.to_string(), WEBUI_DEFAULT_PORT, None);
     };
     parse_webui_listen(&text)
@@ -2547,6 +3535,18 @@ fn jeikcode_dir() -> PathBuf {
 }
 
 fn home_dir() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(sudo_user) = std::env::var_os("SUDO_USER").filter(|u| !u.is_empty() && u != "root")
+    {
+        let user = sudo_user.to_string_lossy();
+        #[cfg(target_os = "macos")]
+        let candidate = PathBuf::from("/Users").join(user.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        let candidate = PathBuf::from("/home").join(user.as_ref());
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -2884,6 +3884,172 @@ mod tests {
         assert!(!authorized_webview_url(
             &parse_url("http://localhost:3000/"),
             Some(&launched)
+        ));
+    }
+
+    #[test]
+    fn sha256_hex_matches_fips_vectors() {
+        use super::sha256_hex;
+        assert_eq!(
+            sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn desktop_token_trust_locks_across_restart_until_verified() {
+        use super::{
+            is_token_trusted_against, load_desktop_token_trust, remember_webui_origin_with_lock,
+            resolve_desktop_launch_url, strip_token_query_param, DesktopTokenTrust,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "jeikcode-desktop-trust-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // 1. First launch seeds trust and keeps ?token=
+        let (u1, locked1) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokA&desktop=1", &path, None);
+        assert!(!locked1);
+        assert_eq!(u1, "http://127.0.0.1:13457/?token=tokA&desktop=1");
+
+        // 2. Same token stays trusted
+        let (u2, locked2) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokA&desktop=1", &path, None);
+        assert!(!locked2);
+        assert_eq!(u2, "http://127.0.0.1:13457/?token=tokA&desktop=1");
+
+        // 3. External change to tokB strips ?token= and persists pending_verify=true
+        let (u3, locked3) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokB&desktop=1", &path, None);
+        assert!(locked3);
+        assert_eq!(u3, "http://127.0.0.1:13457/?desktop=1");
+        assert!(load_desktop_token_trust(&path).unwrap().pending_verify);
+
+        // 4. Restart stays locked even if token reverted to tokA
+        let (u4, locked4) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokA&desktop=1", &path, None);
+        assert!(locked4);
+        assert_eq!(u4, "http://127.0.0.1:13457/?desktop=1");
+
+        // 5. Locked navigation clears stale preserved token on WebuiOrigin
+        let slot = std::sync::Mutex::new(Some(origin("127.0.0.1", 13457)));
+        remember_webui_origin_with_lock(&slot, &u4, true);
+        assert_eq!(slot.lock().unwrap().as_ref().unwrap().token, None);
+
+        // 6. Preparing hash allows in-flight Desktop-initiated rotation
+        let trust = DesktopTokenTrust {
+            trusted_token_sha256: Some(super::sha256_hex("tokA")),
+            pending_verify: false,
+        };
+        let prep = super::sha256_hex("tokC");
+        assert!(is_token_trusted_against(&trust, Some(&prep), "tokC"));
+        assert_eq!(
+            strip_token_query_param("http://127.0.0.1:13457/?token=abc"),
+            "http://127.0.0.1:13457/"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn extract_storage_busy_handles_plain_and_chunked_responses() {
+        let busy_json = r#"{"mode":"legacy","progress":{"phase":"import","busy":true}}"#;
+        let plain = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            busy_json.len(),
+            busy_json
+        );
+        assert!(super::extract_storage_busy_from_http_response(
+            plain.as_bytes()
+        ));
+
+        let idle_json = r#"{"mode":"sqlite","progress":{"phase":"idle","busy":false}}"#;
+        let idle = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            idle_json.len(),
+            idle_json
+        );
+        assert!(!super::extract_storage_busy_from_http_response(
+            idle.as_bytes()
+        ));
+
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            busy_json.len(),
+            busy_json
+        );
+        assert!(super::extract_storage_busy_from_http_response(
+            chunked.as_bytes()
+        ));
+
+        assert!(!super::extract_storage_busy_from_http_response(
+            b"HTTP/1.1 401 Unauthorized\r\n\r\n{\"progress\":{\"busy\":true}}"
+        ));
+    }
+
+    #[test]
+    fn migration_quit_texts_cover_all_locales() {
+        for lang in [
+            "zh", "zh-CN", "zh-TW", "vi", "ja", "ko", "ru", "fr", "es", "de", "ar", "en",
+        ] {
+            let texts = super::resolve_migration_quit_texts(lang);
+            assert!(!texts.title.is_empty());
+            assert!(!texts.body.is_empty());
+        }
+        assert!(super::resolve_migration_quit_texts("zh-CN")
+            .title
+            .contains("迁移"));
+        assert!(super::resolve_migration_quit_texts("zh-TW")
+            .title
+            .contains("遷移"));
+        assert!(super::resolve_migration_quit_texts("en")
+            .title
+            .contains("migration"));
+    }
+
+    #[test]
+    fn encode_base64_matches_rfc4648_vectors() {
+        assert_eq!(super::encode_base64(b""), "");
+        assert_eq!(super::encode_base64(b"f"), "Zg==");
+        assert_eq!(super::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(super::encode_base64(b"foo"), "Zm9v");
+        assert_eq!(super::encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn dropped_paths_allowlist_normalizes_slashes_and_evicts_old_entries() {
+        let slot = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let p = std::path::PathBuf::from("E:\\tmp\\classes.dex");
+        super::record_dropped_paths(&slot, &[p]);
+        assert!(super::is_dropped_path_allowed(
+            &slot,
+            Path::new("E:/tmp/classes.dex")
+        ));
+        assert!(!super::is_dropped_path_allowed(
+            &slot,
+            Path::new("E:/tmp/other.dex")
+        ));
+
+        let overflow: Vec<std::path::PathBuf> = (0..(super::MAX_DROPPED_ALLOWLIST + 5))
+            .map(|i| std::path::PathBuf::from(format!("/tmp/dropped_{i}.bin")))
+            .collect();
+        super::record_dropped_paths(&slot, &overflow);
+        assert!(!super::is_dropped_path_allowed(
+            &slot,
+            Path::new("/tmp/dropped_0.bin")
+        ));
+        assert!(super::is_dropped_path_allowed(
+            &slot,
+            Path::new(&format!(
+                "/tmp/dropped_{}.bin",
+                super::MAX_DROPPED_ALLOWLIST + 4
+            ))
         ));
     }
 }

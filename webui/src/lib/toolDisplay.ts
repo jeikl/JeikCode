@@ -233,14 +233,93 @@ export function normalizeToolOutputText(raw: string): string {
     .replace(/\\"/g, '"');
 }
 
+const DIFF_CACHE_MAX_ENTRIES = 512;
+const DIFF_CACHE_MAX_INPUT_CHARS = 256_000;
+const DIFF_CACHE_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
+const SHELL_AUDIT_CACHE_MAX_ENTRIES = 256;
+const SHELL_AUDIT_CACHE_MAX_TOTAL_CHARS = 512 * 1024;
+
+type ResolvedToolDiff = {
+  lines: DiffPreviewLine[];
+  raw: string;
+  source: 'output' | 'args' | 'diagnostic';
+};
+
+type LruCharCache<V> = {
+  map: Map<string, { value: V; chars: number }>;
+  totalChars: number;
+  maxEntries: number;
+  maxChars: number;
+};
+
+function createLruCharCache<V>(maxEntries: number, maxChars: number): LruCharCache<V> {
+  return { map: new Map(), totalChars: 0, maxEntries, maxChars };
+}
+
+const parseDiffPreviewCache = createLruCharCache<DiffPreviewLine[]>(
+  DIFF_CACHE_MAX_ENTRIES,
+  DIFF_CACHE_MAX_TOTAL_CHARS,
+);
+const resolveToolDiffCache = createLruCharCache<ResolvedToolDiff | null>(
+  DIFF_CACHE_MAX_ENTRIES,
+  DIFF_CACHE_MAX_TOTAL_CHARS,
+);
+
+function getLru<V>(cache: LruCharCache<V>, key: string): V | undefined {
+  const entry = cache.map.get(key);
+  if (entry === undefined) return undefined;
+  cache.map.delete(key);
+  cache.map.set(key, entry);
+  return entry.value;
+}
+
+function setLru<V>(cache: LruCharCache<V>, key: string, value: V, weightChars = key.length): void {
+  const existing = cache.map.get(key);
+  if (existing !== undefined) {
+    cache.map.delete(key);
+    cache.totalChars -= existing.chars;
+  }
+  const chars = Math.max(1, weightChars);
+  cache.map.set(key, { value, chars });
+  cache.totalChars += chars;
+  while (
+    cache.map.size > cache.maxEntries ||
+    (cache.map.size > 1 && cache.totalChars > cache.maxChars)
+  ) {
+    const oldest = cache.map.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = cache.map.get(oldest);
+    cache.map.delete(oldest);
+    if (evicted) cache.totalChars = Math.max(0, cache.totalChars - evicted.chars);
+  }
+}
+
 /** Resolve diff lines: prefer real unified diff in output, else old/new args. */
 export function resolveToolDiffPreview(
   name: string,
   output: string | undefined,
   args: string | undefined,
   status?: string,
-): { lines: DiffPreviewLine[]; raw: string; source: 'output' | 'args' | 'diagnostic' } | null {
+): ResolvedToolDiff | null {
   if (!toolRendersAsDiff(name)) return null;
+  const cacheableLen = (output?.length ?? 0) + (args?.length ?? 0);
+  const cacheKey =
+    cacheableLen <= DIFF_CACHE_MAX_INPUT_CHARS
+      ? `${name}\0${status ?? ''}\0${output ?? ''}\0${args ?? ''}`
+      : null;
+  if (cacheKey !== null && resolveToolDiffCache.map.has(cacheKey)) {
+    return getLru(resolveToolDiffCache, cacheKey) ?? null;
+  }
+  const result = computeResolvedToolDiffPreview(output, args, status);
+  if (cacheKey !== null) setLru(resolveToolDiffCache, cacheKey, result, cacheKey.length + (result?.raw.length ?? 0));
+  return result;
+}
+
+function computeResolvedToolDiffPreview(
+  output: string | undefined,
+  args: string | undefined,
+  status?: string,
+): ResolvedToolDiff | null {
   const normalized = output ? normalizeToolOutputText(output) : '';
   // 关键防御：当工具执行成功（status === 'done' 或输出包含明确成功标记 "Edited ... replacements"）时，
   // 哪怕编辑的文件源码中恰好包含字面量字符串 "[Content Mismatch]"（如正在编辑 edit 工具本身），
@@ -398,7 +477,22 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
  * 关键点：尊重单/双引号与 heredoc 正文，避免把 `git commit -F - <<'EOF'` 里的
  * `Co-Authored-By: ... <...>` 或 commit message 中的 `patch/rm/cp` 误判为写文件。
  */
+const SHELL_AUDIT_CACHE_MAX_CHARS = 32_000;
+const shellAuditCache = createLruCharCache<ShellAuditSegment[]>(
+  SHELL_AUDIT_CACHE_MAX_ENTRIES,
+  SHELL_AUDIT_CACHE_MAX_TOTAL_CHARS,
+);
+const writingToolCache = createLruCharCache<boolean>(
+  SHELL_AUDIT_CACHE_MAX_ENTRIES,
+  SHELL_AUDIT_CACHE_MAX_TOTAL_CHARS,
+);
+
 function parseShellAuditSegments(cmd: string): ShellAuditSegment[] {
+  const canCache = cmd.length <= SHELL_AUDIT_CACHE_MAX_CHARS;
+  if (canCache) {
+    const cached = getLru(shellAuditCache, cmd);
+    if (cached !== undefined) return cached;
+  }
   const segments: ShellAuditSegment[] = [];
   let words: string[] = [];
   let current = '';
@@ -600,6 +694,7 @@ function parseShellAuditSegments(cmd: string): ShellAuditSegment[] {
     i += 1;
   }
   pushSegment();
+  if (canCache) setLru(shellAuditCache, cmd, segments);
   return segments;
 }
 
@@ -783,9 +878,15 @@ export function isWritingTool(name: string, args?: string): boolean {
     case 'bash':
     case 'run_command': {
       if (!args) return false;
+      const canCache = args.length <= SHELL_AUDIT_CACHE_MAX_CHARS;
+      const cacheKey = canCache ? `${name}\0${args}` : null;
+      if (cacheKey !== null && writingToolCache.map.has(cacheKey)) {
+        return getLru(writingToolCache, cacheKey) ?? false;
+      }
       const cmd = jsonShellCommand(args).trim();
-      if (!cmd) return false;
-      return parseShellAuditSegments(cmd).some(shellSegmentWritesFiles);
+      const writes = cmd ? parseShellAuditSegments(cmd).some(shellSegmentWritesFiles) : false;
+      if (cacheKey !== null) setLru(writingToolCache, cacheKey, writes);
+      return writes;
     }
     default:
       return false;
@@ -845,6 +946,12 @@ export function collectTurnDiffSummary(
 /** Best-effort unified-diff preview with per-line numbers from `@@` hunks.
  *  `+/-` lines are only colored after a real diff header — never on first sight. */
 export function parseDiffPreview(output: string, maxLines = 2000): DiffPreviewLine[] {
+  const cacheKey =
+    output.length <= DIFF_CACHE_MAX_INPUT_CHARS ? `${maxLines}\0${output}` : null;
+  if (cacheKey !== null) {
+    const cached = getLru(parseDiffPreviewCache, cacheKey);
+    if (cached !== undefined) return cached;
+  }
   const raw = output.replace(/\r\n/g, '\n').split('\n');
   const out: DiffPreviewLine[] = [];
   let sawDiff = false;
@@ -905,7 +1012,9 @@ export function parseDiffPreview(output: string, maxLines = 2000): DiffPreviewLi
       newLn += 1;
     }
   }
-  return sawDiff ? out : [];
+  const result = sawDiff ? out : [];
+  if (cacheKey !== null) setLru(parseDiffPreviewCache, cacheKey, result);
+  return result;
 }
 
 export type StructuredField = {
@@ -1462,10 +1571,9 @@ const FRONTEND_RUNNING_VERBS: Record<string, string> = {
   shell: 'Running',
   task_ctl: 'Running',
   taskctl: 'Running',
-  grep: 'Searching',
-  glob: 'Searching',
-  code_explore: 'Searching',
-  repo_map: 'Searching',
+  grep: 'Grepping',
+  glob: 'Finding',
+  code_explore: 'Exploring',
   web_search: 'Searching',
   web_fetch: 'Fetching',
   request_user_input: 'Asking',

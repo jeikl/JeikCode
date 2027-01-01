@@ -511,10 +511,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ============================================================================
 
 fn bindings_file_path() -> PathBuf {
-    let root = jeikcode_capabilities::session::SessionManager::sessions_root();
-    root.parent()
-        .map(|dir| dir.join("git-bindings.json"))
-        .unwrap_or_else(|| PathBuf::from("git-bindings.json"))
+    jeikcode_config::Config::config_dir().join("git-bindings.json")
 }
 
 static BINDINGS_CACHE: OnceLock<Mutex<HashMap<String, GitAdapterConfig>>> = OnceLock::new();
@@ -528,7 +525,17 @@ fn get_cache() -> &'static Mutex<HashMap<String, GitAdapterConfig>> {
 
 fn load_from_disk() -> HashMap<String, GitAdapterConfig> {
     let path = bindings_file_path();
-    let Ok(bytes) = std::fs::read(&path) else {
+    let bytes = match path.parent().and_then(|home| {
+        jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "git_binding", "bindings")
+    }) {
+        Some(Ok(Some(raw))) => Some(raw.into_bytes()),
+        Some(Err(err)) => {
+            tracing::warn!("[git_adapter] failed to read bindings from kv_state: {err}");
+            return HashMap::new();
+        }
+        Some(Ok(None)) | None => std::fs::read(&path).ok(),
+    };
+    let Some(bytes) = bytes else {
         return HashMap::new();
     };
     // Parse entry-by-entry: one migrated/bad project binding must not discard
@@ -577,10 +584,23 @@ fn load_from_disk() -> HashMap<String, GitAdapterConfig> {
 
 fn save_to_disk(map: &HashMap<String, GitAdapterConfig>) {
     let path = bindings_file_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+        if let (Some(home), Ok(text)) = (path.parent(), std::str::from_utf8(&bytes)) {
+            if let Some(res) = jeikcode_capabilities::session::sqlite_kv_set_for_home(
+                home,
+                "git_binding",
+                "bindings",
+                text,
+            ) {
+                if let Err(err) = res {
+                    tracing::warn!("[git_adapter] failed to persist bindings to kv_state: {err}");
+                }
+                return;
+            }
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, path);

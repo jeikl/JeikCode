@@ -42,4 +42,12 @@ export class SessionStoreMap<T extends CanvasRowLike & ProjectionMessage> {
   clear(): void {
     this.stores.clear();
   }
+
+  getStats(): { sessions: number; total_rows: number } {
+    let totalRows = 0;
+    for (const store of this.stores.values()) {
+      totalRows += store.current.length;
+    }
+    return { sessions: this.stores.size, total_rows: totalRows };
+  }
 }

@@ -347,6 +347,7 @@ export function clearUserInputDraft(
 export interface KeyEventLike {
   key: string;
   code?: string;
+  keyCode?: number;
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
@@ -376,7 +377,7 @@ export function resolveUserInputOptionIndex(
   inTextInput: boolean,
 ): number | 'other' | null {
   if (inTextInput) return null;
-  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return null;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.keyCode === 229) return null;
   if (!/^[1-9]$/.test(event.key)) return null;
   const idx = Number(event.key) - 1;
   if (idx < optionCount) return idx;
@@ -389,9 +390,9 @@ export type UserInputActionShortcut = 'next' | 'submit' | 'prev' | 'prev_blocked
 /** Resolves global keyboard shortcuts for the active UserInputCard. */
 export function resolveUserInputActionShortcut(
   event: KeyEventLike,
-  opts: { canGoBack: boolean; isLastStep: boolean },
+  opts: { canGoBack: boolean; isLastStep: boolean; inTextInput?: boolean },
 ): UserInputActionShortcut {
-  if (event.isComposing) return null;
+  if (event.isComposing || event.keyCode === 229) return null;
   const mod = Boolean(event.ctrlKey || event.metaKey);
 
   // Esc 统一跳过当前题目（单题直接跳过，多题为跳过本题）。
@@ -399,10 +400,11 @@ export function resolveUserInputActionShortcut(
     return 'skip';
   }
 
-  // 非最后一题按 Enter 进入下一题；最后一题或单题仅接受 Ctrl+Enter 提交（Shift+Enter 保留换行）。
+  // 非最后一题按 Enter 进入下一题（但在文本框内保留换行，避免劫持 Other 输入）；
+  // 最后一题或单题仅接受 Ctrl+Enter 提交（Shift+Enter 保留换行）。
   if (event.key === 'Enter' && !event.altKey && !event.shiftKey) {
     if (!opts.isLastStep && !mod) {
-      return 'next';
+      return opts.inTextInput ? null : 'next';
     }
     if (opts.isLastStep && mod) {
       return 'submit';

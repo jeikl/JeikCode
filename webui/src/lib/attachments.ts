@@ -38,7 +38,18 @@ export type PendingFile = {
   file: File;
 };
 
-export type PendingAttach = PendingImage | PendingFile;
+export type PendingLocalPath = {
+  id: string;
+  kind: 'path';
+  name: string;
+  path: string;
+  isDir: boolean;
+  /** 'reference' skips upload (directories); 'stage' copies into .jeikcode_store on send. */
+  mode: 'reference' | 'stage';
+  size?: number;
+};
+
+export type PendingAttach = PendingImage | PendingFile | PendingLocalPath;
 
 export interface ImageDimensions {
   width: number;
@@ -74,10 +85,71 @@ export function guessImageMediaType(name: string): string | null {
   }
 }
 
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|gif|webp|heic|heif|bmp|tiff?)$/i;
+
+export function isImageFileName(name: string): boolean {
+  return IMAGE_FILE_EXT_RE.test(name);
+}
+
 export function isImageFile(file: File): boolean {
   const type = normalizeMimeType(file.type);
   if (type.startsWith('image/')) return true;
-  return /\.(png|jpe?g|gif|webp|heic|heif|bmp|tiff?)$/i.test(file.name);
+  return isImageFileName(file.name);
+}
+
+/**
+ * Separate dropped files from folders in HTML5 DataTransfer.
+ * Browsers cannot read folder contents as uploadable bytes and otherwise turn
+ * dropped directories into 0-byte fake File objects.
+ */
+export function partitionDroppedDataTransfer(
+  dt: {
+    items?: ArrayLike<{
+      kind: string;
+      getAsFile: () => File | null;
+      webkitGetAsEntry?: () => { isDirectory: boolean } | null;
+    }> | null;
+    files?: ArrayLike<File> | null;
+  } | null | undefined,
+): { files: File[]; skippedDirectories: number } {
+  if (!dt) return { files: [], skippedDirectories: 0 };
+  const items = dt.items;
+  if (items && items.length > 0) {
+    let hasEntryApi = false;
+    for (let i = 0; i < items.length; i += 1) {
+      if (typeof items[i]?.webkitGetAsEntry === 'function') {
+        hasEntryApi = true;
+        break;
+      }
+    }
+    if (hasEntryApi) {
+      const files: File[] = [];
+      let skippedDirectories = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item || item.kind !== 'file') continue;
+        const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+        if (entry?.isDirectory) {
+          skippedDirectories += 1;
+          continue;
+        }
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+      return { files, skippedDirectories };
+    }
+  }
+  return { files: Array.from(dt.files ?? []), skippedDirectories: 0 };
+}
+
+/** Reconstruct a browser File from a base64 payload returned by Tauri IPC. */
+export function base64ToFile(base64: string, name: string, mime: string): File {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new File([bytes], name || 'upload.bin', { type: mime || 'application/octet-stream' });
 }
 
 export function countPending(attach: PendingAttach[]): { images: number; files: number } {

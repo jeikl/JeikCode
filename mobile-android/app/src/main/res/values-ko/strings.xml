@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">JeikCode WebUI에 연결</string>
+    <string name="label_server_url">서버 주소 또는 도메인</string>
+    <string name="hint_server_url">192.168.1.10:13457 또는 https://example.com</string>
+    <string name="label_token">액세스 토큰 (선택)</string>
+    <string name="hint_token">세션이 유효하면 비워 둘 수 있습니다</string>
+    <string name="label_alias">표시 이름 (선택)</string>
+    <string name="hint_alias">워크스테이션</string>
+    <string name="btn_connect">연결</string>
+    <string name="btn_scan_qr">QR 코드 스캔</string>
+    <string name="section_saved_hosts">저장된 호스트</string>
+    <string name="empty_saved_hosts">저장된 호스트가 없습니다</string>
+    <string name="btn_delete">삭제</string>
+    <string name="error_invalid_url">유효한 HTTP 또는 HTTPS 호스트 주소를 입력하세요</string>
+    <string name="error_qr_invalid">지원되지 않는 QR 코드입니다</string>
+    <string name="qr_prompt">JeikCode WebUI QR 코드를 프레임 안에 맞춰 주세요</string>
+    <string name="http_warning_title">암호화되지 않은 HTTP 연결</string>
+    <string name="http_warning_message">이 주소는 사설망이나 루프백이 아닙니다. 트래픽과 토큰이 TLS 없이 전송됩니다. 계속하시겠습니까?</string>
+    <string name="ssl_error_title">인증서 검증 실패</string>
+    <string name="ssl_error_message">서버의 TLS 인증서를 신뢰할 수 없어 세션을 보호하기 위해 연결이 취소되었습니다.</string>
+    <string name="action_continue">계속</string>
+    <string name="action_cancel">취소</string>
+    <string name="action_ok">확인</string>
+    <string name="error_load_title">연결할 수 없음</string>
+    <string name="error_auth_message">세션이 만료되었거나 접근이 거부되었습니다. 돌아가서 유효한 토큰으로 다시 연결하세요.</string>
+    <string name="btn_retry">재시도</string>
+    <string name="btn_switch_host">호스트 전환</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">새로 고침</string>
+    <string name="menu_switch_host">호스트 전환</string>
+    <string name="menu_clear_session">세션 지우기 및 재연결</string>
+    <string name="menu_exit">앱 종료</string>
+    <string name="btn_file_chooser_error">파일 선택기를 열 수 없습니다</string>
+    <string name="toast_download_started">다운로드를 시작했습니다</string>
+    <string name="toast_download_failed">다운로드를 시작할 수 없습니다</string>
+    <string name="toast_qr_filled">QR 코드에서 주소를 불러왔습니다</string>
+</resources>

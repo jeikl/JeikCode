@@ -3,6 +3,7 @@ import { beforeEach, test } from 'node:test';
 import {
   clearBubbleEditDraft,
   clearComposerDraft,
+  getComposerDraftKey,
   loadBubbleEditDraft,
   loadComposerDraft,
   saveBubbleEditDraft,
@@ -60,6 +61,35 @@ test('saveComposerDraft isolates drafts across sessions and handles new session 
   clearComposerDraft('session-a');
   assert.equal(loadComposerDraft('session-a'), null);
   assert.equal(loadComposerDraft(null)?.text, 'draft for new session');
+});
+
+test('new-session drafts are isolated by project and survive project switches', () => {
+  saveComposerDraft(null, { text: 'project A draft' }, { projectHash: 'hash-a', cwd: 'D:\\A\\ProjectA' });
+  saveComposerDraft(null, { text: 'project B draft' }, { projectHash: 'hash-b', cwd: 'D:\\A\\ProjectB' });
+
+  assert.equal(loadComposerDraft(null, { projectHash: 'hash-a' })?.text, 'project A draft');
+  assert.equal(loadComposerDraft(null, { projectHash: 'hash-b' })?.text, 'project B draft');
+  assert.notEqual(
+    getComposerDraftKey(null, { projectHash: 'hash-a' }),
+    getComposerDraftKey(null, { projectHash: 'hash-b' }),
+  );
+});
+
+test('legacy __new__ draft is read once and migrated when scoped draft is saved', () => {
+  sessionStorageMock.set('jeikcode:composer_draft:__new__', JSON.stringify({ text: 'legacy draft' }));
+  assert.equal(loadComposerDraft(null, { projectHash: 'hash-a' })?.text, 'legacy draft');
+
+  saveComposerDraft(null, { text: 'scoped draft' }, { projectHash: 'hash-a' });
+  assert.equal(loadComposerDraft(null, { projectHash: 'hash-a' })?.text, 'scoped draft');
+  assert.equal(sessionStorageMock.has('jeikcode:composer_draft:__new__'), false);
+});
+
+test('clearing a session draft does not remove another project new-session draft', () => {
+  saveComposerDraft(null, { text: 'project draft' }, { projectHash: 'hash-a' });
+  saveComposerDraft('session-1', { text: 'session draft' });
+
+  clearComposerDraft('session-1', { projectHash: 'hash-a' });
+  assert.equal(loadComposerDraft(null, { projectHash: 'hash-a' })?.text, 'project draft');
 });
 
 test('saveComposerDraft clears storage when draft text and images are empty', () => {

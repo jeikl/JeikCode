@@ -1,45 +1,39 @@
-## Bienvenue dans la dernière version de JeikCode
+## Version majeure : JeikCode v7.8.0-beta.0
 
-Pour profiter de la meilleure expérience, nous **recommandons vivement de passer à la version v7.7.0 ou ultérieure**.
+Cette préversion majeure offre **une réactivité accrue et une empreinte matérielle réduite** tout en transformant **le moteur de stockage, la consommation mémoire, l’écosystème de fournisseurs, la fiabilité et la sécurité**, avec des gains clés **partagés sur Windows, macOS et Linux**.
 
-Principales améliorations de cette version :
+### 1. Allègement mémoire spectaculaire : service principal à 20,8 Mo
 
-- **Stabilité nettement renforcée** : correction de nombreux bogues dans WebUI, TUI et la pré-compression du contexte.
-- **Contrôle partagé du terminal interactif** : ajout d'un transfert bidirectionnel de la saisie entre le modèle et l'utilisateur pour fluidifier les interventions manuelles et les confirmations.
-- **Cohérence sur tout le cycle de vie** : unification de la synchronisation des sessions, des tâches et des vues multiples, offrant un vrai bond en avant en automatisation, tâches longues et exécution concurrente.
+![Capture réelle de la consommation mémoire de JeikCode v7.8.0-beta.0](https://raw.githubusercontent.com/jeikl/JeikCode/beta/assets/notifications/v7-8-0-beta-0-memory.png)
 
-### Retour d'essai sur tâche longue
-
-Lors d'un test réel avec **DeepSeek-V4.1-flash-1214**, JeikCode a exécuté une tâche continue de près de **3 heures** avec d'excellents résultats et une orchestration très fluide :
-
-- utilisation efficace des temps morts entre les appels d'outils pour mener des tâches indépendantes en parallèle ;
-- continuité solide du contexte et du travail après plusieurs cycles de compression.
-
-### Paramètres recommandés
-
-#### 1. Outils et délais d'expiration
-
-![Paramètres recommandés pour les outils et délais](https://raw.githubusercontent.com/jeikl/JeikCode/beta/assets/notifications/v7-7-0-timeouts.png)
-
-| Paramètre | Valeur recommandée |
+| État | Valeur mesurée / typique |
 | :--- | :--- |
-| Palier de réveil des processus Bash | `60 s → 120 s → 240 s` |
-| Intervalle de vérification du terminal interactif | `30 s` |
-| Délai d'attente des en-têtes de réponse | `240 s` |
-| Délai d'attente du premier jeton | `240 s` |
-| Délai maximal de transition de phase | `360 s` |
+| Démarrage à froid du service principal (`jeikcode.exe`) | **`20,8 Mo`** |
+| Démarrage à froid de l’enveloppe bureau (`jeikcode-desktop.exe`) | **`24,9 Mo`** |
+| Veille inactive en arrière-plan | **env. `16–50 Mo`** |
+| Conversation active | **env. `170 Mo`** |
 
-#### 2. Contexte et compression
+- **Gains multiplateformes** : interrogation à la demande du catalogue `models.dev` via SQLite, aplatissement du graphe de code et symboles compacts, mise en veille et éviction progressives des caches inactifs, caches de pages SQLite allégés, IndexedDB fragmenté et coloration syntaxique différée pour une bien meilleure compatibilité sur les machines disposant de peu de RAM.
+- **Réglages dédiés par OS** : toutes les plateformes utilisent par défaut l’allocateur natif `System` du système (Windows bascule sur `HeapAlloc` pour éliminer la rétention de segments tout en conservant `JEIKCODE_ALLOCATOR=mimalloc` en option) ; macOS et Linux activent automatiquement `mmap` pour SQLite à partir de 1,5 Gio de RAM disponible.
 
-![Paramètres recommandés pour le contexte et la compression](https://raw.githubusercontent.com/jeikl/JeikCode/beta/assets/notifications/v7-7-0-compaction.jpg)
+### 2. Refonte du stockage : SQLite partitionné et migration 12 fois plus rapide
 
-| Paramètre | Valeur recommandée | Aperçu fenêtre 1M (entrée utile 980K) |
-| :--- | :--- | :--- |
-| Seuil standard de compression | `88%` | `862.4K` |
-| Marge d'anticipation de pré-compression | Auto | `-48K` (démarrage à `814.4K`) |
-| Seuil maximal pendant la pré-compression | `95%` | `931K` |
-| Attente après dépassement du seuil maximal | `10 s` | — |
-| Délai total du résumé de compression | `600 s` | — |
-| Part minimale conservée de conversation récente | `13%` | `≥ 127.4K` |
+- Migration des sessions JSON dispersées vers une **architecture SQLite partitionnée** (`1 | 4 | 8` partitions choisies selon la mémoire, jusqu’à `16` via `JEIKCODE_SQLITE_SHARDS`), complétée par un pool média dédupliqué global et `telemetry.db` unifié.
+- Conservation et indexation complètes des événements de compaction, nouvelle tentative, erreur, avertissement, troncature, limitation et expiration ainsi que des sorties d’outils, avec sauvegarde `.tar.zst` et restauration sans perte en un clic.
+- La migration parallèle par lots ramène 1 092 sessions (2,28 Go) d’environ **13 minutes à ~1 minute**, avec fenêtre instantanée, analyse en arrière-plan, barre de progression fluide et avertissement de fermeture (la réduction dans la zone de notification laisse la migration se terminer en toute sécurité).
 
-Merci pour votre soutien et vos retours continus.
+### 3. Nouvelle configuration des modèles : 337 fournisseurs intégrés
+
+- Interface entièrement repensée autour du modèle découplé Provider / Protocol / Account / Endpoint : configuration en un clic, menus déroulants avec recherche, réutilisation et clonage d’identifiants, indicateurs multimodaux, tri intelligent et affichage `None` lorsque le raisonnement est désactivé.
+
+### 4. Fiabilité de pré-compaction et sécurité renforcée
+
+- Les résumés de compaction utilisent désormais `ToolChoice::Auto` avec repli automatique vers une transcription texte brute sans outil en cas d’erreur 400 déterministe ou d’appels répétés, complétés par un contrôle de budget, une nouvelle tentative HTTP 413 et une compaction dégradée lors du changement de modèle.
+- L’accès distant ajoute des règles CIDR, le TTL des jetons, la rotation atomique et le redémarrage conscient de l’activité ; l’enveloppe bureau est exemptée de sa propre expiration TTL et se verrouille automatiquement en cas de modification externe du jeton.
+
+### 5. Flux, outils et finition de l’interface
+
+- Résolution de `#137` grâce au contrat unifié `(message_id, part_id, part_rev)` corrigeant la perte de caractères/ponctuations/retours à la ligne répétés et les anomalies de rendu du canevas liées au backend.
+- Amélioration de `code_explore`, `edit`, de la stabilité PTY, des règles de cohérence de `System Rules.md` et des API compatibles ; l’infobulle de la zone de notification est simplifiée en `JeikCode`.
+
+Passez sur le canal **Bêta** dans Paramètres → Mise à jour logicielle pour tester `v7.8.0-beta.0`. Veuillez éviter de quitter de force pendant la migration d’un ancien historique (vous pouvez réduire dans la zone de notification). Merci pour votre soutien !

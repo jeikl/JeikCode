@@ -18,10 +18,16 @@ import {
   type ImageCompressionMode,
   type ProcessDisplayMode,
 } from './api';
-import { Theme, EffectiveTheme, resolveEffectiveTheme } from './lib/theme';
+import {
+  Theme,
+  EffectiveTheme,
+  resolveEffectiveTheme,
+  syncDocumentThemeColor,
+  themeColorForEffectiveTheme,
+} from './lib/theme';
 
 export type { Theme, EffectiveTheme, ProcessDisplayMode };
-export { resolveEffectiveTheme };
+export { resolveEffectiveTheme, themeColorForEffectiveTheme };
 
 /** Default action when clicking a changed file link in a model answer. */
 export type ChatModifiedFileAction = 'preview' | 'diff';
@@ -586,6 +592,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
       setEffectiveTheme(eff);
       document.documentElement.setAttribute('data-theme', eff);
       document.documentElement.setAttribute('data-theme-preference', theme);
+      syncDocumentThemeColor(eff);
     };
 
     applyResolved();

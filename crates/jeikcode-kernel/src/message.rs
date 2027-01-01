@@ -1,4 +1,4 @@
-use crate::provider::ChatOptions;
+use crate::provider::{ChatOptions, PinnedProviderSnapshot};
 use crate::stream::TokenUsage;
 use crate::tool::{ToolCall, ToolDef};
 use async_trait::async_trait;
@@ -2283,6 +2283,8 @@ pub struct CompactionView<'a> {
     pub anchor_stale: bool,
     /// 当前生效的 6 项「上下文与压缩」运行期配置快照。
     pub runtime_config: Option<ContextCompactionRuntimeConfig>,
+    /// 跨模型降窗时可选的旧大窗口模型快照（仅作压缩执行端，目标保留窗仍按本视图 `ctx_window` 计算）。
+    pub downshift_provider: Option<PinnedProviderSnapshot>,
 }
 
 impl<'a> Default for CompactionView<'a> {
@@ -2307,6 +2309,7 @@ impl<'a> Default for CompactionView<'a> {
             raw_ctx_window: 0,
             anchor_stale: false,
             runtime_config: None,
+            downshift_provider: None,
         }
     }
 }
@@ -2357,6 +2360,8 @@ pub struct CompactionPlan {
     pub metrics: Option<CompactionMetrics>,
     /// 标记本次计划是否消费了已落盘的预压缩暂存结果（提交成功后用于删除侧文件并保留 `.pin`）。
     pub consumed_precompute: bool,
+    /// 预算无解或切模拒绝压缩时携带的用户可见系统提示（不影响 `is_noop()` 判定）。
+    pub blocked_notice: Option<crate::event::SystemNotice>,
 }
 
 impl CompactionPlan {

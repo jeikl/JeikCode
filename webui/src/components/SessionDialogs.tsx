@@ -1,6 +1,7 @@
 // Rename + delete dialogs for a session (triggered from the sidebar item menu).
 
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { Pencil } from 'lucide-react';
 import { renameSession, deleteSession, DeleteSessionError, SessionMetaWithProject } from '../api';
 import { deleteSessionsStreaming, SESSION_DELETE_CONCURRENCY } from '../lib/sessionDelete';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
@@ -46,7 +47,9 @@ export function RenameDialog({ session, onClose, onDone }: RenameDialogProps) {
     >
       <div class="modal-card modal-card-sm">
         <div class="modal-header">
-          <span>✎</span>
+          <span class="confirm-modal-icon" aria-hidden="true">
+            <Pencil size={15} strokeWidth={1.7} />
+          </span>
           <h3>{t('rename.title')}</h3>
           <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('common.cancel')}>
             ×

@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
-import { listSessions, listProjectSessions, searchSessionsDeep, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, purgeSidebarProject, showSidebarProject, revealSidebarProject, pinSidebarProject, pinSidebarSession, reorderSidebarPins, updateSidebarLockedSlots, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, SessionSearchHit, SearchContentMatch, SearchContentPartKind, ProjectInfo, SidebarProjects } from '../api';
+import { listSessions, listProjectSessions, searchSessionsDeep, getCapabilities, toggleCapability, deleteMcpServer, deleteSkillFile, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, purgeSidebarProject, showSidebarProject, revealSidebarProject, pinSidebarProject, pinSidebarSession, reorderSidebarPins, updateSidebarLockedSlots, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapKind, CapScope, McpStatusInfo, SessionMetaWithProject, SessionSearchHit, SearchContentMatch, SearchContentPartKind, ProjectInfo, SidebarProjects } from '../api';
 import { mergeSessionRow, onGlobalEvent, removeSessionRows } from '../lib/globalEvents';
 import { deleteSessionCache } from '../lib/sessionCache';
 import { bakedAppVersion, formatAppVersionLabel, normalizeAppVersion } from '../lib/appVersion';
@@ -46,11 +46,19 @@ import {
 import { mcpAutoTrustSignature, mcpEnableNeedsTrust } from '../lib/mcpTrust';
 import {
   capabilityPendingKey,
+  effectiveProjectDisabled,
   isCapabilityRefreshCurrent,
   normalizeCapabilityDir,
   withPendingCapabilityOverrides,
   type PendingCapabilityToggle,
 } from '../lib/capabilityState';
+import {
+  capabilityIdRange,
+  filterCapabilities,
+  runCapabilityBatchStreaming,
+  sortCapabilities,
+} from '../lib/capabilityBatch';
+import { ensurePreviewOpenQueue } from '../lib/previewStorage';
 import { sessionMessagesToMarkdownLines } from '../lib/historyMessages';
 import { collapseHomePath as collapseHomePathShared, displayPath, isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
 import { FileExplorer } from './FileExplorer';
@@ -314,9 +322,7 @@ function CompletedCheckIcon() {
 function KebabIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <circle cx="8" cy="3" r="1.4" />
-      <circle cx="8" cy="8" r="1.4" />
-      <circle cx="8" cy="13" r="1.4" />
+      <path d="M8 1.6a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm0 5a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm0 5a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z" />
     </svg>
   );
 }
@@ -325,12 +331,7 @@ function KebabIcon() {
 function GripGlyph() {
   return (
     <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <circle cx="5.5" cy="3.5" r="1.2" />
-      <circle cx="10.5" cy="3.5" r="1.2" />
-      <circle cx="5.5" cy="8" r="1.2" />
-      <circle cx="10.5" cy="8" r="1.2" />
-      <circle cx="5.5" cy="12.5" r="1.2" />
-      <circle cx="10.5" cy="12.5" r="1.2" />
+      <path d="M5.5 2.3a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm5 0a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm-5 4.5a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm5 0a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm-5 4.5a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm5 0a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4z" />
     </svg>
   );
 }
@@ -354,11 +355,7 @@ function TrashIcon() {
 function ForkIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <circle cx="12" cy="18" r="3" />
-      <circle cx="6" cy="6" r="3" />
-      <circle cx="18" cy="6" r="3" />
-      <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
-      <path d="M12 12v3" />
+      <path d="M12 15a3 3 0 1 0 0 6 3 3 0 1 0 0-6zM6 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6zM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6zM18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9M12 12v3" />
     </svg>
   );
 }
@@ -378,6 +375,16 @@ function RefreshIcon() {
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M13.2 8A5.2 5.2 0 1 1 11.4 3.7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
       <path d="M11.2 1.8v2.6h2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+/** Eye glyph for opening a skill's SKILL.md in the right-side PreviewPanel. */
+function EyeIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
     </svg>
   );
 }
@@ -545,7 +552,7 @@ function CapScopeToggles({
           and the global one are the SAME file — two toggles would fight over
           one state (clicking one appeared to flip the other). Show only global. */}
       {!item.project_scope_shared &&
-        toggleBtn('project', t('cap.project'), item.project_disabled, t('cap.toggleProject'))}
+        toggleBtn('project', t('cap.project'), effectiveProjectDisabled(item), t('cap.toggleProject'))}
     </div>
   );
 }
@@ -1000,6 +1007,8 @@ export function Sidebar({
   const pendingAutoExpandSessionRef = useRef<{ id: string; projectHash?: string } | null>(null);
   const expandedProjectsRef = useRef(expandedProjects);
   expandedProjectsRef.current = expandedProjects;
+  const projectHashRef = useRef(projectHash);
+  projectHashRef.current = projectHash;
   // 首次恢复用瞬时定位，之后的用户切换才使用平滑滚动，避免刷新时列表来回滚动。
   const initialCenterDoneRef = useRef(false);
   const [query, setQuery] = useState('');
@@ -1019,6 +1028,26 @@ export function Sidebar({
   const [skillsMenuPos, setSkillsMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const skillsMenuRef = useRef<HTMLDivElement | null>(null);
   const skillsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [skillsSearch, setSkillsSearch] = useState('');
+  const [mcpSearch, setMcpSearch] = useState('');
+  const [skillsRefreshing, setSkillsRefreshing] = useState(false);
+  const [skillsRefreshed, setSkillsRefreshed] = useState(false);
+  const skillsRefreshedTimerRef = useRef<number | null>(null);
+  const [selectedCapKind, setSelectedCapKind] = useState<CapKind | null>(null);
+  const [selectedCapIds, setSelectedCapIds] = useState<Set<string>>(new Set());
+  const [capSelectMode, setCapSelectMode] = useState<CapKind | null>(null);
+  const capSelectionAnchorRef = useRef<string | null>(null);
+  const [capContextMenu, setCapContextMenu] = useState<{
+    kind: CapKind;
+    top: number;
+    left: number;
+    targets: CapabilityItem[];
+  } | null>(null);
+  const capContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const [capPendingDelete, setCapPendingDelete] = useState<{
+    kind: CapKind;
+    items: CapabilityItem[];
+  } | null>(null);
   // MCP menu: the rows come from `capabilities`; `/mcp/status` is consumed only to
   // auto-confirm an untrusted project (no prompt is rendered).
   const [mcpReloading, setMcpReloading] = useState(false);
@@ -1194,10 +1223,10 @@ export function Sidebar({
 
   const coldBootAppliedRef = useRef(false);
 
-  // 刷新指定项目或所有展开项目的会话列表缓存（读取 ref，不再因折叠展开改动回调身份导致 4 连全刷）
+  // 刷新指定项目或所有展开项目的会话列表缓存（读取 ref，不再因折叠展开或切项目改动回调身份触发全刷）
   const refreshProjectSessions = useCallback((targetHashes?: string[]) => {
     const hashes = new Set<string>(targetHashes ?? []);
-    if (projectHash) hashes.add(projectHash);
+    if (projectHashRef.current) hashes.add(projectHashRef.current);
     expandedProjectsRef.current.forEach((h) => hashes.add(h));
 
     hashes.forEach((hash) => {
@@ -1207,7 +1236,7 @@ export function Sidebar({
         })
         .catch(() => {});
     });
-  }, [projectHash]);
+  }, []);
 
   const applySidebarView = useCallback((view: SidebarProjects) => {
     const hidden = new Set(view.hidden);
@@ -2750,7 +2779,8 @@ export function Sidebar({
     capsBusyRef.current.add(key);
     setCapsError(null);
     setCapsBusy((s) => new Set(s).add(key));
-    const wasDisabled = scope === 'global' ? item.global_disabled : item.project_disabled;
+    const wasDisabled =
+      scope === 'global' ? item.global_disabled : effectiveProjectDisabled(item);
     const nextDisabled = !wasDisabled;
     capPendingRef.current.set(key, {
       kind: item.kind,
@@ -2760,19 +2790,21 @@ export function Sidebar({
     });
     setCapabilities((cur) =>
       cur
-        ? cur.map((c) =>
-            c.kind === item.kind && c.id === item.id
-              ? {
-                  ...c,
-                  global_disabled: scope === 'global' ? !wasDisabled : c.global_disabled,
-                  project_disabled: scope === 'project' ? !wasDisabled : c.project_disabled,
-                  effective_disabled:
-                    scope === 'global'
-                      ? !wasDisabled || c.project_disabled
-                      : c.global_disabled || !wasDisabled,
-                }
-              : c,
-          )
+        ? cur.map((c) => {
+            if (c.kind !== item.kind || c.id !== item.id) return c;
+            const nextGlobal = scope === 'global' ? nextDisabled : c.global_disabled;
+            const nextProjectOverride =
+              scope === 'project'
+                ? nextDisabled
+                : (c.project_override ?? (c.project_disabled ? true : null));
+            return {
+              ...c,
+              global_disabled: nextGlobal,
+              project_disabled: nextProjectOverride === true,
+              project_override: nextProjectOverride,
+              effective_disabled: nextProjectOverride ?? nextGlobal,
+            };
+          })
         : cur,
     );
     try {
@@ -2823,20 +2855,354 @@ export function Sidebar({
     }
   }
 
+  function clearCapSelection() {
+    setSelectedCapKind(null);
+    setSelectedCapIds(new Set());
+    setCapSelectMode(null);
+    capSelectionAnchorRef.current = null;
+    setCapContextMenu(null);
+  }
+
+  function toggleCapSelectMode(kind: CapKind) {
+    if (capSelectMode === kind) {
+      clearCapSelection();
+      return;
+    }
+    setCapContextMenu(null);
+    setCapSelectMode(kind);
+    if (selectedCapKind !== kind) {
+      setSelectedCapKind(kind);
+      setSelectedCapIds(new Set());
+      capSelectionAnchorRef.current = null;
+    }
+  }
+
+  function selectAllCapabilities(kind: CapKind, rows: CapabilityItem[]) {
+    if (rows.length === 0) return;
+    const allSelected =
+      selectedCapKind === kind && rows.every((r) => selectedCapIds.has(r.id));
+    if (allSelected) {
+      setSelectedCapIds(new Set());
+      capSelectionAnchorRef.current = null;
+      return;
+    }
+    setSelectedCapKind(kind);
+    setSelectedCapIds(new Set(rows.map((r) => r.id)));
+    capSelectionAnchorRef.current = rows[0]!.id;
+  }
+
+  function invertCapabilitiesSelection(kind: CapKind, rows: CapabilityItem[]) {
+    if (rows.length === 0) return;
+    const current = selectedCapKind === kind ? selectedCapIds : new Set<string>();
+    const next = new Set<string>();
+    for (const r of rows) {
+      if (!current.has(r.id)) next.add(r.id);
+    }
+    setSelectedCapKind(next.size > 0 || capSelectMode === kind ? kind : null);
+    setSelectedCapIds(next);
+    capSelectionAnchorRef.current = null;
+  }
+
+  function getVisibleCapabilityRows(kind: CapKind): CapabilityItem[] {
+    const raw = (capabilities ?? []).filter((c) => c.kind === kind);
+    const q = kind === 'mcp' ? mcpSearch : skillsSearch;
+    return sortCapabilities(filterCapabilities(raw, q));
+  }
+
+  function selectCapRange(kind: CapKind, targetId: string) {
+    const order = getVisibleCapabilityRows(kind).map((item) => item.id);
+    const anchor = selectedCapKind === kind ? capSelectionAnchorRef.current : null;
+    const anchorVisible = !!anchor && order.includes(anchor);
+    if (!anchorVisible) capSelectionAnchorRef.current = targetId;
+    const range = capabilityIdRange(order, anchorVisible ? anchor : null, targetId);
+    if (range.length === 0) return;
+    setSelectedCapKind(kind);
+    setSelectedCapIds((current) => {
+      const base = selectedCapKind === kind ? current : new Set<string>();
+      return new Set([...base, ...range]);
+    });
+  }
+
+  function handleCapRowClick(
+    e: MouseEvent,
+    item: CapabilityItem,
+    onPlainClick?: () => void,
+  ) {
+    if (e.shiftKey && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectCapRange(item.kind, item.id);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      capSelectionAnchorRef.current = item.id;
+      setSelectedCapKind(item.kind);
+      setSelectedCapIds((current) => {
+        const next = selectedCapKind === item.kind ? new Set(current) : new Set<string>();
+        if (next.has(item.id)) next.delete(item.id);
+        else next.add(item.id);
+        return next;
+      });
+      return;
+    }
+    if (e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectCapRange(item.kind, item.id);
+      return;
+    }
+    if (capSelectMode === item.kind) {
+      e.preventDefault();
+      e.stopPropagation();
+      capSelectionAnchorRef.current = item.id;
+      setSelectedCapKind(item.kind);
+      setSelectedCapIds((current) => {
+        const next = selectedCapKind === item.kind ? new Set(current) : new Set<string>();
+        if (next.has(item.id)) next.delete(item.id);
+        else next.add(item.id);
+        return next;
+      });
+      return;
+    }
+    if (selectedCapIds.size > 0 || capContextMenu) {
+      clearCapSelection();
+    }
+    capSelectionAnchorRef.current = item.id;
+    setSelectedCapKind(item.kind);
+    onPlainClick?.();
+  }
+
+  function openCapContextMenu(e: MouseEvent, item: CapabilityItem) {
+    e.preventDefault();
+    e.stopPropagation();
+    const visible = getVisibleCapabilityRows(item.kind);
+    let targets: CapabilityItem[];
+    if (selectedCapKind === item.kind && selectedCapIds.has(item.id)) {
+      const picked = visible.filter((row) => selectedCapIds.has(row.id));
+      const others = picked.filter((row) => row.id !== item.id);
+      targets = [item, ...others];
+    } else {
+      setSelectedCapKind(item.kind);
+      setSelectedCapIds(new Set([item.id]));
+      capSelectionAnchorRef.current = item.id;
+      targets = [item];
+    }
+    const point = menuPointFromEvent(e.clientX, e.clientY, 210, 148);
+    setCapContextMenu({ kind: item.kind, top: point.top, left: point.left, targets });
+  }
+
+  function resolveSkillFilePath(item: CapabilityItem): string {
+    return item.skill_file || (item.dir ? `${item.dir.replace(/[\\/]+$/, '')}/SKILL.md` : '');
+  }
+
+  function openSkillPreview(item: CapabilityItem, e: MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const skillFile = resolveSkillFilePath(item);
+    if (!skillFile) return;
+    ensurePreviewOpenQueue();
+    window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', { detail: 'preview' }));
+    window.dispatchEvent(
+      new CustomEvent('jeikcode:preview:open_file', {
+        detail: {
+          filePath: skillFile,
+          fileName: `${item.name}/SKILL.md`,
+          viewMode: 'preview',
+        },
+      }),
+    );
+    setSkillsMenuOpen(false);
+    clearCapSelection();
+    onCloseDrawer?.();
+  }
+
+  async function refreshSkillsList(e?: MouseEvent) {
+    e?.preventDefault();
+    e?.stopPropagation();
+    if (skillsRefreshing) return;
+    setSkillsRefreshing(true);
+    setSkillsRefreshed(false);
+    try {
+      await refreshCapabilities();
+      setSkillsRefreshed(true);
+      if (skillsRefreshedTimerRef.current != null) window.clearTimeout(skillsRefreshedTimerRef.current);
+      skillsRefreshedTimerRef.current = window.setTimeout(() => setSkillsRefreshed(false), 2000);
+    } finally {
+      setSkillsRefreshing(false);
+    }
+  }
+
+  async function runBatchToggleCapabilities(
+    targets: CapabilityItem[],
+    scope: CapScope,
+    nextDisabled: boolean,
+  ) {
+    setCapContextMenu(null);
+    if (targets.length === 0) return;
+    const keys: string[] = [];
+    for (const item of targets) {
+      const key = capabilityPendingKey(item.kind, item.id, scope);
+      if (capsBusyRef.current.has(key)) continue;
+      capsBusyRef.current.add(key);
+      keys.push(key);
+      capPendingRef.current.set(key, {
+        kind: item.kind,
+        id: item.id,
+        scope,
+        disabled: nextDisabled,
+      });
+    }
+    const activeTargets = targets.filter((item) =>
+      keys.includes(capabilityPendingKey(item.kind, item.id, scope)),
+    );
+    if (activeTargets.length === 0) return;
+    const activeIds = new Set(activeTargets.map((item) => `${item.kind}:${item.id}`));
+    setCapsError(null);
+    setCapsBusy((s) => {
+      const next = new Set(s);
+      for (const key of keys) next.add(key);
+      return next;
+    });
+    setCapabilities((cur) =>
+      cur
+        ? cur.map((c) => {
+            if (!activeIds.has(`${c.kind}:${c.id}`)) return c;
+            const nextGlobal = scope === 'global' ? nextDisabled : c.global_disabled;
+            const nextProjectOverride =
+              scope === 'project'
+                ? nextDisabled
+                : (c.project_override ?? (c.project_disabled ? true : null));
+            return {
+              ...c,
+              global_disabled: nextGlobal,
+              project_disabled: nextProjectOverride === true,
+              project_override: nextProjectOverride,
+              effective_disabled: nextProjectOverride ?? nextGlobal,
+            };
+          })
+        : cur,
+    );
+    try {
+      if (activeTargets.some((item) => item.kind === 'mcp') && !nextDisabled) {
+        try {
+          const info = await getMcpStatus(cwd || undefined);
+          if (mcpEnableNeedsTrust(info, 'mcp', true)) await postLiveMcpTrust(cwd || undefined);
+        } catch {
+          /* silent fallback */
+        }
+      }
+      const { failed } = await runCapabilityBatchStreaming(
+        activeTargets,
+        async (item) => {
+          const res = await toggleCapability(
+            item.kind,
+            item.id,
+            scope,
+            nextDisabled,
+            cwd || undefined,
+          );
+          if (!res.ok) throw new Error(res.error || 'toggle failed');
+        },
+        (item) => {
+          const key = capabilityPendingKey(item.kind, item.id, scope);
+          capsBusyRef.current.delete(key);
+          setCapsBusy((s) => {
+            const next = new Set(s);
+            next.delete(key);
+            return next;
+          });
+        },
+      );
+      for (const f of failed) {
+        capPendingRef.current.delete(capabilityPendingKey(f.item.kind, f.item.id, scope));
+      }
+      if (failed.length > 0) {
+        showToast(t('cap.batchToggleFailed', { count: failed.length }), 'error');
+      }
+      await refreshCapabilities();
+    } finally {
+      for (const key of keys) {
+        capsBusyRef.current.delete(key);
+        capPendingRef.current.delete(key);
+      }
+      setCapsBusy((s) => {
+        const next = new Set(s);
+        for (const key of keys) next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  async function confirmBatchDeleteCapabilities() {
+    if (!capPendingDelete) return;
+    const { kind, items } = capPendingDelete;
+    setCapPendingDelete(null);
+    const deletable =
+      kind === 'skill'
+        ? items.filter((item) => item.editable !== false && item.source_scope !== 'plugin')
+        : items;
+    if (deletable.length === 0) return;
+
+    const { failed } = await runCapabilityBatchStreaming(
+      deletable,
+      async (item) => {
+        if (item.kind === 'mcp') {
+          await deleteMcpServer(item.id, {
+            global: item.source_scope !== 'workspace',
+            workingDir: cwd || undefined,
+          });
+        } else {
+          await deleteSkillFile({
+            scope: item.source_scope === 'workspace' ? 'workspace' : 'global',
+            id: item.id,
+            working_dir: cwd || undefined,
+          });
+        }
+      },
+      (item) => {
+        setCapabilities((cur) =>
+          cur ? cur.filter((c) => !(c.kind === item.kind && c.id === item.id)) : cur,
+        );
+        setSelectedCapIds((cur) => {
+          if (!cur.has(item.id)) return cur;
+          const next = new Set(cur);
+          next.delete(item.id);
+          return next;
+        });
+      },
+    );
+    if (failed.length > 0) {
+      showToast(t('cap.batchDeleteFailed', { count: failed.length }), 'error');
+    }
+    await refreshCapabilities();
+  }
+
   // Skills menu is fixed-positioned (so the action row's container can't clip
   // it); close on outside click / scroll / resize.
   // Scroll events originating inside the menu itself are ignored so the user
   // can scroll the list without the menu closing.
   useEffect(() => {
-    if (!skillsMenuOpen) return;
-    const close = () => setSkillsMenuOpen(false);
+    if (!skillsMenuOpen) {
+      setSkillsSearch('');
+      if (selectedCapKind === 'skill' || capSelectMode === 'skill') clearCapSelection();
+      return;
+    }
+    const close = () => {
+      setSkillsMenuOpen(false);
+      setCapContextMenu(null);
+    };
     const onDown = (e: MouseEvent) => {
       const el = e.target as HTMLElement;
       if (skillsMenuRef.current?.contains(el)) return;
       if (skillsBtnRef.current?.contains(el)) return;
+      if (capContextMenuRef.current?.contains(el)) return;
+      if (el.closest?.('.modal-overlay')) return;
       close();
     };
     const onScroll = (e: Event) => {
+      if (capContextMenuRef.current?.contains(e.target as Node)) return;
       if (shouldDismissPopoverOnScroll(e.target, skillsBtnRef.current, skillsMenuRef.current)) {
         close();
       }
@@ -2860,6 +3226,8 @@ export function Sidebar({
       setSkillsMenuOpen(false);
       return;
     }
+    setMcpMenuOpen(false);
+    clearCapSelection();
     // Reopening forces a fresh fetch (same as the MCP menu), so skills added or
     // removed on disk — or disabled in another project — are reflected instead of
     // showing a stale list/count from mount time.
@@ -2930,15 +3298,25 @@ export function Sidebar({
   // Scroll events originating inside the menu itself are ignored so the user
   // can scroll the list without the menu closing.
   useEffect(() => {
-    if (!mcpMenuOpen) return;
-    const close = () => setMcpMenuOpen(false);
+    if (!mcpMenuOpen) {
+      setMcpSearch('');
+      if (selectedCapKind === 'mcp' || capSelectMode === 'mcp') clearCapSelection();
+      return;
+    }
+    const close = () => {
+      setMcpMenuOpen(false);
+      setCapContextMenu(null);
+    };
     const onDown = (e: MouseEvent) => {
       const el = e.target as HTMLElement;
       if (mcpMenuRef.current?.contains(el)) return;
       if (mcpBtnRef.current?.contains(el)) return;
+      if (capContextMenuRef.current?.contains(el)) return;
+      if (el.closest?.('.modal-overlay')) return;
       close();
     };
     const onScroll = (e: Event) => {
+      if (capContextMenuRef.current?.contains(e.target as Node)) return;
       if (shouldDismissPopoverOnScroll(e.target, mcpBtnRef.current, mcpMenuRef.current)) {
         close();
       }
@@ -2955,6 +3333,57 @@ export function Sidebar({
     };
   }, [mcpMenuOpen]);
 
+  // Scoped Ctrl/Cmd+A and Escape handling inside the open MCP / Skills dropdown.
+  useEffect(() => {
+    const activeKind: CapKind | null = mcpMenuOpen ? 'mcp' : skillsMenuOpen ? 'skill' : null;
+    if (!activeKind) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (capPendingDelete) return;
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        Boolean(target?.isContentEditable);
+      if (e.key === 'Escape') {
+        if (capContextMenu) {
+          e.preventDefault();
+          e.stopPropagation();
+          setCapContextMenu(null);
+          return;
+        }
+        const curSearch = activeKind === 'mcp' ? mcpSearch : skillsSearch;
+        if (curSearch) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (activeKind === 'mcp') setMcpSearch('');
+          else setSkillsSearch('');
+          return;
+        }
+        if (selectedCapIds.size > 0 || capSelectMode !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          clearCapSelection();
+          return;
+        }
+        setMcpMenuOpen(false);
+        setSkillsMenuOpen(false);
+        return;
+      }
+      if (isTextInput) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
+        const rows = getVisibleCapabilityRows(activeKind);
+        if (rows.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedCapKind(activeKind);
+        setSelectedCapIds(new Set(rows.map((r) => r.id)));
+        capSelectionAnchorRef.current = rows[0]!.id;
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  });
+
   function toggleMcpMenu(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
@@ -2962,6 +3391,8 @@ export function Sidebar({
       setMcpMenuOpen(false);
       return;
     }
+    setSkillsMenuOpen(false);
+    clearCapSelection();
     // Reopening forces a fresh fetch (and restarts the connecting poll) so a
     // panel that was empty during the connect window picks up newly-ready servers.
     mcpPollAttemptsRef.current = 0;
@@ -3197,108 +3628,288 @@ export function Sidebar({
       : null;
 
   // Skills popover (opens downward below the Skills action). Portaled to <body>
-  // so the mobile drawer's transform/overflow can't clip it. Rows come from the
-  // unified capability list (bare name + description + per-scope toggles + folder).
+  // so the mobile drawer's transform/overflow can't clip it. Unified sticky header
+  // with inline search + refresh, newest-first sorting, SKILL.md preview eye button,
+  // multi-select, and right-click batch actions.
   const renderSkillsMenu = () => {
     if (!skillsMenuOpen || !skillsMenuPos) return null;
-    const rows = (capabilities ?? []).filter((c) => c.kind === 'skill');
+    const allRows = (capabilities ?? []).filter((c) => c.kind === 'skill');
+    const rows = sortCapabilities(filterCapabilities(allRows, skillsSearch));
+    const allVisibleSelected =
+      rows.length > 0 && selectedCapKind === 'skill' && rows.every((r) => selectedCapIds.has(r.id));
+    const viewportWidth = (typeof window !== 'undefined' ? window.innerWidth : 400) / (getPageZoom() || 1.0);
     return createPortal(
       <div
         class="item-menu skills-menu"
         ref={skillsMenuRef}
+        tabIndex={-1}
         style={{
           top: `${skillsMenuPos.top}px`,
-          left: `${skillsMenuPos.left}px`,
-          minWidth: `${Math.max(skillsMenuPos.width, 260)}px`,
+          left: `${Math.max(8, Math.min(skillsMenuPos.left, viewportWidth - 320))}px`,
+          minWidth: `${Math.max(skillsMenuPos.width, 280)}px`,
         }}
       >
-        {capsLoading && rows.length === 0 && (
-          <div class="group-by-menu-title">{t('sidebar.skillsLoading')}</div>
-        )}
-        {!capsLoading && rows.length === 0 && (
+        <div class="mcp-menu-header">
+          <div class="cap-menu-search-wrap">
+            <input
+              type="text"
+              class="cap-menu-search-input"
+              value={skillsSearch}
+              placeholder={t('sidebar.capSearchPlaceholder')}
+              title={t('sidebar.capSearchPlaceholder')}
+              aria-label={t('sidebar.capSearchPlaceholder')}
+              onInput={(e) => setSkillsSearch((e.target as HTMLInputElement).value)}
+              onMouseDown={(e) => e.stopPropagation()}
+            />
+            {skillsSearch && (
+              <button
+                type="button"
+                class="cap-menu-search-clear"
+                aria-label={t('settings.resetSearch')}
+                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                onClick={() => setSkillsSearch('')}
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div class="cap-menu-select-actions">
+            <button
+              type="button"
+              class={'cap-select-btn' + (capSelectMode === 'skill' ? ' active' : '')}
+              disabled={rows.length === 0}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+              onClick={() => toggleCapSelectMode('skill')}
+            >
+              {t('sidebar.select')}
+            </button>
+            <button
+              type="button"
+              class={'cap-select-btn' + (allVisibleSelected ? ' active' : '')}
+              disabled={rows.length === 0}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+              onClick={() => selectAllCapabilities('skill', rows)}
+            >
+              {t('sidebar.selectAll')}
+            </button>
+            <button
+              type="button"
+              class="cap-select-btn"
+              disabled={rows.length === 0}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+              onClick={() => invertCapabilitiesSelection('skill', rows)}
+            >
+              {t('sidebar.invertSelect')}
+            </button>
+          </div>
+          <button
+            type="button"
+            class={
+              'mcp-refresh-btn' +
+              (skillsRefreshing ? ' spinning' : '') +
+              (skillsRefreshed && !skillsRefreshing ? ' reloaded' : '')
+            }
+            disabled={skillsRefreshing}
+            title={skillsRefreshed && !skillsRefreshing ? t('sidebar.skillsReloaded') : t('sidebar.skillsRefresh')}
+            aria-label={skillsRefreshed && !skillsRefreshing ? t('sidebar.skillsReloaded') : t('sidebar.skillsRefresh')}
+            onClick={(ev) => void refreshSkillsList(ev as unknown as MouseEvent)}
+            onMouseDown={(ev) => { ev.preventDefault(); ev.stopPropagation(); }}
+          >
+            <RefreshIcon />
+          </button>
+        </div>
+        <div class="cap-menu-body">
+          {capsLoading && allRows.length === 0 && (
+            <div class="group-by-menu-title">{t('sidebar.skillsLoading')}</div>
+          )}
+        {!capsLoading && allRows.length === 0 && (
           <div class="group-by-menu-title">{t('sidebar.skillsEmpty')}</div>
+        )}
+        {!capsLoading && allRows.length > 0 && rows.length === 0 && (
+          <div class="group-by-menu-title">{t('sidebar.capNoMatches')}</div>
         )}
         {capsError && (
           <div class="cap-error">{t('cap.toggleFailed', { error: capsError })}</div>
         )}
-        {rows.map((s) => (
-          <div
-            key={s.id}
-            class={'skills-menu-row cap-row' + (s.effective_disabled ? ' caps-disabled' : '')}
-          >
-            <button
-              type="button"
-              class="cap-row-main"
-              onClick={() => chooseSkill(s.name)}
-              title={s.description || ''}
+        {rows.map((s) => {
+          const isSelected = selectedCapKind === 'skill' && selectedCapIds.has(s.id);
+          return (
+            <div
+              key={s.id}
+              data-cap-id={s.id}
+              class={
+                'skills-menu-row cap-row' +
+                (s.effective_disabled ? ' caps-disabled' : '') +
+                (isSelected ? ' is-selected' : '')
+              }
+              onClick={(e) => handleCapRowClick(e as unknown as MouseEvent, s, () => chooseSkill(s.name))}
+              onContextMenu={(e) => openCapContextMenu(e as unknown as MouseEvent, s)}
             >
-              <span class="skills-menu-name notranslate" translate={false}>/{s.name}</span>
-              {s.description && <span class="skills-menu-desc notranslate" translate={false}>{s.description}</span>}
-            </button>
-            {s.dir && (
+              {capSelectMode === 'skill' && (
+                <span class={'cap-select-check' + (isSelected ? ' checked' : '')} aria-hidden="true" />
+              )}
               <button
                 type="button"
-                class="cap-folder-btn"
-                title={t('cap.revealFolder')}
-                aria-label={t('cap.revealFolder')}
-                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                class="cap-row-main"
                 onClick={(e) => {
-                  e.preventDefault();
                   e.stopPropagation();
-                  void revealInFileExplorer(s.dir as string).catch(() => {});
+                  handleCapRowClick(e as unknown as MouseEvent, s, () => chooseSkill(s.name));
                 }}
+                title={s.description || ''}
               >
-                <FolderOpenIcon />
+                <span class="skills-menu-name notranslate" translate={false}>{s.name}</span>
+                {s.description && <span class="skills-menu-desc notranslate" translate={false}>{s.description}</span>}
               </button>
-            )}
-            <CapScopeToggles item={s} busy={capsBusy} onToggle={onToggleCapability} />
-          </div>
-        ))}
+              {resolveSkillFilePath(s) && (
+                <button
+                  type="button"
+                  class="cap-folder-btn cap-preview-btn"
+                  title={t('cap.previewSkill')}
+                  aria-label={t('cap.previewSkill')}
+                  onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                  onClick={(e) => openSkillPreview(s, e as unknown as MouseEvent)}
+                >
+                  <EyeIcon />
+                </button>
+              )}
+              {s.dir && (
+                <button
+                  type="button"
+                  class="cap-folder-btn"
+                  title={t('cap.revealFolder')}
+                  aria-label={t('cap.revealFolder')}
+                  onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void revealInFileExplorer(s.dir as string).catch(() => {});
+                  }}
+                >
+                  <FolderOpenIcon />
+                </button>
+              )}
+              <CapScopeToggles item={s} busy={capsBusy} onToggle={onToggleCapability} />
+            </div>
+          );
+        })}
+        </div>
       </div>,
       document.body,
     );
   };
 
   // MCP popover (opens downward below the MCP action). Portaled to <body> so the
-  // mobile drawer's transform/overflow can't clip it. Rows come from the unified
-  // capability list (server name + live status + per-scope toggles).
+  // mobile drawer's transform/overflow can't clip it. Unified sticky header with
+  // inline search + refresh, newest-first sorting, multi-select, and context menu.
   const renderMcpMenu = () => {
     if (!mcpMenuOpen || !mcpMenuPos) return null;
-    const rows = (capabilities ?? []).filter((c) => c.kind === 'mcp');
+    const allRows = (capabilities ?? []).filter((c) => c.kind === 'mcp');
+    const rows = sortCapabilities(filterCapabilities(allRows, mcpSearch));
+    const allVisibleSelected =
+      rows.length > 0 && selectedCapKind === 'mcp' && rows.every((r) => selectedCapIds.has(r.id));
     // mcpMenuPos 已按页面缩放归一化，夹取右边界时视口宽度也必须使用同一坐标系。
     const viewportWidth = (typeof window !== 'undefined' ? window.innerWidth : 400) / (getPageZoom() || 1.0);
     return createPortal(
       <div
         class="item-menu mcp-menu"
         ref={mcpMenuRef}
+        tabIndex={-1}
         style={{
           top: `${mcpMenuPos.top}px`,
-          left: `${Math.max(8, Math.min(mcpMenuPos.left, viewportWidth - 340))}px`,
+          left: `${Math.max(8, Math.min(mcpMenuPos.left, viewportWidth - 320))}px`,
           minWidth: `${Math.max(mcpMenuPos.width, 280)}px`,
         }}
       >
         <div class="mcp-menu-header">
-          <span class="group-by-menu-title">{t('sidebar.mcp')}</span>
-          {mcpReloaded && !mcpReloading && (
-            <span class="mcp-reloaded-hint">{t('sidebar.mcpReloaded')}</span>
-          )}
+          <div class="cap-menu-search-wrap">
+            <input
+              type="text"
+              class="cap-menu-search-input"
+              value={mcpSearch}
+              placeholder={t('sidebar.capSearchPlaceholder')}
+              title={t('sidebar.capSearchPlaceholder')}
+              aria-label={t('sidebar.capSearchPlaceholder')}
+              onInput={(e) => setMcpSearch((e.target as HTMLInputElement).value)}
+              onMouseDown={(e) => e.stopPropagation()}
+            />
+            {mcpSearch && (
+              <button
+                type="button"
+                class="cap-menu-search-clear"
+                aria-label={t('settings.resetSearch')}
+                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                onClick={() => setMcpSearch('')}
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div class="cap-menu-select-actions">
+            <button
+              type="button"
+              class={'cap-select-btn' + (capSelectMode === 'mcp' ? ' active' : '')}
+              disabled={rows.length === 0}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+              onClick={() => toggleCapSelectMode('mcp')}
+            >
+              {t('sidebar.select')}
+            </button>
+            <button
+              type="button"
+              class={'cap-select-btn' + (allVisibleSelected ? ' active' : '')}
+              disabled={rows.length === 0}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+              onClick={() => selectAllCapabilities('mcp', rows)}
+            >
+              {t('sidebar.selectAll')}
+            </button>
+            <button
+              type="button"
+              class="cap-select-btn"
+              disabled={rows.length === 0}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+              onClick={() => invertCapabilitiesSelection('mcp', rows)}
+            >
+              {t('sidebar.invertSelect')}
+            </button>
+          </div>
           <button
             type="button"
-            class={'mcp-refresh-btn' + (mcpReloading ? ' spinning' : '')}
+            class={
+              'mcp-refresh-btn' +
+              (mcpReloading ? ' spinning' : '') +
+              (mcpReloaded && !mcpReloading ? ' reloaded' : '')
+            }
             disabled={mcpReloading}
-            title={mcpReloading ? t('sidebar.mcpReloading') : t('sidebar.mcpRefresh')}
-            aria-label={mcpReloading ? t('sidebar.mcpReloading') : t('sidebar.mcpRefresh')}
+            title={
+              mcpReloading
+                ? t('sidebar.mcpReloading')
+                : mcpReloaded
+                  ? t('sidebar.mcpReloaded')
+                  : t('sidebar.mcpRefresh')
+            }
+            aria-label={
+              mcpReloading
+                ? t('sidebar.mcpReloading')
+                : mcpReloaded
+                  ? t('sidebar.mcpReloaded')
+                  : t('sidebar.mcpRefresh')
+            }
             onClick={(ev) => void reloadMcpServers(ev as unknown as MouseEvent)}
             onMouseDown={(ev) => { ev.preventDefault(); ev.stopPropagation(); }}
           >
             <RefreshIcon />
           </button>
         </div>
-        {capsLoading && rows.length === 0 && (
-          <div class="group-by-menu-title">{t('sidebar.mcpLoading')}</div>
-        )}
-        {!capsLoading && rows.length === 0 && (
+        <div class="cap-menu-body">
+          {capsLoading && allRows.length === 0 && (
+            <div class="group-by-menu-title">{t('sidebar.mcpLoading')}</div>
+          )}
+        {!capsLoading && allRows.length === 0 && (
           <div class="group-by-menu-title">{t('sidebar.mcpEmpty')}</div>
+        )}
+        {!capsLoading && allRows.length > 0 && rows.length === 0 && (
+          <div class="group-by-menu-title">{t('sidebar.capNoMatches')}</div>
         )}
         {capsError && (
           <div class="cap-error">{t('cap.toggleFailed', { error: capsError })}</div>
@@ -3309,28 +3920,45 @@ export function Sidebar({
             s.status === 'connecting' ? t('sidebar.mcpConnecting') :
             s.status === 'error' ? t('sidebar.mcpError') :
             t('sidebar.mcpDisconnected');
+          const statusTooltip =
+            s.status === 'connected' && s.tool_count != null
+              ? `${statusLabel} · ${t('sidebar.mcpTools', { n: s.tool_count })}`
+              : statusLabel;
           const statusClass = 'mcp-status-dot ' + (s.status || 'disconnected');
+          const isSelected = selectedCapKind === 'mcp' && selectedCapIds.has(s.id);
           return (
             <div
               key={s.id}
-              class={'mcp-menu-row' + (s.effective_disabled ? ' caps-disabled' : '')}
+              data-cap-id={s.id}
+              class={
+                'mcp-menu-row' +
+                (s.effective_disabled ? ' caps-disabled' : '') +
+                (isSelected ? ' is-selected' : '')
+              }
               title={s.error || s.name}
+              onClick={(e) => handleCapRowClick(e as unknown as MouseEvent, s)}
+              onContextMenu={(e) => openCapContextMenu(e as unknown as MouseEvent, s)}
             >
               <div class="mcp-row-header">
-                <span class="mcp-menu-name notranslate" translate={false} title={s.name}>
-                  {s.name}
-                </span>
-                <div class="mcp-row-actions">
+                {capSelectMode === 'mcp' && (
+                  <span class={'cap-select-check' + (isSelected ? ' checked' : '')} aria-hidden="true" />
+                )}
+                <div class="mcp-row-identity">
+                  <span class="mcp-menu-name notranslate" translate={false} title={s.name}>
+                    {s.name}
+                  </span>
+                  {!s.effective_disabled && (
+                    <span class="mcp-inline-status" title={statusTooltip}>
+                      <span class={statusClass} />
+                      {s.status === 'connected' && s.tool_count != null && (
+                        <span class="mcp-menu-tool-count">{s.tool_count}</span>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <div class="mcp-row-actions" onClick={(e) => e.stopPropagation()}>
                   <CapScopeToggles item={s} busy={capsBusy} onToggle={onToggleCapability} />
                 </div>
-              </div>
-
-              <div class="mcp-row-meta">
-                {!s.effective_disabled && <span class={statusClass} />}
-                {!s.effective_disabled && <span class="mcp-menu-status-text">{statusLabel}</span>}
-                {s.tool_count != null && !s.effective_disabled && (
-                  <span class="mcp-menu-tool-count">{t('sidebar.mcpTools', { n: s.tool_count })}</span>
-                )}
               </div>
 
               {s.error && !s.effective_disabled && (
@@ -3344,6 +3972,64 @@ export function Sidebar({
             </div>
           );
         })}
+        </div>
+      </div>,
+      document.body,
+    );
+  };
+
+  const renderCapContextMenu = () => {
+    if (!capContextMenu) return null;
+    const { kind, top, left, targets } = capContextMenu;
+    const hideProject = targets.every((item) => item.project_scope_shared);
+    const shouldDisableProject = targets.some((item) => !effectiveProjectDisabled(item));
+    const shouldDisableGlobal = targets.some((item) => !item.global_disabled);
+    const deletableTargets =
+      kind === 'skill'
+        ? targets.filter((item) => item.editable !== false && item.source_scope !== 'plugin')
+        : targets;
+    const deleteDisabled = deletableTargets.length === 0;
+    return createPortal(
+      <div
+        class="item-menu cap-context-menu"
+        ref={capContextMenuRef}
+        style={{ top: `${top}px`, left: `${left}px`, minWidth: '192px' }}
+        onMouseDown={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        {!hideProject && (
+          <button
+            type="button"
+            class="item-menu-row"
+            onClick={() => void runBatchToggleCapabilities(targets, 'project', shouldDisableProject)}
+          >
+            <span>
+              {shouldDisableProject ? t('cap.menuDisableProject') : t('cap.menuEnableProject')}
+            </span>
+          </button>
+        )}
+        <button
+          type="button"
+          class="item-menu-row"
+          onClick={() => void runBatchToggleCapabilities(targets, 'global', shouldDisableGlobal)}
+        >
+          <span>
+            {shouldDisableGlobal ? t('cap.menuDisableGlobal') : t('cap.menuEnableGlobal')}
+          </span>
+        </button>
+        <div class="settings-menu-divider" />
+        <button
+          type="button"
+          class="item-menu-row danger"
+          disabled={deleteDisabled}
+          title={deleteDisabled ? t('cap.menuDeletePluginHint') : undefined}
+          onClick={() => {
+            setCapContextMenu(null);
+            setCapPendingDelete({ kind, items: deletableTargets });
+          }}
+        >
+          <span>{t('cap.menuDelete')}</span>
+        </button>
       </div>,
       document.body,
     );
@@ -4703,6 +5389,27 @@ export function Sidebar({
       </div>
       {renderSkillsMenu()}
       {renderMcpMenu()}
+      {renderCapContextMenu()}
+      {capPendingDelete && createPortal(
+        <ConfirmDialog
+          title={t('cap.menuDelete')}
+          body={
+            capPendingDelete.kind === 'skill'
+              ? capPendingDelete.items.length === 1
+                ? t('cap.deleteSkillConfirm', { name: capPendingDelete.items[0]!.name })
+                : t('cap.deleteSkillBatchConfirm', { count: capPendingDelete.items.length })
+              : capPendingDelete.items.length === 1
+                ? t('cap.deleteMcpConfirm', { name: capPendingDelete.items[0]!.name })
+                : t('cap.deleteMcpBatchConfirm', { count: capPendingDelete.items.length })
+          }
+          confirmLabel={t('cap.menuDelete')}
+          cancelLabel={t('common.cancel')}
+          danger={true}
+          onConfirm={() => void confirmBatchDeleteCapabilities()}
+          onClose={() => setCapPendingDelete(null)}
+        />,
+        document.body,
+      )}
 
       {/* Session search dialog (centered modal: all projects -> scheduled subgroup & sessions + penetrating search) */}
       {searchOpen && createPortal(

@@ -606,6 +606,12 @@ pub enum MenuKind {
     Marketplace,
     /// Plugin manager details / scope selection screens: 1-line rendering per item, input box hidden
     PluginInfo,
+    /// Provider endpoint list: compact single-line rows with a tab header and
+    /// sticky hint. Grows with endpoint count and paginates on short screens.
+    ProviderEndpoints,
+    /// `/model` picker: compact bordered search box + two-column rows
+    /// (model id left-aligned, clean provider name right-aligned) with sticky hint.
+    ModelPicker,
     /// `/resume` session picker: same chrome as `Plugin` (bordered search box,
     /// hidden composer, title + bottom hint), but each session row is 2 lines —
     /// row 1 = bright session title, row 2 = gray metadata. Mirrors `Plugin`
@@ -644,7 +650,41 @@ impl MenuKind {
                 let visible_mps = mp_count.min(max_mps);
                 5 + visible_mps * 4
             }
+            MenuKind::ProviderEndpoints | MenuKind::ModelPicker => {
+                // The search item renders as three physical rows instead of one.
+                // Keep one row each for the surrounding footer rule and body.
+                item_count
+                    .saturating_add(2)
+                    .min(screen_height.saturating_sub(2).max(4))
+            }
             MenuKind::PluginInfo => item_count,
+        }
+    }
+
+    /// Logical payload rows reserved for the menu header.
+    pub fn header_item_count(&self) -> usize {
+        match self {
+            MenuKind::Plugin | MenuKind::SessionList | MenuKind::DirectoryList => 4,
+            _ => 2,
+        }
+    }
+
+    /// Physical terminal rows occupied by the menu header.
+    pub fn header_row_count(&self) -> usize {
+        match self {
+            MenuKind::Plugin | MenuKind::SessionList => 6,
+            MenuKind::DirectoryList => 7,
+            MenuKind::ProviderEndpoints | MenuKind::ModelPicker => 4,
+            _ => 2,
+        }
+    }
+
+    /// Payload index of the focusable search box, when this menu has one.
+    pub fn search_item_index(&self) -> Option<usize> {
+        match self {
+            MenuKind::Plugin | MenuKind::SessionList | MenuKind::DirectoryList => Some(2),
+            MenuKind::ProviderEndpoints | MenuKind::ModelPicker => Some(1),
+            _ => None,
         }
     }
 }
@@ -1240,6 +1280,15 @@ mod tests {
         assert_eq!(MenuKind::DirectoryList.max_visible_rows(10, 20), 4);
         assert_eq!(MenuKind::DirectoryList.max_visible_rows(40, 30), 19);
         assert_eq!(MenuKind::DirectoryList.max_visible_rows(40, 8), 8);
+    }
+
+    #[test]
+    fn provider_endpoints_use_compact_dynamic_row_budget() {
+        let kind = MenuKind::ProviderEndpoints;
+        assert_eq!(kind.max_visible_rows(40, 4), 6);
+        assert_eq!(kind.max_visible_rows(40, 5), 7);
+        assert_eq!(kind.max_visible_rows(40, 12), 14);
+        assert_eq!(kind.max_visible_rows(10, 50), 8);
     }
 
     #[test]

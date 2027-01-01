@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">连接到你的 JeikCode WebUI</string>
+    <string name="label_server_url">服务器地址或域名</string>
+    <string name="hint_server_url">192.168.1.10:13457 或 https://example.com</string>
+    <string name="label_token">访问令牌（可选）</string>
+    <string name="hint_token">若会话仍在有效期内可留空</string>
+    <string name="label_alias">显示名称（可选）</string>
+    <string name="hint_alias">工作站</string>
+    <string name="btn_connect">连接</string>
+    <string name="btn_scan_qr">扫描二维码</string>
+    <string name="section_saved_hosts">已保存的主机</string>
+    <string name="empty_saved_hosts">暂无已保存主机</string>
+    <string name="btn_delete">删除</string>
+    <string name="error_invalid_url">请输入有效的 HTTP 或 HTTPS 主机地址</string>
+    <string name="error_qr_invalid">无法识别的二维码内容</string>
+    <string name="qr_prompt">请将 JeikCode WebUI 二维码放入取景框</string>
+    <string name="http_warning_title">未加密的 HTTP 连接</string>
+    <string name="http_warning_message">该地址不属于局域网或本机地址，流量与令牌将以明文传输。确定继续吗？</string>
+    <string name="ssl_error_title">证书校验失败</string>
+    <string name="ssl_error_message">目标服务器的 TLS 证书不受信任，为保护会话安全已取消连接。</string>
+    <string name="action_continue">继续</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_ok">确定</string>
+    <string name="error_load_title">无法连接</string>
+    <string name="error_auth_message">会话已过期或访问被拒绝，请返回并使用有效令牌重新连接。</string>
+    <string name="btn_retry">重试</string>
+    <string name="btn_switch_host">切换主机</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">重新加载</string>
+    <string name="menu_switch_host">切换主机</string>
+    <string name="menu_clear_session">清除会话并重连</string>
+    <string name="menu_exit">退出应用</string>
+    <string name="btn_file_chooser_error">无法打开文件选择器</string>
+    <string name="toast_download_started">已开始下载</string>
+    <string name="toast_download_failed">无法启动下载</string>
+    <string name="toast_qr_filled">已从二维码填入地址</string>
+</resources>

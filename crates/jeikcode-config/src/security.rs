@@ -242,6 +242,15 @@ impl NetworkPolicyConfig {
     }
 }
 
+/// 浏览器 WebUI 凭据默认缓存时长（7 天，秒）；`0` 表示不持久缓存。
+pub const DEFAULT_WEBUI_TOKEN_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// 允许配置的最大 WebUI 凭据缓存时长（10 年，秒）。
+pub const MAX_WEBUI_TOKEN_TTL_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+
+fn default_webui_token_ttl_secs() -> u64 {
+    DEFAULT_WEBUI_TOKEN_TTL_SECS
+}
+
 /// `[security.network]` policy table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkSecurityConfig {
@@ -249,6 +258,8 @@ pub struct NetworkSecurityConfig {
     pub web_fetch: NetworkPolicyConfig,
     #[serde(default = "NetworkPolicyConfig::local_default")]
     pub upstream_models: NetworkPolicyConfig,
+    #[serde(default = "default_webui_token_ttl_secs")]
+    pub webui_token_ttl_secs: u64,
 }
 
 impl Default for NetworkSecurityConfig {
@@ -256,6 +267,7 @@ impl Default for NetworkSecurityConfig {
         Self {
             web_fetch: NetworkPolicyConfig::strict_default(),
             upstream_models: NetworkPolicyConfig::local_default(),
+            webui_token_ttl_secs: DEFAULT_WEBUI_TOKEN_TTL_SECS,
         }
     }
 }
@@ -265,6 +277,7 @@ impl NetworkSecurityConfig {
         Self {
             web_fetch: self.web_fetch.normalized(),
             upstream_models: self.upstream_models.normalized(),
+            webui_token_ttl_secs: self.webui_token_ttl_secs.min(MAX_WEBUI_TOKEN_TTL_SECS),
         }
     }
 }

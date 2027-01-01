@@ -251,14 +251,14 @@ async fn cancel_between_tools_rolls_back_the_turn() {
 
     // (2) echo was NOT executed (its ToolResult never came through as a real echo).
     let echo_ran = events.iter().any(
-        |e| matches!(e, AgentEvent::ToolResult { result } if result.content.starts_with("echo: ")),
+        |e| matches!(e, AgentEvent::ToolResult { result, .. } if result.content.starts_with("echo: ")),
     );
     assert!(
         !echo_ran,
         "echo must be skipped by the between-tools checkpoint"
     );
     // self_cancel DID run (its real result was emitted before the cancel).
-    let cancel_tool_ran = events.iter().any(|e| matches!(e, AgentEvent::ToolResult { result } if result.content.contains("did the work")));
+    let cancel_tool_ran = events.iter().any(|e| matches!(e, AgentEvent::ToolResult { result, .. } if result.content.contains("did the work")));
     assert!(
         cancel_tool_ran,
         "self_cancel must have executed (its real result emitted)"

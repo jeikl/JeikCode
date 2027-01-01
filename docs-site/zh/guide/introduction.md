@@ -6,12 +6,12 @@ JeikCode 是一个基于 Rust 构建的极简、高缓存、高自由度的极�
 
 它兼容从轻量到前沿的 Claude、Grok、DeepSeek、Step 等工具流模型，也兼容 GPT、Mimo 等终端流模型。
 
-## 跨平台
+## 跨平台、极致内存优化
 
-支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，支持桌面端、TUI、网页端。你甚至可以在普通的 512MB 内存路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。
+支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，在无任何 MCP 挂载的情况下，后端冷启动最低仅需20MB内存，支持桌面端、TUI、网页端。你甚至可以在普通的 256MB 内存的路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="JeikCode 桌面端工作区，展示会话、代码图谱与版本控制"
   title="桌面端工作区"
   description="会话、代码图谱、Git 操作与编辑器集中在同一个工作区。"
@@ -27,10 +27,10 @@ JeikCode 是一个基于 Rust 构建的极简、高缓存、高自由度的极�
 
 ## 高缓存
 
-JeikCode 的每一句请求都严格遵循四大 AI 协议的特点，缓存命中率最高可达 97% 以上，最大程度保证首字速度和成本。
+JeikCode 的每一句请求都严格遵循四大 AI 协议的特点，缓存命中率最高可达 99% 以上，最大程度保证首字速度和成本。
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="JeikCode Token 与缓存用量面板"
   title="缓存命中与 Token 用量"
   description="请求结束后直接查看上下文、输入、缓存与输出用量，缓存状态一目了然。"
@@ -51,19 +51,19 @@ JeikCode 的每一句请求都严格遵循四大 AI 协议的特点，缓存命�
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'JeikCode 提示词与规则设置界面',
       title: '提示词与规则',
       description: '系统规则、执行策略与输入包装，按全局或项目独立配置。',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'JeikCode MCP 服务管理界面',
       title: 'MCP 服务',
       description: '集中管理外部工具、连接状态与启用范围。',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'JeikCode Skills 技能管理界面',
       title: 'Skills 技能',
       description: '把领域经验封装成可复用工作流，按需启用。',
@@ -80,7 +80,7 @@ JeikCode 的每一句请求都严格遵循四大 AI 协议的特点，缓存命�
 如果你用过 JeikCode 习惯了以后，一定会吐槽其他 Agent 的快捷键设计。
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="JeikCode 终端 TUI 会话界面"
   title="终端 TUI"
   description="命令、工具执行与对话历史在终端内连续推进，适合键盘工作流。"

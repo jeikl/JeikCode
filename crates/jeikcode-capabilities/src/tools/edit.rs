@@ -6,15 +6,14 @@
 //! hints. Weak-model quirks (stringified arrays, stale line numbers, CRLF /
 //! indent / blank-line drift) are repaired internally and are not advertised.
 //!
-//! # Match pipeline (heal vs diagnose vs rebase)
+//! # Match pipeline (heal vs diagnose)
 //!
 //! 1. **Exact** byte/EOL match (O(file + needle)).
 //! 2. **Heal** cascade (shared [`NormalizedFile`]: trim / token / comment / block-anchor /
 //!    boundary). Sliding windows compare precomputed slices — never allocate a window
 //!    `Vec` per line, never run character Levenshtein on a whole hunk.
-//! 3. **Diagnose** (user-facing miss only, once): rolling token-bag + tiny-hunk line
-//!    similarity, then one bounded `similar` TextDiff. History rebase probing uses
-//!    [`apply_hunk_direct`] and stops after (2).
+//! 3. **Diagnose** (user-facing miss only, once): cross-file exact-match hint against
+//!    recent files, then read-only mismatch-centered ≤5-line real-code hint with carets.
 
 pub(crate) use super::coerce_eol;
 use super::{err, ok, resolve_path};
@@ -89,7 +88,10 @@ impl Tool for EditFileTool {
         &["edit_file"]
     }
     fn description(&self) -> &str {
-        "Modify file content via exact string replacement."
+        "Modify file content via exact string replacement.\n\
+         Copy old_string directly from the latest read output.\n\
+         Keep each snippet short and unique.\n\
+         Merge nearby changes into one hunk."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -98,7 +100,7 @@ impl Tool for EditFileTool {
                 "path": { "type": "string", "description": "Path of the file to edit (relative or absolute)." },
                 "edits": {
                     "type": "array",
-                    "description": "Series of replacement edits to apply in sequence.",
+                    "description": "JSON array of replacement edits to apply in sequence.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -134,11 +136,13 @@ impl Tool for EditFileTool {
         // for sensitive targets.
         String::new()
     }
-    fn coalesce_group_key(&self, args: &str) -> Option<String> {
-        crate::tools::repair::edit_file_coalesce_key(args)
+    fn coalesce_group_key(&self, _args: &str) -> Option<String> {
+        // edit 在 agent.rs 写屏障与 acquire_edit_lock 下已按发射顺序串行落盘；
+        // 停用跨调用静默合流，避免单条 hunk 失败连坐同批其他独立调用。
+        None
     }
-    fn merge_coalesced_args(&self, args_list: &[&str]) -> Option<String> {
-        crate::tools::repair::merge_edit_file_args(args_list)
+    fn merge_coalesced_args(&self, _args_list: &[&str]) -> Option<String> {
+        None
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         // 调用方是否真的传了非空 `edits[]`（而非便捷形）。必须在归一化前判定：
@@ -365,7 +369,7 @@ impl Tool for EditFileTool {
                         )
                     }
                 };
-            if retry.total == 0 && retry.buf == fresh.text {
+            if retry.failed_hunks.is_empty() && retry.total == 0 && retry.buf == fresh.text {
                 let skip_note = if retry.skipped.is_empty() {
                     String::new()
                 } else {
@@ -434,6 +438,57 @@ impl Tool for EditFileTool {
         };
 
         let mut out = String::new();
+        if !final_applied.failed_hunks.is_empty() {
+            let failed_indices: Vec<usize> = final_applied
+                .failed_hunks
+                .iter()
+                .map(|f| f.json_index)
+                .collect();
+            out.push_str(&format!(
+                "Partially applied: {}/{} hunks succeeded. The file WAS modified.\n",
+                final_applied.applied_indices.len(),
+                final_applied.total_hunks,
+            ));
+            out.push_str(&format!(
+                "Applied: {}\n",
+                format_edit_index_list(&final_applied.applied_indices)
+            ));
+            out.push_str(&format!(
+                "Failed: {}\n",
+                format_edit_index_list(&failed_indices)
+            ));
+            if !final_applied.excluded_indices.is_empty() {
+                out.push_str(&format!(
+                    "Excluded (overlaps/depends on failed): {}\n",
+                    format_edit_index_list(&final_applied.excluded_indices)
+                ));
+            }
+            if !final_applied.skipped.is_empty() {
+                out.push_str("skipped hunks: ");
+                out.push_str(&final_applied.skipped.join(", "));
+                out.push('\n');
+            }
+            if !final_applied.auto_healed_old_strings.is_empty() {
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let latest_str = final_applied.auto_healed_old_strings.join("\n---\n");
+                out.push_str(&format!(
+                    "\n⚠️ **[Auto-heal Note]**: A conflict in old_string was safely resolved and applied. If future edits touch this section, use the latest content below:\n```{ext}\n{latest_str}\n```\n"
+                ));
+            }
+            for (fail_num, failed) in final_applied.failed_hunks.iter().enumerate() {
+                out.push_str(&format!(
+                    "\n[Failure {}] edits[{}]:\n{}\n",
+                    fail_num + 1,
+                    failed.json_index,
+                    failed.diagnostic.trim()
+                ));
+            }
+            if !diff.is_empty() {
+                out.push('\n');
+                out.push_str(&diff);
+            }
+            return err(out);
+        }
 
         if !final_applied.auto_healed_old_strings.is_empty() {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -462,16 +517,179 @@ impl Tool for EditFileTool {
     }
 }
 
+struct FailedHunkReport {
+    json_index: usize,
+    diagnostic: String,
+}
+
 struct HunkApplyResult {
     buf: String,
     total: usize,
     kinds: Vec<&'static str>,
     auto_healed_old_strings: Vec<String>,
     skipped: Vec<String>,
+    applied_indices: Vec<usize>,
+    failed_hunks: Vec<FailedHunkReport>,
+    excluded_indices: Vec<usize>,
+    total_hunks: usize,
+}
+
+/// Format sorted 0-based `edits` indices without repeating the `edits[` prefix.
+/// Collapses contiguous runs of length ≥3 when more than 12 indices are listed.
+fn format_edit_index_list(indices: &[usize]) -> String {
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return "edits[]".to_string();
+    }
+    if sorted.len() <= 12 {
+        let joined = sorted
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("edits[{joined}]");
+    }
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let start = sorted[i];
+        let mut end = start;
+        while i + 1 < sorted.len() && sorted[i + 1] == end + 1 {
+            i += 1;
+            end = sorted[i];
+        }
+        let len = end - start + 1;
+        if len >= 3 {
+            parts.push(format!("{start}-{end}"));
+        } else if len == 2 {
+            parts.push(start.to_string());
+            parts.push(end.to_string());
+        } else {
+            parts.push(start.to_string());
+        }
+        i += 1;
+    }
+    format!("edits[{}]", parts.join(", "))
+}
+
+fn compute_line_starts(content: &str) -> Vec<usize> {
+    let mut line_starts = Vec::new();
+    let mut byte_cursor = 0usize;
+    for seg in content.split('\n') {
+        line_starts.push(byte_cursor);
+        byte_cursor += seg.len() + 1;
+    }
+    line_starts
+}
+
+/// Locate all 0-based half-open line spans `[start, end)` for literal substring
+/// occurrences of `needle` in `content`.
+fn find_literal_match_spans(
+    content: &str,
+    line_starts: &[usize],
+    line_count: usize,
+    needle: &str,
+) -> Vec<(usize, usize)> {
+    if needle.is_empty() || line_count == 0 {
+        return Vec::new();
+    }
+    let byte_to_line = |byte_pos: usize| -> usize {
+        match line_starts.binary_search(&byte_pos) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        }
+    };
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(needle) {
+        let start_b = from + rel;
+        let end_b = start_b + needle.len();
+        let start_line = byte_to_line(start_b).min(line_count - 1);
+        let last_b = end_b.saturating_sub(1).max(start_b);
+        let end_line = (byte_to_line(last_b) + 1).min(line_count);
+        spans.push((start_line, end_line.max(start_line + 1)));
+        from = start_b + needle.len().max(1);
+    }
+    spans
+}
+
+/// Probe all 0-based half-open line spans touched by `hunk` strictly in original
+/// `content` coordinates, covering every matcher tier used by `apply_text_hunk`
+/// (exact / EOL-coerced, stripped arrow prefix, line-trimmed fuzzy, token-normalized,
+/// comment-style, block-anchor, and trimmed-boundary).
+fn probe_hunk_original_spans(
+    content: &str,
+    orig_norm: &NormalizedFile<'_>,
+    line_starts: &[usize],
+    hunk: &EditHunk,
+) -> Vec<(usize, usize)> {
+    let line_count = orig_norm.lines.len();
+    if hunk.old_string.is_empty() || line_count == 0 {
+        return Vec::new();
+    }
+    let mut literal = find_literal_match_spans(content, line_starts, line_count, &hunk.old_string);
+    if literal.is_empty() {
+        let file_eol = if orig_norm.has_crlf { "\r\n" } else { "\n" };
+        let coerced = coerce_eol(&hunk.old_string, file_eol);
+        if coerced != hunk.old_string {
+            literal = find_literal_match_spans(content, line_starts, line_count, &coerced);
+        }
+    }
+    if !literal.is_empty() {
+        if !hunk.replace_all && hunk.occurrence >= 1 {
+            let idx = hunk.occurrence as usize - 1;
+            if let Some(&span) = literal.get(idx) {
+                return vec![span];
+            }
+        }
+        return literal;
+    }
+
+    if let Some(clean_old) = strip_line_prefix_hints(&hunk.old_string) {
+        let mut clean_hunk = hunk.clone();
+        clean_hunk.old_string = clean_old;
+        clean_hunk.new_string =
+            strip_line_prefix_hints(&hunk.new_string).unwrap_or_else(|| hunk.new_string.clone());
+        let nested = probe_hunk_original_spans(content, orig_norm, line_starts, &clean_hunk);
+        if !nested.is_empty() {
+            return nested;
+        }
+    }
+
+    let fuzzy = find_fuzzy_spans(orig_norm, &hunk.old_string);
+    if !fuzzy.is_empty() {
+        return fuzzy;
+    }
+    let token = find_token_normalized_spans(orig_norm, &hunk.old_string);
+    if !token.is_empty() {
+        return token;
+    }
+    let comment = find_comment_style_spans(orig_norm, &hunk.old_string);
+    if !comment.is_empty() {
+        return comment;
+    }
+    let anchor = find_block_anchor_spans(orig_norm, &hunk.old_string);
+    if !anchor.is_empty() {
+        return anchor;
+    }
+    find_trimmed_boundary_spans(orig_norm, &hunk.old_string, &hunk.new_string)
+}
+
+fn spans_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
 }
 
 /// Sync heal / diagnose / rebase. Runs on `spawn_blocking` so it cannot pin the
 /// async worker. Polls `cancel` between hunks and between history snapshots.
+///
+/// Two-phase execution for partial success:
+/// 1. Trial-apply all hunks (after disambiguation + topological sort) to classify
+///    matched vs failed hunks and detect overlap conflicts.
+/// 2. If some matched and some failed, conservatively exclude any hunk that
+///    overlaps or depends on a failed hunk, then cleanly replay only the kept
+///    subset from the original `content` with original caller `occurrence` values.
 fn apply_hunks_cpu(
     path: &std::path::Path,
     content: String,
@@ -484,51 +702,60 @@ fn apply_hunks_cpu(
     }
     let history_plan = crate::tools::edit_history::plan_for(path, content.len());
     crate::tools::edit_history::record_version(path, &content, history_plan);
-    let mut hunks = hunks;
-    for (idx, h) in hunks.iter_mut().enumerate() {
+
+    let mut raw_hunks = hunks;
+    for (idx, h) in raw_hunks.iter_mut().enumerate() {
         if h.original_index == 0 {
             h.original_index = idx + 1;
         }
     }
+    let total_hunks = raw_hunks.len();
 
+    let mut working = raw_hunks.clone();
     // 强化 3：在多 hunk 情形下，利用已有明确锚定点的行号区间对多匹配的 hunk 做拓扑消歧
-    disambiguate_hunks_topologically(&content, &mut hunks, cancel);
-
-    let hunks = if hunks.len() > 1 {
-        sort_hunks_topologically(&content, &hunks, cancel)
-    } else {
-        hunks
-    };
+    disambiguate_hunks_topologically(&content, &mut working, cancel);
+    if working.len() > 1 {
+        working = sort_hunks_topologically(&content, &working, cancel);
+    }
     if cancel.is_cancelled() {
         return Err("edit: cancelled.".into());
     }
 
-    // 强化 1：预检校验 / 试运行流水线。如果发现错误，收集全部失败 hunk 的精准诊断，聚合输出
     let mut test_buf = content.clone();
     let mut preflight_total = 0usize;
     let mut preflight_kinds: Vec<&'static str> = Vec::new();
     let mut preflight_healed: Vec<String> = Vec::new();
-    let mut preflight_skipped: Vec<String> = Vec::new();
-    let mut failed_hunks: Vec<(usize, String)> = Vec::new();
+    let mut skipped_json_indices: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    let mut applied_json_indices: Vec<usize> = Vec::new();
+    let mut failed_hunks: Vec<FailedHunkReport> = Vec::new();
 
-    let orig_lines: Vec<&str> = content.lines().collect();
+    let line_starts = compute_line_starts(&content);
 
     #[derive(Debug, Clone)]
     struct AppliedHunkInfo {
         original_index: usize,
-        old_start_line: usize,
-        old_end_line: usize,
+        json_index: usize,
         new_string: String,
     }
     let mut applied_records: Vec<AppliedHunkInfo> = Vec::new();
+    let mut working_occurrences: HashMap<usize, u32> = HashMap::new();
 
-    for (i, h) in hunks.iter().enumerate() {
+    for (i, h) in working.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err("edit: cancelled.".into());
         }
+        let orig_idx = if h.original_index > 0 {
+            h.original_index
+        } else {
+            i + 1
+        };
+        let json_idx = orig_idx.saturating_sub(1);
+        working_occurrences.insert(json_idx, h.occurrence);
+
         if !h.old_string.is_empty() && h.old_string == h.new_string {
-            preflight_skipped.push(format!("{} (identical old/new)", i + 1));
             preflight_kinds.push("skipped-identical");
+            skipped_json_indices.insert(json_idx);
             continue;
         }
         match apply_hunk(
@@ -540,211 +767,328 @@ fn apply_hunks_cpu(
             h.occurrence,
             workspace_root,
         ) {
-            Ok((next, n, kind, actual_matched)) => {
-                let (s, e) = locate_hunk_lines(&orig_lines, &h.old_string).unwrap_or((0, 0));
+            Ok(matched) => {
                 applied_records.push(AppliedHunkInfo {
-                    original_index: h.original_index,
-                    old_start_line: s + 1,
-                    old_end_line: e,
+                    original_index: orig_idx,
+                    json_index: json_idx,
                     new_string: h.new_string.clone(),
                 });
-                test_buf = next;
-                preflight_total += n;
-                preflight_kinds.push(kind);
-                if let Some(actual) = actual_matched {
+                applied_json_indices.push(json_idx);
+                test_buf = matched.updated;
+                preflight_total += matched.replacements;
+                preflight_kinds.push(matched.kind);
+                if let Some(actual) = matched.actual_matched {
                     preflight_healed.push(actual);
                 }
             }
             Err(e) => {
-                if let Some(rebased) = crate::tools::edit_history::try_history_rebase_cancel(
-                    path,
-                    &test_buf,
-                    &h.old_string,
-                    &h.new_string,
-                    h.replace_all,
-                    Some(cancel),
-                ) {
-                    let (s, e) = locate_hunk_lines(&orig_lines, &h.old_string).unwrap_or((0, 0));
-                    applied_records.push(AppliedHunkInfo {
-                        original_index: h.original_index,
-                        old_start_line: s + 1,
-                        old_end_line: e,
-                        new_string: h.new_string.clone(),
-                    });
-                    test_buf = rebased.merged_content;
-                    preflight_total += 1;
-                    preflight_kinds.push("historical 3-way rebase");
-                    if !rebased.actual_old_string.is_empty() {
-                        preflight_healed.push(rebased.actual_old_string);
-                    }
-                } else if cancel.is_cancelled() {
+                if cancel.is_cancelled() {
                     return Err("edit: cancelled.".into());
-                } else {
-                    let hunk_idx = if h.original_index > 0 {
-                        h.original_index
-                    } else {
-                        i + 1
-                    };
-                    failed_hunks.push((hunk_idx, e));
                 }
+                failed_hunks.push(FailedHunkReport {
+                    json_index: json_idx,
+                    diagnostic: e,
+                });
             }
         }
     }
 
-    if !failed_hunks.is_empty() {
-        // 级联冲突识别（只有在各种拓扑排序和全部编辑试运行完毕后的最终状态才进行因果推导）：
-        let mut cascade_causes: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut cascade_victims: std::collections::HashMap<usize, usize> =
-            std::collections::HashMap::new();
+    let mut sorted_skipped: Vec<usize> = skipped_json_indices.iter().copied().collect();
+    sorted_skipped.sort_unstable();
+    let preflight_skipped: Vec<String> = sorted_skipped
+        .into_iter()
+        .map(|idx| format!("edits[{idx}] (identical old/new)"))
+        .collect();
 
-        for (victim_orig_idx, e) in failed_hunks.iter_mut() {
-            if let Some(victim_hunk) = hunks.iter().find(|h| h.original_index == *victim_orig_idx) {
-                if let Some((target_s, target_e)) =
-                    locate_hunk_lines(&orig_lines, &victim_hunk.old_string)
-                {
-                    let target_start = target_s + 1;
-                    let target_end = target_e;
+    if failed_hunks.is_empty() {
+        applied_json_indices.sort_unstable();
+        return Ok(HunkApplyResult {
+            buf: test_buf,
+            total: preflight_total,
+            kinds: preflight_kinds,
+            auto_healed_old_strings: preflight_healed,
+            skipped: preflight_skipped,
+            applied_indices: applied_json_indices,
+            failed_hunks: Vec::new(),
+            excluded_indices: Vec::new(),
+            total_hunks,
+        });
+    }
 
-                    if let Some(cause) = applied_records.iter().find(|app| {
-                        let max_start = app.old_start_line.max(target_start);
-                        let min_end = app.old_end_line.min(target_end);
-                        max_start <= min_end && app.old_end_line > 0 && target_end > 0
-                    }) {
-                        let inter_start = cause.old_start_line.max(target_start);
-                        let inter_end = cause.old_end_line.min(target_end);
-                        cascade_causes.insert(cause.original_index);
-                        cascade_victims.insert(*victim_orig_idx, cause.original_index);
+    // Build conservative original-file spans across ALL matcher tiers before
+    // cascade conflict detection and Phase 2 exclusion propagation.
+    let failed_set: std::collections::HashSet<usize> =
+        failed_hunks.iter().map(|f| f.json_index).collect();
+    let orig_norm = NormalizedFile::new(&content);
+    let mut orig_spans: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut unlocated_succeeded: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    for h in &raw_hunks {
+        let json_idx = h.original_index.saturating_sub(1);
+        if skipped_json_indices.contains(&json_idx) {
+            continue;
+        }
+        let mut probe = h.clone();
+        if !failed_set.contains(&json_idx) {
+            if let Some(&occ) = working_occurrences.get(&json_idx) {
+                probe.occurrence = occ;
+            }
+        }
+        let mut spans = probe_hunk_original_spans(&content, &orig_norm, &line_starts, &probe);
+        if spans.is_empty() {
+            if failed_set.contains(&json_idx) {
+                if let Some(diag) = locate_mismatch_diagnostic(&orig_norm, &h.old_string) {
+                    spans.push(diag.line_span);
+                }
+            } else {
+                // Never commit a succeeded hunk whose original-file span could not
+                // be verified (it cannot safely participate in overlap checks).
+                unlocated_succeeded.insert(json_idx);
+            }
+        }
+        orig_spans.insert(json_idx, spans);
+    }
 
-                        *e = format_cascade_conflict_diagnostic(
-                            cause.original_index,
-                            *victim_orig_idx,
-                            (cause.old_start_line, cause.old_end_line),
-                            (target_start, target_end),
-                            (inter_start, inter_end),
-                            &cause.new_string,
-                            &victim_hunk.old_string,
-                            &test_buf,
-                            Some(path),
-                            workspace_root,
-                        );
+    // 级联冲突识别：使用原始文件坐标系下统一探测出的区间，覆盖精确与所有模糊/愈合层。
+    let mut cascade_causes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for failed in failed_hunks.iter_mut() {
+        let victim_orig_idx = failed.json_index + 1;
+        let Some(victim_hunk) = raw_hunks
+            .iter()
+            .find(|h| h.original_index.saturating_sub(1) == failed.json_index)
+        else {
+            continue;
+        };
+        let Some(v_spans) = orig_spans.get(&failed.json_index) else {
+            continue;
+        };
+        if v_spans.is_empty() {
+            continue;
+        }
+        let hit = applied_records.iter().find_map(|app| {
+            let a_spans = orig_spans.get(&app.json_index)?;
+            for &a in a_spans {
+                for &b in v_spans {
+                    if spans_overlap(a, b) {
+                        return Some((app, a, b));
                     }
                 }
             }
+            None
+        });
+        if let Some((cause, a, b)) = hit {
+            let inter_start = a.0.max(b.0) + 1;
+            let inter_end = a.1.min(b.1);
+            cascade_causes.insert(cause.json_index);
+            failed.diagnostic = format_cascade_conflict_diagnostic(
+                cause.original_index,
+                victim_orig_idx,
+                (a.0 + 1, a.1),
+                (b.0 + 1, b.1),
+                (inter_start, inter_end),
+                &cause.new_string,
+                &victim_hunk.old_string,
+                &test_buf,
+                Some(path),
+                workspace_root,
+            );
         }
+    }
 
-        if failed_hunks.len() == 1 {
-            let (hunk_idx, e) = &failed_hunks[0];
-            let prior_success_count = hunks
-                .iter()
-                .position(|h| h.original_index == *hunk_idx)
-                .unwrap_or(0);
-            let prior_note = if prior_success_count > 0 {
-                format!(
-                    " (Note: previous {} hunk(s) applied cleanly in temporary buffer, but all changes were discarded)",
-                    prior_success_count
-                )
-            } else {
-                String::new()
-            };
+    failed_hunks.sort_by_key(|f| f.json_index);
+
+    if applied_json_indices.is_empty() {
+        if total_hunks == 1 {
             return Err(format!(
-                "edit: hunk {}/{} failed. The file was NOT modified.{prior_note} {e}",
-                hunk_idx,
-                hunks.len()
+                "edit: failed. The file was NOT modified. {}",
+                failed_hunks[0].diagnostic
             ));
-        } else {
-            let mut report = format!(
-                "edit: {} of {} hunks failed verification. The file was NOT modified.\n(All changes were safely discarded; no partial dirty writes occurred)\n\n\
-                 {}\
-                 📋 Hunk Verification Summary:\n",
-                failed_hunks.len(),
-                hunks.len(),
-                EDIT_DIFF_PROTOCOL_LEGEND
-            );
+        }
+        let failed_ids: Vec<usize> = failed_hunks.iter().map(|f| f.json_index).collect();
+        let mut report = format!(
+            "All hunks failed. The file was NOT modified.\nFailed: {}\n",
+            format_edit_index_list(&failed_ids)
+        );
+        if !preflight_skipped.is_empty() {
+            report.push_str(&format!(
+                "skipped hunks: {}\n",
+                preflight_skipped.join(", ")
+            ));
+        }
+        for (fail_num, failed) in failed_hunks.iter().enumerate() {
+            report.push_str(&format!(
+                "\n[Failure {}] edits[{}]:\n{}\n",
+                fail_num + 1,
+                failed.json_index,
+                failed.diagnostic.trim()
+            ));
+        }
+        return Err(report);
+    }
 
-            for (i, h) in hunks.iter().enumerate() {
-                let original_idx = if h.original_index > 0 {
-                    h.original_index
-                } else {
-                    i + 1
-                };
-                let json_idx = original_idx.saturating_sub(1);
-                if let Some((fail_num, _)) = failed_hunks
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (idx, _))| *idx == original_idx)
-                {
-                    if let Some(cause_id) = cascade_victims.get(&original_idx) {
-                        report.push_str(&format!(
-                            "  [✗] Hunk {}/{} (edits[{}]) : CASCADE BLOCKED by Hunk {} (see Failure {} below)\n",
-                            original_idx,
-                            hunks.len(),
-                            json_idx,
-                            cause_id,
-                            fail_num + 1
-                        ));
-                    } else {
-                        report.push_str(&format!(
-                            "  [✗] Hunk {}/{} (edits[{}]) : failed verification (see Failure {} below)\n",
-                            original_idx,
-                            hunks.len(),
-                            json_idx,
-                            fail_num + 1
-                        ));
-                    }
-                } else if cascade_causes.contains(&original_idx) {
-                    report.push_str(&format!(
-                        "  [✔] Hunk {}/{} (edits[{}]) : verified in memory (⚠️ CAUSE OF DOWNSTREAM CASCADE CONFLICTS)\n",
-                        original_idx,
-                        hunks.len(),
-                        json_idx
-                    ));
-                } else {
-                    report.push_str(&format!(
-                        "  [✔] Hunk {}/{} (edits[{}]) : verified cleanly in memory\n",
-                        original_idx,
-                        hunks.len(),
-                        json_idx
-                    ));
-                }
+    // Phase 2: propagate exclusions to a fixed point, then cleanly replay only
+    // the surviving subset from the original file content.
+    let mut blocked: std::collections::HashSet<usize> = failed_set.clone();
+    blocked.extend(cascade_causes.iter().copied());
+    blocked.extend(unlocated_succeeded.iter().copied());
+    loop {
+        let mut added = false;
+        let blocked_snapshot: Vec<usize> = blocked.iter().copied().collect();
+        for h in &raw_hunks {
+            let v = h.original_index.saturating_sub(1);
+            if blocked.contains(&v) || skipped_json_indices.contains(&v) {
+                continue;
             }
-
-            report.push_str(
-                "\n========================================================================",
-            );
-
-            for (fail_num, (hunk_idx, e)) in failed_hunks.iter().enumerate() {
-                // 已经在外层顶部统一渲染过协议说明，因此子错误块中如果包含重复说明则直接剔除，避免机械重复
-                let sanitized_e = e.trim().replace(EDIT_DIFF_PROTOCOL_LEGEND.trim(), "");
-                report.push_str(&format!(
-                    "\n--- [Failure {}] Hunk {}/{} (edits[{}]) ---\n{}\n",
-                    fail_num + 1,
-                    hunk_idx,
-                    hunks.len(),
-                    hunk_idx.saturating_sub(1),
-                    sanitized_e.trim()
-                ));
+            let Some(v_spans) = orig_spans.get(&v) else {
+                continue;
+            };
+            let overlaps_blocked = blocked_snapshot.iter().any(|u| {
+                orig_spans.get(u).is_some_and(|u_spans| {
+                    u_spans
+                        .iter()
+                        .any(|&a| v_spans.iter().any(|&b| spans_overlap(a, b)))
+                })
+            });
+            if overlaps_blocked {
+                blocked.insert(v);
+                added = true;
             }
-
-            report.push_str(
-                "\n========================================================================\n",
-            );
-            if !cascade_victims.is_empty() {
-                report.push_str("(Hint: cascading conflicts detected — merge overlapping sequential edits into ONE unified hunk instead of modifying overlapping lines sequentially)\n");
-            } else {
-                report.push_str("(Hint: fix only the failed hunks noted above; keep cleanly applied hunks intact; surrounding context lines without '-' or '+' are for reference only)\n");
-            }
-
-            return Err(report);
+        }
+        if !added {
+            break;
         }
     }
 
-    Ok(HunkApplyResult {
-        buf: test_buf,
-        total: preflight_total,
-        kinds: preflight_kinds,
-        auto_healed_old_strings: preflight_healed,
-        skipped: preflight_skipped,
-    })
+    let replay_result = loop {
+        if cancel.is_cancelled() {
+            return Err("edit: cancelled.".into());
+        }
+        let mut kept: Vec<EditHunk> = raw_hunks
+            .iter()
+            .filter(|h| {
+                let json_idx = h.original_index.saturating_sub(1);
+                !blocked.contains(&json_idx) && !skipped_json_indices.contains(&json_idx)
+            })
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            break None;
+        }
+        disambiguate_hunks_topologically(&content, &mut kept, cancel);
+        if kept.len() > 1 {
+            kept = sort_hunks_topologically(&content, &kept, cancel);
+        }
+
+        let mut clean_buf = content.clone();
+        let mut clean_total = 0usize;
+        let mut clean_kinds: Vec<&'static str> = Vec::new();
+        let mut clean_healed: Vec<String> = Vec::new();
+        let mut clean_applied_indices: Vec<usize> = Vec::new();
+        let mut newly_blocked: Vec<usize> = Vec::new();
+
+        for h in &kept {
+            if cancel.is_cancelled() {
+                return Err("edit: cancelled.".into());
+            }
+            let json_idx = h.original_index.saturating_sub(1);
+            match apply_hunk(
+                Some(path),
+                &clean_buf,
+                &h.old_string,
+                &h.new_string,
+                h.replace_all,
+                h.occurrence,
+                workspace_root,
+            ) {
+                Ok(matched) => {
+                    clean_buf = matched.updated;
+                    clean_total += matched.replacements;
+                    clean_kinds.push(matched.kind);
+                    clean_applied_indices.push(json_idx);
+                    if let Some(actual) = matched.actual_matched {
+                        clean_healed.push(actual);
+                    }
+                }
+                Err(_) => {
+                    if cancel.is_cancelled() {
+                        return Err("edit: cancelled.".into());
+                    }
+                    newly_blocked.push(json_idx);
+                }
+            }
+        }
+
+        if !newly_blocked.is_empty() {
+            for idx in newly_blocked {
+                blocked.insert(idx);
+            }
+            continue;
+        }
+        if clean_applied_indices.is_empty() || clean_buf == content {
+            break None;
+        }
+        clean_applied_indices.sort_unstable();
+        let mut excluded_indices: Vec<usize> = blocked
+            .iter()
+            .copied()
+            .filter(|idx| !failed_set.contains(idx))
+            .collect();
+        excluded_indices.sort_unstable();
+        break Some(HunkApplyResult {
+            buf: clean_buf,
+            total: clean_total,
+            kinds: clean_kinds,
+            auto_healed_old_strings: clean_healed,
+            skipped: preflight_skipped.clone(),
+            applied_indices: clean_applied_indices,
+            failed_hunks: std::mem::take(&mut failed_hunks),
+            excluded_indices,
+            total_hunks,
+        });
+    };
+
+    if let Some(res) = replay_result {
+        return Ok(res);
+    }
+
+    let mut excluded_indices: Vec<usize> = blocked
+        .iter()
+        .copied()
+        .filter(|idx| !failed_set.contains(idx))
+        .collect();
+    excluded_indices.sort_unstable();
+    let failed_ids: Vec<usize> = failed_hunks.iter().map(|f| f.json_index).collect();
+    let headline = if excluded_indices.is_empty() {
+        "All hunks failed. The file was NOT modified.\n"
+    } else {
+        "All hunks failed or were excluded due to conflicts. The file was NOT modified.\n"
+    };
+    let mut report = String::from(headline);
+    report.push_str(&format!(
+        "Failed: {}\n",
+        format_edit_index_list(&failed_ids)
+    ));
+    if !excluded_indices.is_empty() {
+        report.push_str(&format!(
+            "Excluded (overlaps/depends on failed): {}\n",
+            format_edit_index_list(&excluded_indices)
+        ));
+    }
+    if !preflight_skipped.is_empty() {
+        report.push_str(&format!(
+            "skipped hunks: {}\n",
+            preflight_skipped.join(", ")
+        ));
+    }
+    for (fail_num, failed) in failed_hunks.iter().enumerate() {
+        report.push_str(&format!(
+            "\n[Failure {}] edits[{}]:\n{}\n",
+            fail_num + 1,
+            failed.json_index,
+            failed.diagnostic.trim()
+        ));
+    }
+    Err(report)
 }
 
 fn deserialize_lenient_string<'de, D>(d: D) -> Result<String, D::Error>
@@ -861,6 +1205,15 @@ fn parse_edits_string(s: &str) -> Result<Vec<EditHunk>, String> {
     }
 }
 
+struct HunkMatchOutput {
+    updated: String,
+    replacements: usize,
+    kind: &'static str,
+    actual_matched: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    matched_spans: Vec<(usize, usize)>,
+}
+
 fn apply_hunk(
     path: Option<&std::path::Path>,
     content: &str,
@@ -869,7 +1222,7 @@ fn apply_hunk(
     replace_all: bool,
     occurrence: u32,
     workspace_root: &std::path::Path,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
+) -> Result<HunkMatchOutput, String> {
     // User-facing path: heal, then diagnose at most once on the current file.
     apply_hunk_with(
         path,
@@ -883,27 +1236,6 @@ fn apply_hunk(
     )
 }
 
-/// History-rebase probing path. Runs the same healing cascade as [`apply_hunk`]
-/// but NEVER builds a closest-match diagnostic. Diagnosing on every historical
-/// snapshot is what turned a missed 200-line hunk into a multi-minute hang.
-pub(crate) fn apply_hunk_direct(
-    content: &str,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
-    apply_hunk_with(
-        None,
-        content,
-        old_string,
-        new_string,
-        replace_all,
-        0,
-        false,
-        std::path::Path::new(""),
-    )
-}
-
 fn apply_hunk_with(
     path: Option<&std::path::Path>,
     content: &str,
@@ -913,7 +1245,7 @@ fn apply_hunk_with(
     occurrence: u32,
     diagnose: bool,
     workspace_root: &std::path::Path,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
+) -> Result<HunkMatchOutput, String> {
     if !old_string.is_empty() {
         return apply_text_hunk(
             path,
@@ -1273,7 +1605,7 @@ fn apply_text_hunk(
     occurrence: u32,
     diagnose: bool,
     workspace_root: &std::path::Path,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
+) -> Result<HunkMatchOutput, String> {
     if old_string == new_string {
         return Err("old_string and new_string are identical — nothing to change.".into());
     }
@@ -1308,69 +1640,102 @@ fn apply_text_hunk(
                 false,
                 workspace_root,
             ) {
-                let actual = res.3.unwrap_or(clean_old);
-                return Ok((res.0, res.1, "stripped-arrow prefix match", Some(actual)));
+                let actual = res.actual_matched.unwrap_or(clean_old);
+                return Ok(HunkMatchOutput {
+                    updated: res.updated,
+                    replacements: res.replacements,
+                    kind: "stripped-arrow prefix match",
+                    actual_matched: Some(actual),
+                    matched_spans: res.matched_spans,
+                });
             }
         }
         // One normalized view shared by every healer. Building this per matcher
         // used to re-tokenize the whole file 5× on every miss (and × history depth
         // on rebase probing).
         let file = NormalizedFile::new(content);
-        if let Some((fuzzy_result, fuzzy_count, actual)) =
+        if let Some((fuzzy_result, fuzzy_count, actual, matched_spans)) =
             try_fuzzy_replace(&file, old_string, new_string, replace_all)
         {
             if fuzzy_result != content {
-                return Ok((
-                    fuzzy_result,
-                    fuzzy_count,
-                    "line-trimmed whitespace match",
-                    Some(actual),
-                ));
+                return Ok(HunkMatchOutput {
+                    updated: fuzzy_result,
+                    replacements: fuzzy_count,
+                    kind: "line-trimmed whitespace match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((token_result, token_count, actual)) =
+        if let Some((token_result, token_count, actual, matched_spans)) =
             try_token_normalized_replace(&file, old_string, new_string, replace_all)
         {
             if token_result != content {
-                return Ok((
-                    token_result,
-                    token_count,
-                    "token-normalized match",
-                    Some(actual),
-                ));
+                return Ok(HunkMatchOutput {
+                    updated: token_result,
+                    replacements: token_count,
+                    kind: "token-normalized match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((comment_result, comment_count, actual)) =
+        if let Some((comment_result, comment_count, actual, matched_spans)) =
             try_comment_style_replace(&file, old_string, new_string, replace_all)
         {
             if comment_result != content {
-                return Ok((
-                    comment_result,
-                    comment_count,
-                    "comment-style match",
-                    Some(actual),
-                ));
+                return Ok(HunkMatchOutput {
+                    updated: comment_result,
+                    replacements: comment_count,
+                    kind: "comment-style match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((anchor_result, _, actual)) =
+        if let Some((anchor_result, _, actual, matched_spans)) =
             try_block_anchor_replace(&file, old_string, new_string)
         {
             if anchor_result != content {
-                return Ok((anchor_result, 1, "anchored block match", Some(actual)));
+                return Ok(HunkMatchOutput {
+                    updated: anchor_result,
+                    replacements: 1,
+                    kind: "anchored block match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((bound_result, _, actual)) =
+        if let Some((bound_result, _, actual, matched_spans)) =
             try_trimmed_boundary_replace(&file, old_string, new_string)
         {
             if bound_result != content {
-                return Ok((bound_result, 1, "trimmed boundary match", Some(actual)));
+                return Ok(HunkMatchOutput {
+                    updated: bound_result,
+                    replacements: 1,
+                    kind: "trimmed boundary match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
         if diagnose {
-            let hint =
-                find_closest_match_snippet_with_root(path, &file, old_string, workspace_root)
-                    .unwrap_or_default();
-            return Err(format!("old_string not found in file.\n{hint}"));
+            let target_display = path
+                .map(crate::pathnorm::to_display)
+                .unwrap_or_else(|| "target file".to_string());
+            let hint = find_closest_match_snippet_with_root(
+                path,
+                &file,
+                content,
+                old_string,
+                new_string,
+                workspace_root,
+            );
+            return Err(match hint {
+                Some(h) if h.starts_with("Warning: old_string was NOT found in") => h,
+                Some(h) => format!("Could not find old_string in {target_display}.\n\n{h}"),
+                None => format!("Could not find old_string in {target_display}."),
+            });
         }
         return Err("old_string not found in file.".into());
     }
@@ -1382,32 +1747,51 @@ fn apply_text_hunk(
                     format_match_sites(content, &old_match)
                 ));
             }
+            let line_starts = compute_line_starts(content);
+            let line_count = content.lines().count();
+            let all_spans = find_literal_match_spans(content, &line_starts, line_count, &old_match);
+            let matched_spans = all_spans
+                .get(occurrence as usize - 1)
+                .copied()
+                .into_iter()
+                .collect();
             let updated = replace_nth(content, &old_match, &new_match, occurrence as usize);
-            return Ok((updated, 1, "exact-occurrence", None));
+            return Ok(HunkMatchOutput {
+                updated,
+                replacements: 1,
+                kind: "exact-occurrence",
+                actual_matched: None,
+                matched_spans,
+            });
         }
-        return Err(format!(
-            "old_string appears {count} times — it must be unique. Add surrounding context, set replace_all=true, or set occurrence to a 1-based index (1 to {count}).\n\n\
-            👉 Resolution options (choose ONE):\n  \
-            1. Add surrounding context lines to your old_string to make it unique (see surrounding lines below);\n  \
-            2. Set \"occurrence\": 1 to {count} in this edit hunk to target a specific occurrence;\n  \
-            3. Set \"replace_all\": true in this edit hunk to replace all {count} occurrences at once.\n\n\
-            {}\n\
-            (Hint: to make your old_string unique, include distinct lines above or below your target)",
-            format_match_sites(content, &old_match)
-        ));
+        return Err(format_match_sites(content, &old_match));
     }
     if old_match == new_match {
         return Err(
             "old_string and new_string are identical after line-ending normalization.".into(),
         );
     }
+    let line_starts = compute_line_starts(content);
+    let line_count = content.lines().count();
+    let all_spans = find_literal_match_spans(content, &line_starts, line_count, &old_match);
+    let matched_spans = if replace_all {
+        all_spans
+    } else {
+        all_spans.into_iter().take(1).collect()
+    };
     let updated = if replace_all {
         content.replace(&old_match, &new_match)
     } else {
         content.replacen(&old_match, &new_match, 1)
     };
     let replaced = if replace_all { count } else { 1 };
-    Ok((updated, replaced, "exact", None))
+    Ok(HunkMatchOutput {
+        updated,
+        replacements: replaced,
+        kind: "exact",
+        actual_matched: None,
+        matched_spans,
+    })
 }
 
 fn replace_nth(content: &str, old: &str, new: &str, n: usize) -> String {
@@ -1428,41 +1812,86 @@ fn replace_nth(content: &str, old: &str, new: &str, n: usize) -> String {
     content.to_string()
 }
 
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn format_match_sites(content: &str, needle: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut out = String::from("Matches:\n```````diff");
+    const MAX_SHOWN_MATCHES: usize = 5;
+    const ANCHOR_MAX_CHARS: usize = 100;
+
+    let mut match_lines = Vec::new();
     let mut from = 0usize;
-    let mut idx = 0usize;
-    const MATCH_CONTEXT_RADIUS: usize = 6;
     while let Some(rel) = content[from..].find(needle) {
-        idx += 1;
         let at = from + rel;
         let line_no = content[..at].bytes().filter(|&b| b == b'\n').count() + 1;
-        let span = needle.lines().count().max(1);
-        let start = line_no
-            .saturating_sub(1)
-            .saturating_sub(MATCH_CONTEXT_RADIUS);
-        let end = (line_no - 1 + span + MATCH_CONTEXT_RADIUS).min(lines.len());
-        out.push_str(&format!("\n\n--- [{idx}] line {line_no} ---"));
-        for (i, line) in lines[start..end].iter().enumerate() {
-            let n = start + i + 1;
-            let mark = if n >= line_no && n < line_no + span {
-                ">>>"
-            } else {
-                "   "
-            };
-            out.push_str(&format!("\n  {mark} {n:>4}| {line}"));
-        }
+        match_lines.push(line_no);
         from = at + needle.len().max(1);
-        if idx >= 8 {
-            let rest = content[from..].matches(needle).count();
-            if rest > 0 {
-                out.push_str(&format!("\n  ... and {rest} more"));
+    }
+    let count = match_lines.len();
+    let shown = &match_lines[..count.min(MAX_SHOWN_MATCHES)];
+    let mut line_list = shown
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if count > MAX_SHOWN_MATCHES {
+        line_list.push_str(&format!(", ... and {} more", count - MAX_SHOWN_MATCHES));
+    }
+
+    let mut out = format!(
+        "old_string appears {count} times at lines {line_list}.\n\
+         Add surrounding context, set occurrence=1..{count}, or replace_all=true."
+    );
+
+    if shown.len() >= 2 {
+        let lines: Vec<&str> = content.lines().collect();
+        let needle_span = needle.lines().count().max(1);
+        let candidate_offsets = [-1isize, -2, -3, needle_span as isize];
+        let mut chosen_anchors: Option<Vec<Option<(usize, &str)>>> = None;
+
+        for delta in candidate_offsets {
+            let anchors: Vec<Option<(usize, &str)>> = shown
+                .iter()
+                .map(|&line_no| {
+                    let target = line_no as isize - 1 + delta;
+                    if target < 0 || target as usize >= lines.len() {
+                        return None;
+                    }
+                    let u = target as usize;
+                    let text = lines[u].trim();
+                    (!text.is_empty()).then_some((u + 1, text))
+                })
+                .collect();
+            let distinct: std::collections::HashSet<&str> =
+                anchors.iter().filter_map(|a| a.map(|(_, t)| t)).collect();
+            if distinct.len() >= 2 {
+                chosen_anchors = Some(anchors);
+                break;
             }
-            break;
+        }
+
+        if let Some(anchors) = chosen_anchors {
+            for (i, (&line_no, anchor)) in shown.iter().zip(anchors.iter()).enumerate() {
+                if let Some((a_no, a_text)) = anchor {
+                    out.push_str(&format!(
+                        "\n- [{}] line {line_no} (near {a_no}: {})",
+                        i + 1,
+                        truncate_single_line(a_text, ANCHOR_MAX_CHARS)
+                    ));
+                } else {
+                    out.push_str(&format!("\n- [{}] line {line_no}", i + 1));
+                }
+            }
         }
     }
-    out.push_str("\n```````");
+
     out
 }
 
@@ -1591,7 +2020,7 @@ fn splice_normalized_windows(
     matches: &[(usize, usize)],
     replace_all: bool,
     new_string: &str,
-) -> (String, usize, String) {
+) -> (String, usize, String, Vec<(usize, usize)>) {
     let to_replace = if replace_all { matches } else { &matches[..1] };
     let actual = file.lines[to_replace[0].0..to_replace[0].1].join("\n");
     let new_lines: Vec<&str> = new_string.lines().collect();
@@ -1601,7 +2030,12 @@ fn splice_normalized_windows(
         result_lines.splice(start..end, replacement);
     }
     let count = if replace_all { matches.len() } else { 1 };
-    (join_normalized(file, result_lines), count, actual)
+    (
+        join_normalized(file, result_lines),
+        count,
+        actual,
+        to_replace.to_vec(),
+    )
 }
 
 fn find_exact_windows(hay: &[&str], needle: &[&str]) -> Vec<(usize, usize)> {
@@ -1633,12 +2067,7 @@ fn find_exact_windows(hay: &[&str], needle: &[&str]) -> Vec<(usize, usize)> {
 /// Returns `None` (caller falls back to the normal "not found" error) when: the old
 /// string is empty, its trimmed content totals < 10 chars (too short to match safely),
 /// no window matches, or `!replace_all` but more than one window matches (ambiguous).
-fn try_fuzzy_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Option<(String, usize, String)> {
+fn find_fuzzy_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let old_normalized: Vec<&str> = old_string.lines().map(|l| l.trim()).collect();
     let old_trimmed_core: Vec<&str> = {
         let start = old_normalized
@@ -1657,18 +2086,28 @@ fn try_fuzzy_replace(
         }
     };
     if old_trimmed_core.is_empty() || old_trimmed_core.iter().all(|l| l.is_empty()) {
-        return None;
+        return Vec::new();
     }
 
     let total_non_ws: usize = old_trimmed_core.iter().map(|l| l.len()).sum();
     if total_non_ws < 4 {
-        return None;
+        return Vec::new();
     }
 
     let mut matches = find_exact_windows(&file.trimmed, &old_normalized);
     if matches.is_empty() && old_trimmed_core.len() != old_normalized.len() {
         matches = find_exact_windows(&file.trimmed, &old_trimmed_core);
     }
+    matches
+}
+
+fn try_fuzzy_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_fuzzy_spans(file, old_string);
     if matches.is_empty() {
         return None;
     }
@@ -1698,11 +2137,7 @@ fn try_fuzzy_replace(
 /// a plain "≥ half" rule would degenerate to "anchors only" for n ≤ 4); and the anchored
 /// window must be UNIQUE (no `replace_all` at this tier — guessing which of several to
 /// rewrite is unsafe). Returns `None` on any miss so the caller falls back to not-found.
-fn try_block_anchor_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-) -> Option<(String, usize, String)> {
+fn find_block_anchor_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let raw_old_lines: Vec<&str> = old_string.lines().collect();
     let start_pos = raw_old_lines
         .iter()
@@ -1721,21 +2156,20 @@ fn try_block_anchor_replace(
 
     let n = old_lines.len();
     if n < 3 {
-        return None;
+        return Vec::new();
     }
     let old_tokens: Vec<String> = old_lines.iter().map(|l| clean_token_normalize(l)).collect();
     let first_norm = &old_tokens[0];
     let last_norm = &old_tokens[n - 1];
     if first_norm.chars().count() < 2 || last_norm.chars().count() < 2 {
-        return None;
+        return Vec::new();
     }
     if n > file.tokens.len() {
-        return None;
+        return Vec::new();
     }
 
     // First+last gates. A common pair (`</div>` … `}`) on a 3k-line React file
     // would otherwise score hundreds of 200-line windows with per-line Levenshtein.
-    // Unique-match is required anyway, so a flood of candidates cannot succeed.
     const MAX_ANCHOR_CANDIDATES: usize = 48;
     let mut candidates = Vec::new();
     let last = file.tokens.len() - n;
@@ -1743,12 +2177,12 @@ fn try_block_anchor_replace(
         if file.tokens[i] == *first_norm && file.tokens[i + n - 1] == *last_norm {
             candidates.push(i);
             if candidates.len() > MAX_ANCHOR_CANDIDATES {
-                return None;
+                return Vec::new();
             }
         }
     }
     if candidates.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let threshold = if n <= 4 {
@@ -1756,7 +2190,7 @@ fn try_block_anchor_replace(
     } else {
         (n as f32 * 0.65).ceil() as usize
     };
-    let mut matches: Vec<usize> = Vec::new();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
     for i in candidates {
         let matched = (0..n)
             .filter(|&k| {
@@ -1773,23 +2207,22 @@ fn try_block_anchor_replace(
             })
             .count();
         if matched >= threshold {
-            matches.push(i);
-            if matches.len() > 1 {
-                return None;
-            }
+            matches.push((i, i + n));
         }
     }
+    matches
+}
+
+fn try_block_anchor_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_block_anchor_spans(file, old_string);
     if matches.len() != 1 {
         return None;
     }
-
-    let start = matches[0];
-    Some(splice_normalized_windows(
-        file,
-        &[(start, start + n)],
-        false,
-        new_string,
-    ))
+    Some(splice_normalized_windows(file, &matches, false, new_string))
 }
 
 /// Filter invisible Unicode characters, normalize smart quotes/punctuation, and collapse whitespace.
@@ -1829,31 +2262,24 @@ fn clean_token_normalize(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Token & inline-whitespace normalized fallback: matches line-by-line after collapsing internal spaces,
-/// stripping zero-width characters, and normalizing unicode quotes/punctuation.
-fn try_token_normalized_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Option<(String, usize, String)> {
+fn find_token_normalized_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let old_normalized: Vec<String> = old_string
         .lines()
         .map(clean_token_normalize)
         .filter(|l| !l.is_empty())
         .collect();
     if old_normalized.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let total_chars: usize = old_normalized.iter().map(|l| l.len()).sum();
     if total_chars < 4 {
-        return None;
+        return Vec::new();
     }
 
     let n = old_normalized.len();
     if n > file.tokens.len() {
-        return None;
+        return Vec::new();
     }
 
     let mut matches: Vec<(usize, usize)> = Vec::new();
@@ -1866,7 +2292,18 @@ fn try_token_normalized_replace(
             i += 1;
         }
     }
+    matches
+}
 
+/// Token & inline-whitespace normalized fallback: matches line-by-line after collapsing internal spaces,
+/// stripping zero-width characters, and normalizing unicode quotes/punctuation.
+fn try_token_normalized_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_token_normalized_spans(file, old_string);
     if matches.is_empty() {
         return None;
     }
@@ -1881,19 +2318,70 @@ fn try_token_normalized_replace(
     ))
 }
 
+/// Only allow trimming boundary context lines that carry substantive tokens.
+/// Structural delimiters (`],`, `}`, `},`, `);`, etc.) must never be dropped,
+/// otherwise a missing closing bracket silently passes and corrupts syntax.
+fn is_trimmable_boundary_line(line: &str) -> bool {
+    let norm = clean_token_normalize(line);
+    is_distinct_line(&norm)
+}
+
+fn find_trimmed_boundary_spans(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+) -> Vec<(usize, usize)> {
+    let old_lines: Vec<&str> = old_string.lines().collect();
+    let new_lines: Vec<&str> = new_string.lines().collect();
+    if old_lines.len() < 3 || new_lines.len() < 3 {
+        return Vec::new();
+    }
+    if is_trimmable_boundary_line(old_lines[0])
+        && clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0])
+    {
+        let sub_old = old_lines[1..].join("\n");
+        let spans = find_fuzzy_spans(file, &sub_old);
+        if !spans.is_empty() {
+            return spans;
+        }
+        let spans = find_token_normalized_spans(file, &sub_old);
+        if !spans.is_empty() {
+            return spans;
+        }
+    }
+    if let (Some(last_o), Some(last_n)) = (old_lines.last(), new_lines.last()) {
+        if is_trimmable_boundary_line(last_o)
+            && clean_token_normalize(last_o) == clean_token_normalize(last_n)
+        {
+            let sub_old = old_lines[..old_lines.len() - 1].join("\n");
+            let spans = find_fuzzy_spans(file, &sub_old);
+            if !spans.is_empty() {
+                return spans;
+            }
+            let spans = find_token_normalized_spans(file, &sub_old);
+            if !spans.is_empty() {
+                return spans;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Boundary trimmed context match: when LLM emitted extra leading or trailing context lines.
 fn try_trimmed_boundary_replace(
     file: &NormalizedFile<'_>,
     old_string: &str,
     new_string: &str,
-) -> Option<(String, usize, String)> {
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
     let old_lines: Vec<&str> = old_string.lines().collect();
     let new_lines: Vec<&str> = new_string.lines().collect();
     if old_lines.len() < 3 || new_lines.len() < 3 {
         return None;
     }
     // Case 1: Drop first line from old_string and new_string if they match
-    if clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0]) {
+    if is_trimmable_boundary_line(old_lines[0])
+        && clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0])
+    {
         let sub_old = old_lines[1..].join("\n");
         let sub_new = new_lines[1..].join("\n");
         if let Some(res) = try_fuzzy_replace(file, &sub_old, &sub_new, false) {
@@ -1905,7 +2393,9 @@ fn try_trimmed_boundary_replace(
     }
     // Case 2: Drop last line from old_string and new_string if they match
     if let (Some(last_o), Some(last_n)) = (old_lines.last(), new_lines.last()) {
-        if clean_token_normalize(last_o) == clean_token_normalize(last_n) {
+        if is_trimmable_boundary_line(last_o)
+            && clean_token_normalize(last_o) == clean_token_normalize(last_n)
+        {
             let sub_old = old_lines[..old_lines.len() - 1].join("\n");
             let sub_new = new_lines[..new_lines.len() - 1].join("\n");
             if let Some(res) = try_fuzzy_replace(file, &sub_old, &sub_new, false) {
@@ -2042,28 +2532,20 @@ fn collapse_comment_style_spans(lines: &[&str]) -> Vec<(String, usize, usize)> {
     out
 }
 
-/// Match `old_string` after collapsing javadoc wrapping. Does **not** drop
-/// annotations or unrelated identifiers — a model that tried to replace
-/// `createTime` with a different field must still fail.
-fn try_comment_style_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Option<(String, usize, String)> {
+fn find_comment_style_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let old_lines: Vec<&str> = old_string.lines().collect();
     let old_collapsed = collapse_comment_style_lines(&old_lines);
     if old_collapsed.len() < 2 {
-        return None;
+        return Vec::new();
     }
     let total: usize = old_collapsed.iter().map(|s| s.len()).sum();
     if total < 8 {
-        return None;
+        return Vec::new();
     }
 
     let content_spans = collapse_comment_style_spans(&file.lines);
     if content_spans.len() < old_collapsed.len() {
-        return None;
+        return Vec::new();
     }
 
     let n = old_collapsed.len();
@@ -2083,6 +2565,19 @@ fn try_comment_style_replace(
             i += 1;
         }
     }
+    matches
+}
+
+/// Match `old_string` after collapsing javadoc wrapping. Does **not** drop
+/// annotations or unrelated identifiers — a model that tried to replace
+/// `createTime` with a different field must still fail.
+fn try_comment_style_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_comment_style_spans(file, old_string);
     if matches.is_empty() || (!replace_all && matches.len() > 1) {
         return None;
     }
@@ -2094,154 +2589,494 @@ fn try_comment_style_replace(
     ))
 }
 
-const MISMATCH_GREP_HINT: &str = "[Content Mismatch]: Target old_string could not be located in the file. Please use grep to locate the target symbol or read a narrow window with `read`.";
+const HINT_MAX_LINES: usize = 5;
+const HINT_LINE_LEN: usize = 200;
 
-/// Line-level similarity with a hard cap so a minified / data-URL line cannot
-/// run character Levenshtein on tens of thousands of chars.
-fn line_similarity(a: &str, b: &str) -> f32 {
-    if a == b {
-        return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    if a.len() > 256 || b.len() > 256 {
-        return 0.0;
-    }
-    strsim::normalized_levenshtein(a, b) as f32
+struct MismatchDiagnostic {
+    center_line: usize,
+    caret: Option<(usize, usize)>,
+    line_span: (usize, usize),
 }
 
-/// Rolling multiset intersection of `old_tokens` against every window of
-/// `window_lines` file tokens. O(file lines) — no character DP.
-fn best_window_by_token_bag(
-    file: &NormalizedFile<'_>,
-    old_tokens: &[String],
-    window_lines: usize,
-) -> (usize, usize, f32) {
-    use std::collections::HashMap;
-    let m = file.tokens.len();
-    if m == 0 || old_tokens.is_empty() {
-        return (0, 0, 0.0);
+fn normalize_for_match(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn has_unicode_confusable(value: &str) -> bool {
+    value.chars().any(|c| {
+        matches!(
+            c,
+            '\u{2018}'
+                | '\u{2019}'
+                | '\u{201A}'
+                | '\u{201B}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{201E}'
+                | '\u{201F}'
+                | '\u{2010}'
+                | '\u{2011}'
+                | '\u{2012}'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{2015}'
+                | '\u{2212}'
+                | '\u{00A0}'
+                | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+        )
+    })
+}
+
+fn miss_line_key(line: &str) -> String {
+    normalize_for_match(line)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_distinct_line(line: &str) -> bool {
+    line.chars().any(|c| c.is_alphanumeric())
+}
+
+fn truncate_hint_line(line: &str) -> String {
+    truncate_single_line(line, HINT_LINE_LEN)
+}
+
+/// Compute a `(start_char_col, caret_len)` span inside `file_line` highlighting
+/// where `file_line` diverges from `old_line`. Returns `None` when lines are
+/// unrelated or the differing span spans nearly the entire line.
+fn compute_line_diff_caret(file_line: &str, old_line: &str) -> Option<(usize, usize)> {
+    let f = file_line.strip_suffix('\r').unwrap_or(file_line);
+    let o = old_line.strip_suffix('\r').unwrap_or(old_line);
+    let f_lead = f.chars().take_while(|c| c.is_whitespace()).count();
+    let o_lead = o.chars().take_while(|c| c.is_whitespace()).count();
+    let f_body: Vec<char> = f.trim().chars().collect();
+    let o_body: Vec<char> = o.trim().chars().collect();
+
+    if f_body == o_body {
+        if f_lead != o_lead {
+            return Some((0, f_lead.clamp(1, 24)));
+        }
+        return None;
     }
-    let w = window_lines.max(1).min(m);
-    let need = old_tokens.len() as f32;
 
-    let mut old_freq: HashMap<&str, i32> = HashMap::new();
-    for t in old_tokens {
-        *old_freq.entry(t.as_str()).or_insert(0) += 1;
+    let mut prefix = 0usize;
+    while prefix < f_body.len() && prefix < o_body.len() && f_body[prefix] == o_body[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < f_body.len().saturating_sub(prefix)
+        && suffix < o_body.len().saturating_sub(prefix)
+        && f_body[f_body.len() - 1 - suffix] == o_body[o_body.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    if prefix == 0 && suffix == 0 {
+        return None;
     }
 
-    let mut win_freq: HashMap<&str, i32> = HashMap::new();
-    let mut hits: i32 = 0;
-    for tok in file.tokens.iter().take(w) {
-        let t = tok.as_str();
-        if t.is_empty() {
-            continue;
-        }
-        let c = win_freq.entry(t).or_insert(0);
-        *c += 1;
-        if *c <= old_freq.get(t).copied().unwrap_or(0) {
-            hits += 1;
-        }
+    let diff_start = prefix;
+    let mut diff_end = f_body.len().saturating_sub(suffix);
+    while diff_end > diff_start && f_body[diff_end - 1].is_whitespace() {
+        diff_end -= 1;
     }
-    let boundary_score = |start_idx: usize| -> i32 {
-        let mut b = 0;
-        if let Some(first) = old_tokens.first() {
-            if file.tokens.get(start_idx).map(|s| s.as_str()) == Some(first.as_str()) {
-                b += 2;
-            }
-        }
-        if let Some(last) = old_tokens.last() {
-            if file.tokens.get(start_idx + w - 1).map(|s| s.as_str()) == Some(last.as_str()) {
-                b += 1;
-            }
-        }
-        b
-    };
+    let diff_len = diff_end.saturating_sub(diff_start);
+    if diff_len > 0 && f_body.len() > 6 && diff_len * 5 > f_body.len() * 4 {
+        return None;
+    }
 
-    let mut best_hits = hits;
-    let mut best_i = 0usize;
-    let mut best_boundary = boundary_score(0);
+    let start_col = f_lead + diff_start;
+    if start_col >= HINT_LINE_LEN {
+        return None;
+    }
+    Some((start_col, diff_len.clamp(1, 24)))
+}
 
-    for start in 1..=m.saturating_sub(w) {
-        let drop = file.tokens[start - 1].as_str();
-        if !drop.is_empty() {
-            if let Some(c) = win_freq.get_mut(drop) {
-                if *c <= old_freq.get(drop).copied().unwrap_or(0) {
-                    hits -= 1;
+fn format_mismatch_window(lines: &[&str], diag: &MismatchDiagnostic) -> (String, usize, usize) {
+    if lines.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    let half = HINT_MAX_LINES / 2;
+    let mut from = diag.center_line.saturating_sub(half);
+    let to = (from + HINT_MAX_LINES).min(lines.len());
+    from = to.saturating_sub(HINT_MAX_LINES);
+
+    let mut out = Vec::with_capacity((to - from) + 1);
+    for (idx, line) in lines.iter().enumerate().take(to).skip(from) {
+        let prefix = format!("{}: ", idx + 1);
+        let display = truncate_hint_line(line);
+        out.push(format!("{prefix}{display}"));
+        if idx == diag.center_line {
+            if let Some((start_col, caret_len)) = diag.caret {
+                let mut marker = " ".repeat(prefix.len());
+                for ch in display.chars().take(start_col) {
+                    marker.push(if ch == '\t' { '\t' } else { ' ' });
                 }
-                *c -= 1;
+                marker.push_str(&"^".repeat(caret_len));
+                out.push(marker);
             }
-        }
-        let add = file.tokens[start + w - 1].as_str();
-        if !add.is_empty() {
-            let c = win_freq.entry(add).or_insert(0);
-            *c += 1;
-            if *c <= old_freq.get(add).copied().unwrap_or(0) {
-                hits += 1;
-            }
-        }
-        let cur_b = boundary_score(start);
-        if hits > best_hits || (hits == best_hits && cur_b > best_boundary) {
-            best_hits = hits;
-            best_i = start;
-            best_boundary = cur_b;
         }
     }
-
-    let end = (best_i + w).min(m);
-    let score = if need > 0.0 {
-        best_hits.max(0) as f32 / need
-    } else {
-        0.0
-    };
-    (best_i, end, score)
+    (out.join("\n"), from, to)
 }
 
-/// Tiny-hunk fallback: mean per-line similarity. n is capped by the caller (≤ 8).
-fn best_window_by_line_similarity(
-    file: &NormalizedFile<'_>,
-    old_tokens: &[String],
-) -> (usize, usize, f32) {
-    let n = old_tokens.len().max(1);
-    let m = file.tokens.len();
-    if m == 0 {
-        return (0, 0, 0.0);
+/// 当精确偏移投票未过半（例如相邻行顺序写反）时，寻找覆盖至少一半（且不少于 2 条）
+/// 搜索行的唯一最紧凑局部区间；若存在多个并列最优窗口则返回 `None`，绝不猜测。
+fn find_tight_reordered_span(
+    positions: &HashMap<String, Vec<usize>>,
+    distinct_search_keys: &[&str],
+    search_len: usize,
+    file_len: usize,
+) -> Option<(usize, usize)> {
+    let wanted = distinct_search_keys.len();
+    if wanted < 2 || file_len == 0 {
+        return None;
     }
-    let mut best = 0.0f32;
-    let mut best_i = 0usize;
-    for i in 0..m {
-        let end = (i + n).min(m);
-        let span = end - i;
-        if span == 0 {
+    let max_span = search_len.saturating_add(2).max(4);
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (k_idx, key) in distinct_search_keys.iter().enumerate() {
+        if let Some(list) = positions.get(*key) {
+            if list.len() > 64 {
+                continue;
+            }
+            for &pos in list {
+                hits.push((pos, k_idx));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_unstable_by_key(|&(pos, _)| pos);
+
+    let mut counts = vec![0usize; wanted];
+    let mut covered = 0usize;
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize, usize)> = None; // (covered, span, start)
+    let mut tied = false;
+    for right in 0..hits.len() {
+        let (r_pos, r_key) = hits[right];
+        if counts[r_key] == 0 {
+            covered += 1;
+        }
+        counts[r_key] += 1;
+        while left <= right && r_pos.saturating_sub(hits[left].0) + 1 > max_span {
+            let (_, l_key) = hits[left];
+            counts[l_key] -= 1;
+            if counts[l_key] == 0 {
+                covered -= 1;
+            }
+            left += 1;
+        }
+        // Trim redundant earlier duplicates so later repeated blocks achieve
+        // their true minimal span and properly tie with earlier blocks.
+        while left < right && counts[hits[left].1] > 1 {
+            counts[hits[left].1] -= 1;
+            left += 1;
+        }
+        if covered >= 2 && covered * 2 >= wanted {
+            let start = hits[left].0;
+            let end = r_pos + 1;
+            let span = end - start;
+            match best {
+                None => {
+                    best = Some((covered, span, start));
+                    tied = false;
+                }
+                Some((b_cov, b_span, b_start)) => {
+                    if covered > b_cov || (covered == b_cov && span < b_span) {
+                        best = Some((covered, span, start));
+                        tied = false;
+                    } else if covered == b_cov && span == b_span && start != b_start {
+                        tied = true;
+                    }
+                }
+            }
+        }
+    }
+    if tied {
+        return None;
+    }
+    best.map(|(_, span, start)| (start, (start + span).min(file_len)))
+}
+
+fn line_length_ratio_ok(a: usize, b: usize) -> bool {
+    let min_l = a.min(b);
+    let max_l = a.max(b);
+    max_l > 0 && min_l * 2 >= max_l
+}
+
+fn first_mismatch_in_aligned(
+    file_lines: &[&str],
+    search: &[&str],
+    search_keys: &[String],
+    start: isize,
+) -> Option<MismatchDiagnostic> {
+    if file_lines.is_empty() || search.is_empty() {
+        return None;
+    }
+    let mut first_key_diff: Option<(usize, usize)> = None;
+    let mut first_raw_diff: Option<(usize, usize)> = None;
+    for offset in 0..search.len() {
+        let fi = start + offset as isize;
+        if fi < 0 || fi as usize >= file_lines.len() {
             continue;
         }
-        let mut sum = 0.0f32;
-        for k in 0..span {
-            let a = old_tokens.get(k).map(|s| s.as_str()).unwrap_or("");
-            let b = file.tokens[i + k].as_str();
-            sum += line_similarity(a, b);
+        let u = fi as usize;
+        let file_key = miss_line_key(file_lines[u]);
+        if file_key != search_keys[offset] {
+            first_key_diff = Some((u, offset));
+            break;
         }
-        let sim = sum / n as f32;
-        if sim > best {
-            best = sim;
-            best_i = i;
-            if best >= 0.999 {
-                break;
+        if first_raw_diff.is_none() && file_lines[u] != search[offset] {
+            first_raw_diff = Some((u, offset));
+        }
+    }
+    if let Some((u, offset)) = first_key_diff.or(first_raw_diff) {
+        let f_key = miss_line_key(file_lines[u]);
+        let s_key = &search_keys[offset];
+        let next_aligned = offset + 1 < search_keys.len()
+            && u + 1 < file_lines.len()
+            && is_distinct_line(&search_keys[offset + 1])
+            && miss_line_key(file_lines[u + 1]) == search_keys[offset + 1];
+        let similar_enough = f_key.len() <= 256
+            && s_key.len() <= 256
+            && (f_key == *s_key || strsim::normalized_levenshtein(&f_key, s_key) >= 0.45);
+        let caret = if next_aligned || similar_enough {
+            compute_line_diff_caret(file_lines[u], search[offset])
+        } else {
+            None
+        };
+        let span_start = start.max(0).min((file_lines.len() - 1) as isize) as usize;
+        let span_end = (start + search.len() as isize)
+            .max(span_start as isize + 1)
+            .min(file_lines.len() as isize) as usize;
+        return Some(MismatchDiagnostic {
+            center_line: u,
+            caret,
+            line_span: (span_start, span_end),
+        });
+    }
+    let clamped = start.clamp(0, (file_lines.len() - 1) as isize) as usize;
+    let span_start = start.max(0).min((file_lines.len() - 1) as isize) as usize;
+    let span_end = (start + search.len() as isize)
+        .max(span_start as isize + 1)
+        .min(file_lines.len() as isize) as usize;
+    Some(MismatchDiagnostic {
+        center_line: clamped,
+        caret: None,
+        line_span: (span_start, span_end),
+    })
+}
+
+/// Read-only diagnostic locator for `old_string` misses. Never feeds matching
+/// or file writes; returns `None` whenever the best candidate is ambiguous or
+/// low-confidence.
+fn locate_mismatch_diagnostic(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+) -> Option<MismatchDiagnostic> {
+    let search: Vec<&str> = old_string.lines().collect();
+    if search.is_empty() || file.lines.is_empty() {
+        return None;
+    }
+    let search_keys: Vec<String> = search.iter().map(|l| miss_line_key(l)).collect();
+    let mut positions: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, line) in file.lines.iter().enumerate() {
+        let key = miss_line_key(line);
+        if is_distinct_line(&key) {
+            positions.entry(key).or_default().push(idx);
+        }
+    }
+
+    let mut votes: HashMap<isize, usize> = HashMap::new();
+    let mut wanted = 0usize;
+    let mut distinct_search_keys: Vec<&str> = Vec::new();
+    for (offset, key) in search_keys.iter().enumerate() {
+        if !is_distinct_line(key) {
+            continue;
+        }
+        wanted += 1;
+        distinct_search_keys.push(key.as_str());
+        if let Some(found) = positions.get(key) {
+            for &idx in found {
+                let start = idx as isize - offset as isize;
+                *votes.entry(start).or_insert(0) += 1;
             }
         }
     }
-    (best_i, (best_i + n).min(m), best)
+    if wanted == 0 {
+        return None;
+    }
+
+    // Tier A: multi-line offset voting with a strictly unique winner.
+    let mut ranked: Vec<(isize, usize)> = votes.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if let Some(&(best_start, best_count)) = ranked.first() {
+        let second_count = ranked.get(1).map(|&(_, c)| c).unwrap_or(0);
+        if best_count * 2 >= wanted && best_count > second_count {
+            return first_mismatch_in_aligned(&file.lines, &search, &search_keys, best_start);
+        }
+    }
+
+    // Tier A fallback: unique tight reordered span (e.g., swapped adjacent lines).
+    if wanted >= 2 {
+        if let Some((span_start, span_end)) = find_tight_reordered_span(
+            &positions,
+            &distinct_search_keys,
+            search.len(),
+            file.lines.len(),
+        ) {
+            let center = (span_start..span_end)
+                .find(|&idx| {
+                    let off = idx - span_start;
+                    search
+                        .get(off)
+                        .is_none_or(|s| miss_line_key(file.lines[idx]) != miss_line_key(s))
+                })
+                .unwrap_or(span_start);
+            return Some(MismatchDiagnostic {
+                center_line: center,
+                caret: None,
+                line_span: (span_start, span_end.max(span_start + 1)),
+            });
+        }
+    }
+
+    // Tier B: bounded single-line / tiny-hunk fuzzy locator (1..=4 lines).
+    if search.len() > 4 {
+        return None;
+    }
+
+    if wanted == 1 {
+        let (offset, target_key) = search_keys
+            .iter()
+            .enumerate()
+            .find(|(_, k)| is_distinct_line(k))?;
+        let target_raw = search[offset];
+        let qualifies = target_key.len() >= 12
+            || (target_key.len() >= 8 && target_key.split_whitespace().count() >= 2);
+        if !qualifies || target_key.len() > 256 {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        let mut second_best = 0.0f64;
+        for (idx, line) in file.lines.iter().enumerate() {
+            let file_key = miss_line_key(line);
+            if !is_distinct_line(&file_key)
+                || file_key.len() > 256
+                || !line_length_ratio_ok(target_key.len(), file_key.len())
+            {
+                continue;
+            }
+            let score = strsim::normalized_levenshtein(target_key, &file_key);
+            match best {
+                None => best = Some((idx, score)),
+                Some((_, b_score)) if score > b_score => {
+                    second_best = b_score;
+                    best = Some((idx, score));
+                }
+                Some(_) if score > second_best => second_best = score,
+                _ => {}
+            }
+        }
+        let (best_idx, best_score) = best?;
+        let margin_ok = best_score - second_best >= 0.12
+            || (second_best < 0.72 && best_score - second_best >= 0.08);
+        if best_score >= 0.72 && margin_ok {
+            return Some(MismatchDiagnostic {
+                center_line: best_idx,
+                caret: compute_line_diff_caret(file.lines[best_idx], target_raw),
+                line_span: (best_idx, best_idx + 1),
+            });
+        }
+        return None;
+    }
+
+    // Subcase B2: 2..=4 lines — first try unique high-distinctiveness exact anchors.
+    let unique_anchors: Vec<(usize, usize)> = search_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, key)| {
+            if key.len() < 12 || key.split_whitespace().count() < 2 {
+                return None;
+            }
+            let list = positions.get(key)?;
+            (list.len() == 1).then_some((offset, list[0]))
+        })
+        .collect();
+    if !unique_anchors.is_empty() {
+        let implied_starts: Vec<isize> = unique_anchors
+            .iter()
+            .map(|&(off, idx)| idx as isize - off as isize)
+            .collect();
+        let min_s = *implied_starts.iter().min().unwrap();
+        let max_s = *implied_starts.iter().max().unwrap();
+        if (max_s - min_s) <= (search.len() + 2) as isize {
+            return first_mismatch_in_aligned(
+                &file.lines,
+                &search,
+                &search_keys,
+                implied_starts[0],
+            );
+        }
+    }
+
+    // Bounded sliding window similarity for 2..=4 line hunks.
+    let w = search.len();
+    if file.lines.len() > 20_000 || w > file.lines.len() {
+        return None;
+    }
+    let file_keys: Vec<String> = file.lines.iter().map(|l| miss_line_key(l)).collect();
+    let mut windows: Vec<(usize, f64)> = Vec::new();
+    for i in 0..=(file.lines.len() - w) {
+        let any_ratio_ok = (0..w).any(|k| {
+            let fk = &file_keys[i + k];
+            let sk = &search_keys[k];
+            fk.len() <= 256 && sk.len() <= 256 && line_length_ratio_ok(fk.len(), sk.len())
+        });
+        if !any_ratio_ok {
+            continue;
+        }
+        let mut sum = 0.0f64;
+        for k in 0..w {
+            let fk = &file_keys[i + k];
+            let sk = &search_keys[k];
+            if fk == sk {
+                sum += 1.0;
+            } else if fk.len() <= 256 && sk.len() <= 256 && line_length_ratio_ok(fk.len(), sk.len())
+            {
+                sum += strsim::normalized_levenshtein(fk, sk);
+            }
+        }
+        let mean = sum / w as f64;
+        if mean >= 0.55 {
+            windows.push((i, mean));
+        }
+    }
+    windows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (best_start, best_mean) = windows.first().copied()?;
+    let second_best = windows
+        .iter()
+        .skip(1)
+        .find(|&&(s, _)| s.abs_diff(best_start) >= w)
+        .map(|&(_, sc)| sc)
+        .unwrap_or(0.0);
+    if best_mean >= 0.72 && best_mean - second_best >= 0.10 {
+        return first_mismatch_in_aligned(&file.lines, &search, &search_keys, best_start as isize);
+    }
+    None
 }
-
-const EDIT_DIFF_PROTOCOL_LEGEND: &str = "\
-Below is the discrepancy between your old_string and the actual file content:\n\
-Lines with '-' come from your old_string; the number is the physical file line it conflicts with (-- = no corresponding file line at this position).\n\
-Lines with '+' are actual file content; the number is the physical file line.\n\
-Lines without '-' or '+' are surrounding file context for reference only.\n\n";
-
-const MISMATCH_ACTION_HINT: &str =
-    "👉 Conflict found — adjust your old_string to match the actual file content above.";
 
 fn format_cascade_conflict_diagnostic(
     cause_orig_idx: usize,
@@ -2259,426 +3094,81 @@ fn format_cascade_conflict_diagnostic(
     let victim_json = victim_orig_idx.saturating_sub(1);
 
     let test_buf_norm = NormalizedFile::new(test_buf);
-    let diff_block = find_closest_match_snippet_with_root(
+    let hint_block = find_closest_match_snippet_with_root(
         path,
         &test_buf_norm,
+        test_buf,
         victim_old_string,
+        "",
         workspace_root,
     )
-    .unwrap_or_else(|| {
-        format!(
-            "```````diff\n- {}\n+ {}\n```````",
-            victim_old_string.trim(),
-            cause_new_string.trim()
-        )
-    });
+    .unwrap_or_else(|| cause_new_string.trim().to_string());
 
     format!(
-        "⚠️ Cascading Overlap Conflict (Hunk {cause_orig_idx} ➔ Hunk {victim_orig_idx}):\n\
-         Hunk {victim_orig_idx} (edits[{victim_json}]) targets code in lines {}-{} that was just modified or removed by Hunk {cause_orig_idx} (edits[{cause_json}]).\n\
-         Although Hunk {victim_orig_idx}'s old_string exists in the original file, it no longer matches the post-Hunk-{cause_orig_idx} buffer!\n\n\
-         📍 Overlap Site:\n  \
-         • Hunk {cause_orig_idx} (edits[{cause_json}]) targeted span  : lines {}-{} (based on original file)\n  \
-         • Hunk {victim_orig_idx} (edits[{victim_json}]) targeted span: lines {}-{} (based on original file)\n  \
-         • Intersection lines            : lines {}-{}\n\n\
-         {}\n",
-        victim_span.0, victim_span.1,
-        cause_span.0, cause_span.1,
-        victim_span.0, victim_span.1,
-        inter_span.0, inter_span.1,
-        diff_block.trim()
+        "Overlap conflict: edits[{victim_json}] (hunk {victim_orig_idx}, lines {}-{}) overlaps edits[{cause_json}] (hunk {cause_orig_idx}, lines {}-{}, intersection {}-{}).\n{hint_block}",
+        victim_span.0,
+        victim_span.1,
+        cause_span.0,
+        cause_span.1,
+        inter_span.0,
+        inter_span.1,
     )
 }
 
-/// Most similar real file line inside the hunk. Pairing by index alone loses
-/// reordered/shifted lines; `预设` should point at `预估`, not at whichever
-/// unrelated line happens to occupy the same slot.
-fn closest_file_line(
-    expect: &str,
-    file_lines: &[&str],
-    search_start: usize,
-    search_end: usize,
-) -> Option<(usize, f32)> {
-    let mut best: Option<(usize, f32)> = None;
-    for idx in search_start..search_end.min(file_lines.len()) {
-        let candidate = file_lines[idx];
-        let sim = line_similarity(expect, candidate);
-        if best.map_or(true, |(_, score)| sim > score) {
-            best = Some((idx, sim));
-        }
-    }
-    best.filter(|(_, sim)| *sim >= 0.60)
-}
-
-/// Render one hunk. `-`/`+` numbers are physical file lines: paired Replace
-/// lines share the number, and old lines with no counterpart use `--`.
-fn render_hunk(
-    ops: &[similar::DiffOp],
-    old_lines: &[&str],
-    file_lines: &[&str],
-    win_start: usize,
-    win_end: usize,
-    hunk_start: usize,
-    hunk_end: usize,
-    first_equal: Option<usize>,
-    last_equal: Option<usize>,
-) -> Vec<String> {
-    const MAX_HUNK_LINES: usize = 60;
-
-    let file_no = |new_index: usize| win_start + new_index + 1;
-    let search_start = hunk_start.saturating_sub(win_start + 1);
-    let search_end = hunk_end.saturating_sub(win_start);
-    let mut out = Vec::new();
-    let mut omitted = 0usize;
-    let mut push = |line: String| {
-        if out.len() < MAX_HUNK_LINES {
-            out.push(line);
-        } else {
-            omitted += 1;
-        }
-    };
-
-    for (op_idx, op) in ops.iter().enumerate() {
-        match *op {
-            similar::DiffOp::Equal { new_index, len, .. } => {
-                for k in 0..len {
-                    let no = file_no(new_index + k);
-                    if no >= hunk_start && no <= hunk_end {
-                        push(format!("  {:>4} | {}", no, file_lines[new_index + k]));
-                    }
-                }
-            }
-            similar::DiffOp::Delete {
-                old_index,
-                old_len,
-                new_index,
-                ..
-            } => {
-                let at = (win_start + new_index + 1).min(win_end);
-                if at < hunk_start || at > hunk_end {
-                    continue;
-                }
-                for k in 0..old_len {
-                    push(format!("-   -- | {}", old_lines[old_index + k]));
-                }
-            }
-            similar::DiffOp::Insert {
-                new_index, new_len, ..
-            } => {
-                let span_start = file_no(new_index);
-                let span_end = file_no(new_index + new_len.saturating_sub(1));
-                if span_end < hunk_start || span_start > hunk_end {
-                    continue;
-                }
-                let boundary = match (first_equal, last_equal) {
-                    (Some(f), Some(l)) => op_idx < f || op_idx > l,
-                    _ => false,
-                };
-                for k in 0..new_len {
-                    let no = file_no(new_index + k);
-                    if no < hunk_start || no > hunk_end {
-                        continue;
-                    }
-                    if boundary {
-                        push(format!("  {:>4} | {}", no, file_lines[new_index + k]));
-                    } else {
-                        push(format!("+ {:>4} | {}", no, file_lines[new_index + k]));
-                    }
-                }
-            }
-            similar::DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                let span_start = file_no(new_index);
-                let span_end = file_no(new_index + new_len.saturating_sub(1));
-                if span_end < hunk_start || span_start > hunk_end {
-                    continue;
-                }
-                for k in 0..old_len {
-                    let expect = old_lines[old_index + k];
-                    // Default to the positional pair; only jump to a different
-                    // real file line when it is clearly more similar (e.g.
-                    // '预设' matches '预估' better than its slot's neighbour).
-                    let paired = if k < new_len {
-                        Some((
-                            file_no(new_index + k),
-                            line_similarity(expect, file_lines[new_index + k]),
-                        ))
-                    } else {
-                        None
-                    };
-                    let best = closest_file_line(expect, file_lines, search_start, search_end);
-                    let num = match (paired, best) {
-                        (Some((_, paired_sim)), Some((idx, best_sim)))
-                            if best_sim > paired_sim + 0.15 =>
-                        {
-                            Some(win_start + idx + 1)
-                        }
-                        (Some((paired_no, _)), _) => Some(paired_no),
-                        (None, Some((idx, _))) => Some(win_start + idx + 1),
-                        (None, None) => None,
-                    }
-                    .map(|n| format!("{:>4}", n))
-                    .unwrap_or_else(|| "  --".to_string());
-                    push(format!("- {} | {}", num, expect));
-                }
-                for k in 0..new_len {
-                    push(format!(
-                        "+ {:>4} | {}",
-                        file_no(new_index + k),
-                        file_lines[new_index + k]
-                    ));
-                }
-            }
-        }
-    }
-    if omitted > 0 {
-        out.push(format!("  ... ({} more line(s) omitted)", omitted));
-    }
-    out
-}
-
-fn build_structured_mismatch_diff(
-    path: Option<&std::path::Path>,
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    start: usize,
-    end: usize,
-    score: f32,
-) -> String {
-    use similar::{DiffOp, TextDiff};
-
-    const CONTEXT: usize = 3;
-    const HUNK_GAP: usize = CONTEXT * 2;
-
-    let target_display = path
-        .map(|p| crate::pathnorm::to_display(p))
-        .map(|s| format!(" in {s}"))
-        .unwrap_or_default();
-
-    let old_lines: Vec<&str> = old_string.lines().collect();
-    if old_lines.is_empty() {
-        return MISMATCH_GREP_HINT.to_string();
-    }
-
-    // Widen the window: a real conflict may sit outside the token-bag pick
-    // (old_string can stitch together lines from different regions). Use
-    // terminator-free slices for the diff — `diff_lines(old_string, join(...))`
-    // used to invent a Replace on the last line when old_string ended with '\n'.
-    let win_start = start.saturating_sub(CONTEXT);
-    let win_end = end.saturating_add(CONTEXT).min(file.lines.len());
-    if win_start >= win_end {
-        return MISMATCH_GREP_HINT.to_string();
-    }
-    let file_lines: Vec<&str> = file.lines[win_start..win_end].to_vec();
-
-    let mut config = TextDiff::configure();
-    config.timeout(std::time::Duration::from_millis(200));
-    let diff = config.diff_slices(&old_lines, &file_lines);
-    let ops = diff.ops();
-    let first_equal = ops.iter().position(|op| matches!(op, DiffOp::Equal { .. }));
-    let last_equal = ops
-        .iter()
-        .rposition(|op| matches!(op, DiffOp::Equal { .. }));
-    let file_no = |new_index: usize| win_start + new_index + 1;
-    let insertion_no = |new_index: usize| (win_start + new_index + 1).min(win_end);
-
-    // Collect real (internal) changes. Leading/trailing Inserts are just the
-    // window boundary around old_string, not omissions, so they do not create
-    // their own hunk.
-    let mut changes: Vec<(usize, usize)> = Vec::new();
-    for (op_idx, op) in ops.iter().enumerate() {
-        match *op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Delete { new_index, .. } => {
-                let at = insertion_no(new_index);
-                changes.push((at, at));
-            }
-            DiffOp::Insert {
-                new_index, new_len, ..
-            } => {
-                let boundary = match (first_equal, last_equal) {
-                    (Some(f), Some(l)) => op_idx < f || op_idx > l,
-                    _ => false,
-                };
-                if !boundary {
-                    changes.push((
-                        file_no(new_index),
-                        file_no(new_index + new_len.saturating_sub(1)),
-                    ));
-                }
-            }
-            DiffOp::Replace {
-                new_index, new_len, ..
-            } => {
-                changes.push((
-                    file_no(new_index),
-                    file_no(new_index + new_len.saturating_sub(1)),
-                ));
-            }
-        }
-    }
-    if changes.is_empty() {
-        // No internal change (all matches are Equal and only boundary inserts
-        // exist): fall back to every non-Equal op so the caller still sees the
-        // block. Low-similarity cases are refused before reaching here.
-        for op in ops {
-            match *op {
-                DiffOp::Equal { .. } => {}
-                DiffOp::Delete { new_index, .. } => {
-                    let at = insertion_no(new_index);
-                    changes.push((at, at));
-                }
-                DiffOp::Insert {
-                    new_index, new_len, ..
-                } => {
-                    changes.push((
-                        file_no(new_index),
-                        file_no(new_index + new_len.saturating_sub(1)),
-                    ));
-                }
-                DiffOp::Replace {
-                    new_index, new_len, ..
-                } => {
-                    changes.push((
-                        file_no(new_index),
-                        file_no(new_index + new_len.saturating_sub(1)),
-                    ));
-                }
-            }
-        }
-    }
-
-    // Merge changes whose untouched gap is <= 2*CONTEXT; farther clusters get
-    // their own action hint + diff block.
-    let mut hunks: Vec<Vec<(usize, usize)>> = Vec::new();
-    for change in changes {
-        let merge = hunks
-            .last()
-            .and_then(|hunk| hunk.last())
-            .is_some_and(|last| change.0 <= last.1.saturating_add(HUNK_GAP + 1));
-        if merge {
-            hunks.last_mut().unwrap().push(change);
-        } else {
-            hunks.push(vec![change]);
-        }
-    }
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "[Content Mismatch]: Closest matching block found around lines {}-{}{target_display} (similarity {:.0}%):\n\n",
-        win_start + 1,
-        win_end,
-        score * 100.0,
-    ));
-    out.push_str(EDIT_DIFF_PROTOCOL_LEGEND);
-
-    for hunk in &hunks {
-        let first = hunk.first().unwrap().0;
-        let last = hunk.last().unwrap().1;
-        let hunk_start = first.saturating_sub(CONTEXT).max(win_start + 1);
-        let hunk_end = last.saturating_add(CONTEXT).min(win_end);
-
-        out.push_str(MISMATCH_ACTION_HINT);
-        out.push_str("\n\n");
-
-        let lines = render_hunk(
-            ops,
-            &old_lines,
-            &file_lines,
-            win_start,
-            win_end,
-            hunk_start,
-            hunk_end,
-            first_equal,
-            last_equal,
-        );
-        out.push_str("```````diff\n");
-        out.push_str(&lines.join("\n"));
-        out.push_str("\n```````\n\n");
-    }
-
-    out.push_str("(Hint: surrounding context lines without '-' or '+' are for location reference only; do not blindly re-read the whole file)");
-
-    out
-}
-
-/// Diagnostic-only closest-region locator. Never used by the healing cascade or
-/// 3-way history rebase.
-///
-/// Previous implementation slid a character-level Levenshtein across every file
-/// line (`O(file_lines × |old| × |window|)`). A 280-line hunk against a 3.5k-line
-/// file is ~5×10^11 DP cells. This version:
-/// 1. scores every window with a rolling token-bag (O(file lines));
-/// 2. refines only tiny hunks (≤ 8 non-empty lines) with per-line similarity;
-/// 3. emits one bounded `similar` TextDiff of the winning window.
+/// 1. `new_string` 已存在 → 直接提醒可能已应用；
+/// 2. 跨文件嗅探：近期其他修改文件精确命中 → 提示是否写错路径；
+/// 3. 只读定位（Tier A 唯一偏移投票 / 紧凑乱序窗口，Tier B 短块相似度 / 唯一锚点）：
+///    以第一处失配行为中心展示最多 5 行真实原文，能可靠对齐列时附 `^^^`；
+/// 4. 若命中区含弯引号/破折号/特殊空白等易混淆字符，附 1 行提示。
 fn find_closest_match_snippet_with_root(
     path: Option<&std::path::Path>,
     file: &NormalizedFile<'_>,
+    source: &str,
     old_string: &str,
+    new_string: &str,
     workspace_root: &std::path::Path,
 ) -> Option<String> {
-    let old_lines: Vec<&str> = old_string.lines().collect();
-    let old_tokens: Vec<String> = old_lines
+    let replacement = new_string.replace("\r\n", "\n");
+    if replacement.trim().len() >= 20 {
+        let view = source.replace("\r\n", "\n");
+        if normalize_for_match(&view).contains(&normalize_for_match(&replacement)) {
+            return Some(
+                "new_string is already in the file, so this edit may already be applied."
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some(target_path) = path {
+        if let Some(recent_file) = crate::tools::edit_history::find_exact_match_in_recent_files(
+            target_path,
+            old_string,
+            workspace_root,
+        ) {
+            let current_display = crate::pathnorm::to_display(target_path);
+            let recent_display = crate::pathnorm::to_display(&recent_file);
+            return Some(format!(
+                "Warning: old_string was NOT found in {current_display}, but an EXACT match was found in {recent_display}!\nDid you specify the wrong file path?"
+            ));
+        }
+    }
+
+    let diag = locate_mismatch_diagnostic(file, old_string)?;
+    let (shown, from, to) = format_mismatch_window(&file.lines, &diag);
+    if shown.is_empty() {
+        return None;
+    }
+    let confusable = file.lines[from..to]
         .iter()
-        .map(|l| clean_token_normalize(l))
-        .filter(|l| !l.is_empty())
-        .collect();
-    if old_tokens.is_empty() {
-        return Some(MISMATCH_GREP_HINT.to_string());
-    }
-
-    let window_n = old_lines.len().max(1);
-    let (mut start, mut end, mut score) = best_window_by_token_bag(file, &old_tokens, window_n);
-
-    const SMALL_HUNK_LINES: usize = 8;
-    if old_tokens.len() <= SMALL_HUNK_LINES {
-        let refined = best_window_by_line_similarity(file, &old_tokens);
-        if refined.2 > score {
-            start = refined.0;
-            end = refined.1;
-            score = refined.2;
-        }
-    }
-
-    // ── 建议 1 与建议 2 强化：当相似度 < 50% 时 ──
-    if score < 0.50 || end <= start {
-        // 场景 1：跨文件嗅探是否“走错门”（在最近编辑的其它文件中是否 100% 精确存在）
-        if let Some(target_path) = path {
-            if let Some(recent_file) = crate::tools::edit_history::find_exact_match_in_recent_files(
-                target_path,
-                old_string,
-                workspace_root,
-            ) {
-                let current_display = crate::pathnorm::to_display(target_path);
-                let recent_display = crate::pathnorm::to_display(&recent_file);
-                return Some(format!(
-                    "Warning: old_string was NOT found in {current_display}, but an EXACT match was found in {recent_display}!\nDid you specify the wrong file path? (Target best match in {current_display} was only {:.1}%)",
-                    score * 100.0
-                ));
-            }
-        }
-
-        // 场景 3：完全不存在且其他文件也没有，给出干净利落的未找到提示，不再输出误导性 Diff
-        let target_display = path
-            .map(|p| crate::pathnorm::to_display(p))
-            .unwrap_or_else(|| "target file".to_string());
-        return Some(format!(
-            "old_string not found in {target_display}.\nBest match similarity was only {:.1}% (around lines {}-{}).\nThe target code block does not exist in this file. Please search or inspect the file before modifying.",
-            score * 100.0,
-            start + 1,
-            end
-        ));
-    }
-
-    // 场景 2：代码确实在当前文件，但手抖漏写、多写或错位（相似度 >= 50%）
-    // 采用三段式带行号纯净上下文 + 行内微观差异标示：
-    // 上下各保留最多 3 行不带 +/- 的纯净上下文行，中间核心区间精确 Diff，杜绝无关行滥加 '+' 造成视觉噪音。
-    Some(build_structured_mismatch_diff(
-        path, file, old_string, start, end, score,
+        .any(|l| has_unicode_confusable(l))
+        || has_unicode_confusable(old_string);
+    let note = if confusable {
+        "\n\nNote: this region contains Unicode typography/whitespace characters (smart quotes, dashes, or special spaces)."
+    } else {
+        ""
+    };
+    Some(format!(
+        "Current file content near old_string:\n{shown}{note}"
     ))
 }
 
@@ -3013,7 +3503,7 @@ static EDIT_LOCKS: LazyLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>
 
 /// Holds BOTH the in-process per-path mutex and the cross-process sidecar lock.
 /// Dropping it releases the OS lock first, then the in-process guard.
-pub(crate) struct EditLockGuard {
+pub struct EditLockGuard {
     _os: EditOsLock,
     _in_process: OwnedMutexGuard<()>,
 }
@@ -3056,6 +3546,15 @@ pub(crate) async fn lock_key_for_write_path(path: PathBuf) -> String {
     })
     .await
     .unwrap_or_default()
+}
+
+/// Public same-path async write lock shared by `edit`, `write`, and any future file-mutating tool or task.
+pub async fn acquire_path_write_lock(
+    path: PathBuf,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<EditLockGuard, String> {
+    let key = lock_key_for_write_path(path).await;
+    acquire_edit_lock(&key, cancel).await
 }
 
 pub(crate) async fn acquire_edit_lock(
@@ -3197,7 +3696,8 @@ fn find_closest_match_snippet(
     file: &NormalizedFile<'_>,
     old_string: &str,
 ) -> Option<String> {
-    find_closest_match_snippet_with_root(path, file, old_string, Path::new(""))
+    let source = file.lines.join("\n");
+    find_closest_match_snippet_with_root(path, file, &source, old_string, "", Path::new(""))
 }
 
 #[cfg(test)]
@@ -3364,9 +3864,24 @@ mod tests {
             )
             .await;
         assert!(fail.is_error, "{}", fail.content);
-        assert!(fail.content.contains("hunk 2/2"), "{}", fail.content);
+        assert!(
+            fail.content
+                .contains("Partially applied: 1/2 hunks succeeded. The file WAS modified."),
+            "{}",
+            fail.content
+        );
+        assert!(
+            fail.content.contains("Applied: edits[0]"),
+            "{}",
+            fail.content
+        );
+        assert!(
+            fail.content.contains("Failed: edits[1]"),
+            "{}",
+            fail.content
+        );
         let still = std::fs::read_to_string(d.path().join("a.rs")).unwrap();
-        assert_eq!(still, "fn a() { 10 }\nfn b() { 2 }\nfn c() { 30 }\n");
+        assert_eq!(still, "fn a() { 11 }\nfn b() { 2 }\nfn c() { 30 }\n");
     }
 
     #[tokio::test]
@@ -3415,7 +3930,11 @@ mod tests {
             "must refuse a structurally different old_string: {}",
             r.content
         );
-        assert!(r.content.contains("not found"), "{}", r.content);
+        assert!(
+            r.content.contains("Could not find old_string"),
+            "{}",
+            r.content
+        );
         let on_disk = std::fs::read_to_string(d.path().join("Coupon.java")).unwrap();
         assert!(
             on_disk.contains("createTime"),
@@ -3480,10 +3999,15 @@ mod tests {
             )
             .await;
         assert!(r.is_error, "{}", r.content);
-        assert!(r.content.contains("appears 2 times"), "{}", r.content);
-        assert!(r.content.contains("Matches:"), "{}", r.content);
-        assert!(r.content.contains("[1] line"), "{}", r.content);
-        assert!(r.content.contains("occurrence"), "{}", r.content);
+        assert!(
+            r.content.contains("appears 2 times at lines 1, 2."),
+            "{}",
+            r.content
+        );
+        assert!(!r.content.contains("Matches:"), "{}", r.content);
+        assert!(!r.content.contains("```````"), "{}", r.content);
+        assert!(r.content.contains("occurrence=1..2"), "{}", r.content);
+        assert!(r.content.contains("replace_all=true"), "{}", r.content);
         // file unchanged
         assert_eq!(
             std::fs::read_to_string(d.path().join("a.txt")).unwrap(),
@@ -3510,10 +4034,53 @@ mod tests {
             "identical hunk must skip, not fail: {}",
             r.content
         );
-        assert!(r.content.contains("skipped hunks"), "{}", r.content);
+        assert!(
+            r.content
+                .contains("skipped hunks: edits[0] (identical old/new)"),
+            "{}",
+            r.content
+        );
+        assert!(!r.content.contains("skipped hunks: 1"), "{}", r.content);
         assert_eq!(
             std::fs::read_to_string(d.path().join("a.rs")).unwrap(),
             "fn a() { 1 }\nfn b() { 20 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_apply_skipped_hunk_uses_zero_based_edits_index() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.rs");
+        std::fs::write(
+            &path,
+            "fn a() { 1 }\nfn b() { 2 }\nfn c() { 3 }\nfn d() { 4 }\n",
+        )
+        .unwrap();
+        let args = serde_json::json!({
+            "path": "a.rs",
+            "edits": [
+                {"old_string": "fn a() { 1 }", "new_string": "fn a() { 10 }"},
+                {"old_string": "fn missing() { 99 }", "new_string": "fn missing() { 100 }"},
+                {"old_string": "fn c() { 3 }", "new_string": "fn c() { 3 }"},
+                {"old_string": "fn d() { 4 }", "new_string": "fn d() { 40 }"}
+            ]
+        });
+        let r = EditFileTool
+            .execute(&args.to_string(), &ctx(d.path()))
+            .await;
+        assert!(r.is_error, "{}", r.content);
+        assert!(r.content.contains("Applied: edits[0, 3]"), "{}", r.content);
+        assert!(r.content.contains("Failed: edits[1]"), "{}", r.content);
+        assert!(
+            r.content
+                .contains("skipped hunks: edits[2] (identical old/new)"),
+            "{}",
+            r.content
+        );
+        assert!(!r.content.contains("skipped hunks: 3"), "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fn a() { 10 }\nfn b() { 2 }\nfn c() { 3 }\nfn d() { 40 }\n"
         );
     }
 
@@ -3697,7 +4264,11 @@ mod tests {
             )
             .await;
         assert!(r.is_error, "{}", r.content);
-        assert!(r.content.contains("not found"), "{}", r.content);
+        assert!(
+            r.content.contains("Could not find old_string"),
+            "{}",
+            r.content
+        );
         assert_eq!(
             std::fs::read_to_string(d.path().join("a.txt")).unwrap(),
             "hello\n"
@@ -4169,17 +4740,12 @@ mod tests {
             .await;
         assert!(r.is_error);
         assert!(
-            r.content.contains("Closest matching block"),
+            r.content.contains("Could not find old_string in"),
             "{}",
             r.content
         );
-        assert!(r.content.contains("```diff"), "{}", r.content);
-        assert!(r.content.contains("👉 Conflict found"), "{}", r.content);
-        assert!(
-            r.content.contains("adjust your old_string"),
-            "{}",
-            r.content
-        );
+        assert!(!r.content.contains("similarity"), "{}", r.content);
+        assert!(!r.content.contains("Conflict found"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -4668,8 +5234,8 @@ fn b() { 2 }
             .await;
         assert!(!r2.is_error, "{}", r2.content);
 
-        // Turn 3: Model has attention time-travel and emits edit based on Turn 0 (before beta was modified):
-        // old_string includes the old `beta` as context
+        // Turn 3: Stale context from Turn 0 must fail safely instead of silently
+        // rebasing onto historical snapshots (which can merge into the wrong site).
         let args3 = serde_json::json!({
             "path": "calc.rs",
             "old_string": "fn beta() { 2 }\nfn gamma() { 3 }",
@@ -4679,20 +5245,20 @@ fn b() { 2 }
             .execute(&args3.to_string(), &ctx(d.path()))
             .await;
         assert!(
-            !r3.is_error,
-            "historical 3-way rebase must recover and succeed: {}",
+            r3.is_error,
+            "stale context must fail safely without historical rebase: {}",
             r3.content
         );
         assert!(
-            r3.content.contains("⚠️ **[Auto-heal Note]**:"),
-            "should emit auto-heal notice: {}",
+            r3.content.contains("Current file content near old_string:"),
+            "should guide model with current file content: {}",
             r3.content
         );
 
         let final_disk = std::fs::read_to_string(&file_path).unwrap();
         assert!(final_disk.contains("fn alpha() { 100 }"), "{}", final_disk);
         assert!(final_disk.contains("fn beta() { 200 }"), "{}", final_disk);
-        assert!(final_disk.contains("fn gamma() { 999 }"), "{}", final_disk);
+        assert!(final_disk.contains("fn gamma() { 3 }"), "{}", final_disk);
     }
 
     // =========================================================================
@@ -4820,9 +5386,24 @@ fn b() { 2 }
             .await;
         assert!(r.is_error, "edit must fail when old_string is missing");
         assert!(
-            r.content.contains("hunk 1/3 failed"),
-            "failure must report original input index 1/3, but got:\n{}",
             r.content
+                .contains("Partially applied: 2/3 hunks succeeded."),
+            "expected partial success report, got:\n{}",
+            r.content
+        );
+        assert!(
+            r.content.contains("Applied: edits[1, 2]"),
+            "expected 0-based applied indices, got:\n{}",
+            r.content
+        );
+        assert!(
+            r.content.contains("Failed: edits[0]"),
+            "failure must report original 0-based index edits[0], got:\n{}",
+            r.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("hunk_index.txt")).unwrap(),
+            "AAA_1 = 1\nBBB_2 = 20\nBBB_3 = 30\n"
         );
     }
 
@@ -4854,7 +5435,10 @@ fn b() { 2 }
             .await;
         assert!(!r1.is_error, "{}", r1.content);
 
-        // Turn 2 (Stale context from V0)
+        // Turn 2 (Stale context from V0): historical 3-way rebase is retired,
+        // while trimming the unchanged substantive leading line `AAA_port = 8080`
+        // safely matches the unchanged `AAA_host` + `AAA_timeout` lines without
+        // overwriting Turn 1's `BBB_port = 9000`.
         let args2 = serde_json::json!({
             "path": "scenario3.txt",
             "old_string": "AAA_port = 8080\nAAA_host = \"127.0.0.1\"\nAAA_timeout = 30",
@@ -4863,14 +5447,15 @@ fn b() { 2 }
         let r2 = EditFileTool
             .execute(&args2.to_string(), &ctx(d.path()))
             .await;
+        assert!(!r2.is_error, "{}", r2.content);
         assert!(
-            !r2.is_error,
-            "stale context rebase must succeed: {}",
+            r2.content.contains("trimmed boundary match"),
+            "should resolve via trimmed boundary match, not 3-way rebase: {}",
             r2.content
         );
         assert!(
-            r2.content.contains("⚠️ **[Auto-heal Note]**:"),
-            "should emit auto-heal notice: {}",
+            !r2.content.contains("historical 3-way rebase"),
+            "{}",
             r2.content
         );
 
@@ -5015,10 +5600,8 @@ fn b() { 2 }
             "conflicting edit on same line must be rejected"
         );
         assert!(
-            r2.content.contains("not found")
-                || r2.content.contains("diff")
-                || r2.content.contains("Closest"),
-            "should report failure and diff context: {}",
+            r2.content.contains("Could not find old_string"),
+            "should report failure clearly: {}",
             r2.content
         );
 
@@ -5084,13 +5667,27 @@ fn b() { 2 }
             "closest-match diagnostic hung: {elapsed:?}"
         );
         assert!(
-            r.content.contains("Closest matching block"),
+            r.content.contains("Current file content near old_string:"),
             "should still localize the planted region: {}",
             r.content
         );
         assert!(
-            r.content.contains("RouterPanel"),
-            "diagnostic should point at the planted block: {}",
+            r.content.contains("1801:"),
+            "diagnostic should center on the first mismatch line: {}",
+            r.content
+        );
+        let code_lines = r
+            .content
+            .lines()
+            .filter(|l| {
+                l.split_once(": ").is_some_and(|(num, _)| {
+                    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+                })
+            })
+            .count();
+        assert!(
+            code_lines <= 5,
+            "diagnostic must cap displayed code lines at 5, got {code_lines}:\n{}",
             r.content
         );
         assert_eq!(
@@ -5126,38 +5723,52 @@ fn b() { 2 }
     }
 
     #[test]
-    fn format_match_sites_expands_six_lines_of_context() {
+    fn format_match_sites_is_compact_and_caps_at_five() {
         let mut lines = Vec::new();
-        for i in 1..=30 {
-            if i == 10 || i == 25 {
+        for i in 1..=80 {
+            if i % 10 == 5 {
                 lines.push("    let item = duplicate();".to_string());
+            } else if i % 10 == 4 {
+                lines.push(format!("    // site_{i}"));
             } else {
                 lines.push(format!("    line_{i}();"));
             }
         }
         let content = lines.join("\n");
         let result = format_match_sites(&content, "    let item = duplicate();");
-        // 对于第 10 行的命中，向上 6 行（第 4 行）和向下 6 行（第 16 行）必须全部被外扩展示
         assert!(
-            result.contains("line_4();"),
-            "expected line 4 in upper context: {result}"
+            result
+                .contains("old_string appears 8 times at lines 5, 15, 25, 35, 45, ... and 3 more."),
+            "unexpected header: {result}"
         );
         assert!(
-            result.contains("line_16();"),
-            "expected line 16 in lower context: {result}"
+            result.contains("Add surrounding context, set occurrence=1..8, or replace_all=true."),
+            "missing guidance: {result}"
         );
         assert!(
-            result.contains(">>>   10|"),
-            "expected line 10 to be marked: {result}"
+            result.contains("- [1] line 5 (near 4: // site_4)"),
+            "{result}"
         );
         assert!(
-            result.contains(">>>   25|"),
-            "expected line 25 to be marked: {result}"
+            result.contains("- [5] line 45 (near 44: // site_44)"),
+            "{result}"
+        );
+        assert!(
+            !result.contains("line_1();"),
+            "must not expand 6-line windows: {result}"
+        );
+        assert!(
+            !result.contains("line_11();"),
+            "must not expand 6-line windows: {result}"
+        );
+        assert!(
+            !result.contains("```````"),
+            "must not emit diff fence: {result}"
         );
     }
 
     #[tokio::test]
-    async fn multi_hunk_failure_notes_cleanly_applied_earlier_hunks() {
+    async fn multi_hunk_failure_applies_independent_hunk_and_reports_partial() {
         let d = tempfile::tempdir().unwrap();
         let file_path = d.path().join("code.rs");
         std::fs::write(&file_path, "fn first() { 1 }\nfn second() { 2 }\n").unwrap();
@@ -5178,20 +5789,24 @@ fn b() { 2 }
 
         assert!(r.is_error);
         assert!(
-            r.content.contains("hunk 2/2 failed"),
+            r.content
+                .contains("Partially applied: 1/2 hunks succeeded. The file WAS modified."),
             "content: {}",
             r.content
         );
         assert!(
-            r.content
-                .contains("previous 1 hunk(s) applied cleanly in temporary buffer"),
-            "should notify agent that prior hunks succeeded: {}",
+            r.content.contains("Applied: edits[0]"),
+            "content: {}",
             r.content
         );
-        // 确认即使前置 hunk 在内存 buffer 成功应用，整批失败依然保证磁盘原封不动
+        assert!(
+            r.content.contains("Failed: edits[1]"),
+            "content: {}",
+            r.content
+        );
         assert_eq!(
             std::fs::read_to_string(&file_path).unwrap(),
-            "fn first() { 1 }\nfn second() { 2 }\n"
+            "fn first() { 10 }\nfn second() { 2 }\n"
         );
     }
 
@@ -5202,14 +5817,9 @@ fn b() { 2 }
             .collect::<Vec<_>>()
             .join("\n");
         let file = NormalizedFile::new(&content);
-        // 提供一个部分词袋重叠、相似度低于 0.50 的字符串
         let old_str = "fn unmapped_helper() { println!(\"totally_different\"); extra_call(); }";
-        let hint = find_closest_match_snippet(None, &file, old_str).unwrap();
-        assert!(
-            hint.contains("old_string not found in target file")
-                && hint.contains("The target code block does not exist in this file"),
-            "hint: {hint}"
-        );
+        let hint = find_closest_match_snippet(None, &file, old_str);
+        assert!(hint.is_none(), "expected no misleading hint, got: {hint:?}");
     }
 
     #[test]
@@ -5246,45 +5856,112 @@ fn b() { 2 }
     }
 
     #[test]
-    fn test_scenario_2_high_similarity_shows_expanded_diff() {
+    fn test_opencode_miss_hint_shows_numbered_lines_without_legend() {
         let content = "function demo() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}\n";
         let file_norm = NormalizedFile::new(content);
-
-        // 相似度 >= 50%：只手抖漏写了一行
-        let old_str_high_sim =
-            "function demo() {\n  const a = 1;\n  const c = 3;\n  return a + b + c + d;\n}";
-        let hint = find_closest_match_snippet(None, &file_norm, old_str_high_sim).unwrap();
+        let old_str_typo =
+            "function demo() {\n  const a = 1;\n  const wrongB = 20;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}";
+        let hint = find_closest_match_snippet(None, &file_norm, old_str_typo).unwrap();
 
         assert!(
-            hint.contains("[Content Mismatch]: Closest matching block found around lines")
-                && hint.contains("```diff")
-                && hint.contains("(Hint: surrounding context lines without '-' or '+' are for location reference only; do not blindly re-read the whole file)"),
-            "Expected expanded Unified Diff, got: {hint}"
+            hint.contains("Current file content near old_string:"),
+            "{hint}"
+        );
+        assert!(hint.contains("3:   const b = 2;"), "{hint}");
+        assert!(hint.contains("4:   const c = 3;"), "{hint}");
+        assert!(hint.contains("^^^"), "{hint}");
+        assert!(!hint.contains("similarity"), "{hint}");
+        assert!(!hint.contains("```diff"), "{hint}");
+        assert!(!hint.contains("Conflict found"), "{hint}");
+    }
+
+    #[test]
+    fn test_closest_match_centers_five_lines_around_mismatch() {
+        let lines: Vec<String> = (1..=20).map(|n| format!("const line_{n} = {n};")).collect();
+        let content = lines.join("\n") + "\n";
+        let file_norm = NormalizedFile::new(&content);
+        let old = "const line_10 = 10;\nconst line_11 = WRONG;\nconst line_12 = 12;";
+        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
+
+        assert!(
+            hint.contains("Current file content near old_string:"),
+            "{hint}"
+        );
+        assert!(hint.contains("9: const line_9 = 9;"), "{hint}");
+        assert!(hint.contains("10: const line_10 = 10;"), "{hint}");
+        assert!(hint.contains("11: const line_11 = 11;"), "{hint}");
+        assert!(hint.contains("12: const line_12 = 12;"), "{hint}");
+        assert!(hint.contains("13: const line_13 = 13;"), "{hint}");
+        assert!(hint.contains("^^"), "{hint}");
+        assert!(!hint.contains("8: const line_8 = 8;"), "{hint}");
+        assert!(!hint.contains("14: const line_14 = 14;"), "{hint}");
+    }
+
+    #[test]
+    fn test_swapped_lines_hint_shows_actual_file_order() {
+        let content = "FormField::ApiKey => form.api_key.push_str(clean),\nFormField::BaseUrl => form.base_url.push_str(clean),\nFormField::Name => form.name.push_str(clean),\nFormField::Preset => {}\n";
+        let file_norm = NormalizedFile::new(content);
+        let swapped = "FormField::Name => form.name.push_str(clean),\nFormField::BaseUrl => form.base_url.push_str(clean),\nFormField::Preset => {}";
+        let hint = find_closest_match_snippet(None, &file_norm, swapped).unwrap();
+
+        assert!(
+            hint.contains("Current file content near old_string:"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("2: FormField::BaseUrl => form.base_url.push_str(clean),"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("3: FormField::Name => form.name.push_str(clean),"),
+            "{hint}"
+        );
+        assert!(hint.contains("4: FormField::Preset => {}"), "{hint}");
+        assert!(!hint.contains("100%"), "{hint}");
+    }
+
+    #[test]
+    fn test_new_string_already_in_file_hint() {
+        let content = "export function greet() {\n  return \"hello already applied world\";\n}\n";
+        let file_norm = NormalizedFile::new(content);
+        let hint = find_closest_match_snippet_with_root(
+            None,
+            &file_norm,
+            content,
+            "return \"missing old text\";",
+            "  return \"hello already applied world\";",
+            Path::new(""),
+        )
+        .unwrap();
+        assert_eq!(
+            hint,
+            "new_string is already in the file, so this edit may already be applied."
         );
     }
 
     #[test]
-    fn test_structured_mismatch_diff_with_line_numbers() {
+    fn test_confusable_unicode_hint_is_one_line() {
         let content =
-            "line 1\nline 2\n```bash [Linux]\ncurl install.sh | bash\n```\nline 7\nline 8\n";
+            "line 1\nconst title = \u{201C}Hello\u{201D};\nconst ok = true;\nconst done = true;\n";
         let file_norm = NormalizedFile::new(content);
+        let old = "const title = \"Wrong\";\nconst ok = true;\nconst done = true;";
+        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
+        assert!(hint.contains("3: const ok = true;"), "{hint}");
+        let old2 = "const title = \u{201C}Wrong\u{201D};\nconst ok = true;\nconst done = true;";
+        let hint2 = find_closest_match_snippet(None, &file_norm, old2).unwrap();
+        assert!(
+            hint2.contains("Unicode typography/whitespace characters"),
+            "{hint2}"
+        );
+    }
 
-        // 模型在末尾多传了 "}],path:"
-        let old_str_with_trailing = "```bash [Linux]\ncurl install.sh | bash\n```}],path:";
-        let path = std::path::Path::new("scripts/test.md");
-        let hint =
-            find_closest_match_snippet(Some(path), &file_norm, old_str_with_trailing).unwrap();
-
-        assert!(hint.contains("in scripts/test.md"));
-        assert!(hint.contains("👉 Conflict found — adjust your old_string"));
-        assert!(hint.contains(
-            "Below is the discrepancy between your old_string and the actual file content:"
-        ));
-        assert!(hint.contains("Lines with '-' come from your old_string"));
-        assert!(hint.contains("2 | line 2")); // 上下文行不带任何 - 或 +
-        assert!(hint.contains("-    5 | ```}],path:"));
-        assert!(hint.contains("+    5 | ```"));
-        assert!(hint.contains("6 | line 7")); // 下文上下文行不带任何 - 或 +
+    #[test]
+    fn test_edit_disables_cross_call_coalescing() {
+        let tool = EditFileTool;
+        let a = r#"{"path":"a.rs","edits":[{"old_string":"a","new_string":"A"}]}"#;
+        let b = r#"{"path":"a.rs","edits":[{"old_string":"b","new_string":"B"}]}"#;
+        assert!(tool.coalesce_group_key(a).is_none());
+        assert!(tool.merge_coalesced_args(&[a, b]).is_none());
     }
 
     #[test]
@@ -5292,17 +5969,10 @@ fn b() { 2 }
         let content = "function demo() {\n  const a = 1;\n  return a;\n}\n";
         let file_norm = NormalizedFile::new(content);
 
-        // 相似度极低且其他文件无匹配
         let totally_unrelated =
             "struct SpaceRocketTrajectory {\n  velocity: f64,\n  orbit: f64,\n}";
-        let hint = find_closest_match_snippet(None, &file_norm, totally_unrelated).unwrap();
-
-        assert!(
-            hint.contains("old_string not found in target file")
-                && hint.contains("The target code block does not exist in this file")
-                && !hint.contains("```diff"),
-            "Expected clean refusal without misleading diff, got: {hint}"
-        );
+        let hint = find_closest_match_snippet(None, &file_norm, totally_unrelated);
+        assert!(hint.is_none(), "Expected no misleading hint, got: {hint:?}");
     }
 
     #[tokio::test]
@@ -5328,380 +5998,84 @@ fn b() { 2 }
 
         assert!(r.is_error);
         assert!(
-            r.content.contains("2 of 3 hunks failed verification"),
+            r.content
+                .contains("Partially applied: 1/3 hunks succeeded. The file WAS modified."),
             "content: {}",
             r.content
         );
         assert!(
-            r.content.contains("[Failure 1] Hunk 1/3"),
+            r.content.contains("Applied: edits[1]"),
             "content: {}",
             r.content
         );
         assert!(
-            r.content.contains("[Failure 2] Hunk 3/3"),
+            r.content.contains("Failed: edits[0, 2]"),
             "content: {}",
             r.content
         );
-    }
-
-    #[test]
-    fn test_missing_lines_discrepancy_pinpointed() {
-        let content = "function demo() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  return a + b + c;\n}\n";
-        let file_norm = NormalizedFile::new(content);
-
-        // 漏掉了 const b = 2;
-        let old_str_missing_b =
-            "function demo() {\n  const a = 1;\n  const c = 3;\n  return a + b + c;\n}";
-        let hint = find_closest_match_snippet(None, &file_norm, old_str_missing_b).unwrap();
-
-        assert!(hint.contains("👉 Conflict found"), "hint: {hint}");
-        assert!(hint.contains("const b = 2;"), "hint: {hint}");
         assert!(
-            hint.contains("```diff"),
-            "hint should still retain expanded diff: {hint}"
-        );
-    }
-
-    fn marked_lines(hint: &str, marker: char) -> Vec<(usize, String)> {
-        hint.lines()
-            .filter_map(|line| {
-                let rest = line.strip_prefix(marker)?.strip_prefix(' ')?;
-                let (no, text) = rest.split_once(" | ")?;
-                Some((no.trim().parse().ok()?, text.to_string()))
-            })
-            .collect()
-    }
-
-    /// Both '-' and '+' numbers are physical file lines; '--' marks an old line
-    /// with no counterpart (skipped by the parser). Neither side may repeat or
-    /// regress, and the same visible line must never be marked as both removed
-    /// and added (the old trailing-newline artifact).
-    fn assert_diff_invariants(hint: &str) {
-        let minus = marked_lines(hint, '-');
-        let plus = marked_lines(hint, '+');
-        for (name, lines) in [("-", &minus), ("+", &plus)] {
-            let mut prev = 0;
-            for (no, _) in lines {
-                assert!(
-                    *no > prev,
-                    "{name} line numbers must be unique and ascending: {no}\n{hint}"
-                );
-                prev = *no;
-            }
-        }
-        let minus_texts: std::collections::HashSet<&str> =
-            minus.iter().map(|(_, text)| text.as_str()).collect();
-        for (_, text) in &plus {
-            assert!(
-                !minus_texts.contains(text.as_str()),
-                "the same line must never be marked as both '-' and '+': {text:?}\n{hint}"
-            );
-        }
-    }
-
-    #[test]
-    fn multi_line_replace_keeps_block_together_and_never_reports_missing_lines() {
-        let content = "function demo() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}\n";
-        let file_norm = NormalizedFile::new(content);
-        // Two consecutive wrong lines + a trailing newline (the old phantom-
-        // Replace trigger). The whole 2->2 block must stay one unit.
-        let old = "function demo() {\n  const a = 1;\n  const wrongB = 20;\n  const wrongC = 30;\n  const d = 4;\n  return a + b + c + d;\n}\n";
-        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "a line that exists in the file must never be reported as missing: {hint}"
-        );
-        assert!(hint.contains("-    3 |   const wrongB = 20;"), "{hint}");
-        assert!(hint.contains("-    4 |   const wrongC = 30;"), "{hint}");
-        assert!(hint.contains("+    3 |   const b = 2;"), "{hint}");
-        assert!(hint.contains("+    4 |   const c = 3;"), "{hint}");
-        assert!(hint.contains("👉 Conflict found"), "{hint}");
-    }
-
-    #[test]
-    fn multi_region_old_string_reports_real_conflicts_without_false_absence() {
-        let content = "const k0 = 0;\n  'tokens.estBadge': '预估',\n  'tokens.estimatedCache': '预估缓存',\n  'tokens.hitBadge': '命中',\n  'tokens.inputLabel': '輸入',\n  'tokens.inputTooltip': '輸入 (history): {n}',\n  'tokens.loopHitLabel': '累計缓存',\n  'tokens.loopSavingsLabel': '累計节省',\n  'tokens.onlineCacheHit': '缓存',\nconst k9 = 9;\n";
-        let file_norm = NormalizedFile::new(content);
-        // 复现真实故障：把文件中相隔几行的 key 拼成一个 old_string。
-        let old = "  'tokens.hitBadge': '命中',\n  'tokens.estBadge': '预设',\n  'tokens.loopHitLabel': '累計缓存',\n  'tokens.loopSavingsLabel': '累計节省',\n";
-        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "hitBadge/estBadge exist in the file; absence must not be fabricated: {hint}"
-        );
-        // Both conflict regions must be visible, not just the first one.
-        assert!(hint.contains("estimatedCache"), "{hint}");
-        assert!(hint.contains("inputLabel"), "{hint}");
-        assert!(hint.contains("预设"), "{hint}");
-        assert!(hint.contains("预估"), "{hint}");
-        // The old line points at the real file line it conflicts with, not at
-        // its own index inside old_string.
-        assert!(hint.contains("👉 Conflict found"), "{hint}");
-        assert!(
-            hint.contains("-    2 |   'tokens.estBadge': '预设',"),
-            "{hint}"
-        );
-    }
-
-    #[test]
-    fn long_multi_region_fixture_reports_every_conflict() {
-        let mut lines = vec!["// long generated fixture".to_string()];
-        for i in 0..40 {
-            lines.push(format!("const filler_a{i} = {i};"));
-        }
-        lines.push("function alphaBlock() {".into());
-        lines.push("  const alpha = 1;".into());
-        lines.push("  const beta = 2;".into());
-        lines.push("  const gamma = 3;".into());
-        lines.push("  return alpha + beta + gamma;".into());
-        lines.push("}".into());
-        for i in 0..40 {
-            lines.push(format!("const filler_b{i} = {i};"));
-        }
-        lines.push("function omegaBlock() {".into());
-        lines.push("  const omega = 10;".into());
-        lines.push("  const sigma = 20;".into());
-        lines.push("  return omega + sigma;".into());
-        lines.push("}".into());
-        let content = lines.join("\n") + "\n";
-        let file_norm = NormalizedFile::new(&content);
-
-        let mut old_lines = vec!["function alphaBlock() {".to_string()];
-        old_lines.push("  const alpha = 1;".into());
-        old_lines.push("  const betaWrong = 2;".into());
-        old_lines.push("  const gammaWrong = 3;".into());
-        old_lines.push("  return alpha + beta + gamma;".into());
-        old_lines.push("}".into());
-        for i in 0..40 {
-            old_lines.push(format!("const filler_b{i} = {i};"));
-        }
-        old_lines.push("function omegaBlock() {".into());
-        old_lines.push("  const omega = 10;".into());
-        old_lines.push("  const sigmaWrong = 20;".into());
-        old_lines.push("  return omega + sigma;".into());
-        old_lines.push("}".into());
-        let old = old_lines.join("\n") + "\n";
-
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-        assert_diff_invariants(&hint);
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "both wrong clusters exist in the file; no absence may be fabricated: {hint}"
-        );
-        // Each conflict cluster gets its own action hint + diff block.
-        assert_eq!(hint.matches("👉 Conflict found").count(), 2, "{hint}");
-        // Both clusters must be reported, not just the first one.
-        assert!(
-            hint.contains("betaWrong") && hint.contains("gammaWrong"),
-            "{hint}"
-        );
-        assert!(hint.contains("sigmaWrong"), "{hint}");
-        assert!(hint.contains("const beta = 2;"), "{hint}");
-        assert!(hint.contains("const sigma = 20;"), "{hint}");
-        // '-' lines use the same physical file numbers as '+' lines; the old
-        // string's own line numbers (3/4/49) must never leak into the diff.
-        assert!(hint.contains("-   44 |   const betaWrong = 2;"), "{hint}");
-        assert!(hint.contains("-   45 |   const gammaWrong = 3;"), "{hint}");
-        assert!(hint.contains("+   44 |   const beta = 2;"), "{hint}");
-        assert!(hint.contains("+   45 |   const gamma = 3;"), "{hint}");
-        assert!(hint.contains("-   90 |   const sigmaWrong = 20;"), "{hint}");
-        assert!(hint.contains("+   90 |   const sigma = 20;"), "{hint}");
-        assert!(!hint.contains("-    3 |   const betaWrong"), "{hint}");
-        assert!(!hint.contains("-   49 |   const sigmaWrong"), "{hint}");
-    }
-
-    fn one_block_fixture(wrong: &[usize]) -> (String, String) {
-        let mut lines = vec!["// header".to_string()];
-        for i in 0..10 {
-            lines.push(format!("const pre{i} = {i};"));
-        }
-        lines.push("function settings() {".into());
-        for i in 0..30 {
-            lines.push(format!("  const v{i} = {i};"));
-        }
-        lines.push("}".into());
-        let content = lines.join("\n") + "\n";
-
-        let mut old_lines = vec!["function settings() {".to_string()];
-        for i in 0..30 {
-            if wrong.contains(&i) {
-                old_lines.push(format!("  const v{i}Wrong = {i};"));
-            } else {
-                old_lines.push(format!("  const v{i} = {i};"));
-            }
-        }
-        old_lines.push("}".into());
-        (content, old_lines.join("\n") + "\n")
-    }
-
-    #[test]
-    fn one_block_with_sparse_mismatches_prints_multiple_hunks() {
-        // One contiguous old_string, three wrong lines separated by 8 Equal
-        // lines each (> 2*context), so each cluster must get its own
-        // discrepancy + diff block.
-        let (content, old) = one_block_fixture(&[3, 12, 21]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 3, "{hint}");
-        for (file_line, wrong, right) in [
-            (16, "v3Wrong", "v3"),
-            (25, "v12Wrong", "v12"),
-            (34, "v21Wrong", "v21"),
-        ] {
-            assert!(
-                hint.contains(&format!("-   {file_line} |   const {wrong} = ")),
-                "{hint}"
-            );
-            assert!(
-                hint.contains(&format!("+   {file_line} |   const {right} = ")),
-                "{hint}"
-            );
-        }
-        // old_string indices 5/14/23 must never appear as file lines.
-        assert!(!hint.contains("-    5 |   const v3Wrong"), "{hint}");
-        assert!(!hint.contains("-   14 |   const v12Wrong"), "{hint}");
-        assert!(!hint.contains("-   23 |   const v21Wrong"), "{hint}");
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "{hint}"
-        );
-    }
-
-    #[test]
-    fn one_block_with_near_mismatches_merges_into_one_hunk() {
-        // Two wrong lines separated by only 2 Equal lines (<= 2*context) stay
-        // in one hunk, but both conflict runs are still printed.
-        let (content, old) = one_block_fixture(&[3, 6]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 1, "{hint}");
-        assert!(hint.contains("-   16 |   const v3Wrong = 3;"), "{hint}");
-        assert!(hint.contains("-   19 |   const v6Wrong = 6;"), "{hint}");
-        assert!(hint.contains("+   16 |   const v3 = 3;"), "{hint}");
-        assert!(hint.contains("+   19 |   const v6 = 6;"), "{hint}");
-        // Exactly three context lines above the first change and below the last.
-        assert!(hint.contains("   13 |   const v0 = 0;"), "{hint}");
-        assert!(hint.contains("   22 |   const v9 = 9;"), "{hint}");
-        assert!(!hint.contains("   12 | function settings()"), "{hint}");
-        assert!(!hint.contains("   23 |   const v10 = 10;"), "{hint}");
-    }
-
-    #[test]
-    fn hunk_merge_boundary_is_six_unchanged_lines() {
-        // Gap of 6 untouched lines -> the +/- 3 context windows touch, so the
-        // two conflicts merge into one hunk.
-        let (content, old) = one_block_fixture(&[3, 10]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 1, "{hint}");
-        // v3 is line 16, v10 is line 23; merged context = 13..26.
-        assert!(hint.contains("   13 |   const v0 = 0;"), "{hint}");
-        assert!(hint.contains("   26 |   const v13 = 13;"), "{hint}");
-        assert!(!hint.contains("   12 | function settings()"), "{hint}");
-        assert!(!hint.contains("   27 |   const v14 = 14;"), "{hint}");
-        assert!(hint.contains("-   16 |   const v3Wrong = 3;"), "{hint}");
-        assert!(hint.contains("-   23 |   const v10Wrong = 10;"), "{hint}");
-
-        // Gap of 7 untouched lines -> a one-line hole remains, so they split.
-        let (content, old) = one_block_fixture(&[3, 11]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 2, "{hint}");
-        // Hunk 1 = 13..19, hunk 2 = 21..27; line 20 is the middle of the gap.
-        assert!(hint.contains("   19 |   const v6 = 6;"), "{hint}");
-        assert!(hint.contains("   21 |   const v8 = 8;"), "{hint}");
-        assert!(!hint.contains("   20 |   const v7 = 7;"), "{hint}");
-        assert!(hint.contains("   27 |   const v14 = 14;"), "{hint}");
-    }
-
-    /// Manual end-to-end smoke: node generates a long fixture and an
-    /// old_string with multiple cross-region conflicts, then the real tool is
-    /// invoked against it. Run with --ignored --nocapture and both env vars.
-    #[tokio::test]
-    #[ignore = "manual smoke: set JEIKCODE_EDIT_DIAG_FIXTURE / JEIKCODE_EDIT_DIAG_OLD"]
-    async fn manual_node_fixture_multi_region_diagnostic() {
-        let (Ok(fixture), Ok(old_path)) = (
-            std::env::var("JEIKCODE_EDIT_DIAG_FIXTURE"),
-            std::env::var("JEIKCODE_EDIT_DIAG_OLD"),
-        ) else {
-            eprintln!("skip: set JEIKCODE_EDIT_DIAG_FIXTURE and JEIKCODE_EDIT_DIAG_OLD");
-            return;
-        };
-        let old = std::fs::read_to_string(&old_path).unwrap();
-        let fixture_path = std::path::PathBuf::from(&fixture);
-        let dir = fixture_path.parent().unwrap().to_path_buf();
-        let name = fixture_path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let args = serde_json::json!({
-            "path": name,
-            "edits": [{ "old_string": old, "new_string": "unused" }]
-        })
-        .to_string();
-        let r = EditFileTool.execute(&args, &ctx(&dir)).await;
-        assert!(
-            r.is_error,
-            "the deliberately wrong old_string must fail: {}",
+            r.content.contains("[Failure 1] edits[0]:"),
+            "content: {}",
             r.content
         );
-        println!("{}", r.content);
-        assert_diff_invariants(&r.content);
-        let allow_extra = std::env::var("JEIKCODE_EDIT_DIAG_ALLOW_EXTRA")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        if !allow_extra {
-            assert!(
-                !r.content
-                    .contains("<no corresponding line at this position>"),
-                "{}",
-                r.content
-            );
-        }
-        let expected_hunks: usize = std::env::var("JEIKCODE_EDIT_DIAG_EXPECT_HUNKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
+        assert!(
+            r.content.contains("[Failure 2] edits[2]:"),
+            "content: {}",
+            r.content
+        );
         assert_eq!(
-            r.content.matches("👉 Conflict found").count(),
-            expected_hunks,
-            "{}",
-            r.content
+            std::fs::read_to_string(&file_path).unwrap(),
+            "fn a() { 1 }\nfn b() { 20 }\nfn c() { 3 }\n"
         );
     }
 
-    #[test]
-    fn test_token_bag_window_boundary_tie_break_avoids_bogus_discrepancy() {
-        let content = "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport {\n  buildTurnNavItems,\n  buildTurnNavItemsFromOutline,\n  filterTurnNavItems,\n  resolveActiveTurnId,\n  truncateTurnNavLabel,\n  turnNavId,\n  turnNavScrollTop,\n} from './turnNav.ts';\n\ntest('turnNavId is stable', () => {});\n";
-        let file_norm = NormalizedFile::new(content);
+    #[tokio::test]
+    async fn test_single_failed_hunk_uses_true_applied_count_not_sorted_index() {
+        let d = tempfile::tempdir().unwrap();
+        let file_path = d.path().join("order.rs");
+        std::fs::write(
+            &file_path,
+            "fn line_one() { 1 }\nfn line_two() { 2 }\nfn line_three() { 3 }\n",
+        )
+        .unwrap();
 
-        // old_string 从 import { 开始，但多写了 compactTurnNavText
-        let old_string = "import {\n  buildTurnNavItems,\n  buildTurnNavItemsFromOutline,\n  compactTurnNavText,\n  filterTurnNavItems,\n  resolveActiveTurnId,\n  truncateTurnNavLabel,\n  turnNavId,\n  turnNavScrollTop,\n} from './turnNav.ts';";
-        let hint = find_closest_match_snippet(None, &file_norm, old_string).unwrap();
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "order.rs",
+                    "edits": [
+                        { "old_string": "fn line_one() { 1 }", "new_string": "fn line_one() { 10 }" },
+                        { "old_string": "fn missing_early()", "new_string": "fn x()" },
+                        { "old_string": "fn line_three() { 3 }", "new_string": "fn line_three() { 30 }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
 
-        // 核心验证：必须准确定位到真正冲突的 compactTurnNavText 所在行（第 6 行），
-        // 绝不能因为平局先到先得误将第 2 行的 import assert 当作 expected: "" 误报！
-        assert!(hint.contains("compactTurnNavText"), "hint: {hint}");
+        assert!(r.is_error);
         assert!(
-            !hint.contains("import assert"),
-            "hint should not claim line 2 import assert is mismatched: {hint}"
+            r.content
+                .contains("Partially applied: 2/3 hunks succeeded. The file WAS modified."),
+            "content: {}",
+            r.content
         );
         assert!(
-            hint.contains("-   -- |   compactTurnNavText,"),
-            "the extra old line must be visible in the diff: {hint}"
+            r.content.contains("Applied: edits[0, 2]"),
+            "content: {}",
+            r.content
         );
-        assert!(hint.contains("👉 Conflict found"), "hint: {hint}");
+        assert!(
+            r.content.contains("Failed: edits[1]"),
+            "content: {}",
+            r.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "fn line_one() { 10 }\nfn line_two() { 2 }\nfn line_three() { 30 }\n"
+        );
+        assert!(!r.content.contains("previous "), "content: {}", r.content);
     }
 
     #[tokio::test]
@@ -5782,12 +6156,13 @@ fn b() { 2 }
             "cascading overlap must be rejected: {}",
             r.content
         );
-        assert!(r
-            .content
-            .contains("⚠️ Cascading Overlap Conflict (Hunk 2 ➔ Hunk 1)"));
-        assert!(r.content.contains("Hunk 1 (edits[0]) targets code in lines 2-3 that was just modified or removed by Hunk 2 (edits[1])"));
-        assert!(r.content.contains("Overlap Site:"));
-        assert!(r.content.contains("Intersection lines"));
+        assert!(
+            r.content.contains(
+                "Overlap conflict: edits[0] (hunk 1, lines 2-3) overlaps edits[1] (hunk 2, lines 3-4, intersection 3-3)."
+            ),
+            "got: {}",
+            r.content
+        );
 
         // File must stay 100% untouched on disk
         let on_disk = std::fs::read_to_string(&file_path).unwrap();
@@ -6040,5 +6415,880 @@ fn b() { 2 }
         let r = EditFileTool.execute(&args, &ctx(ws.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "world\n");
+    }
+
+    #[test]
+    fn description_keeps_positive_guidance_only() {
+        let desc = EditFileTool.description();
+        assert!(desc.contains("Modify file content via exact string replacement."));
+        assert!(desc.contains("Copy old_string directly from the latest read output."));
+        assert!(desc.contains("Keep each snippet short and unique."));
+        assert!(desc.contains("Merge nearby changes into one hunk."));
+    }
+
+    #[tokio::test]
+    async fn miss_single_line_missing_let_shows_centered_five_lines_and_caret() {
+        let d = tempfile::tempdir().unwrap();
+        let mut lines: Vec<String> = (1..=740)
+            .map(|n| format!("            let filler_{n} = {n};"))
+            .collect();
+        lines[732] = "            let status_overrides = registry.status_overrides.clone();".into();
+        lines[733] =
+            "            let global_pool_servers = registry.global_pool_servers.clone();".into();
+        lines[734] =
+            "            let server_instructions = registry.server_instructions.clone();".into();
+        lines[735] =
+            "            let server_descriptions = registry.server_descriptions.clone();".into();
+        lines[736] = "            let initial_ready = registry.initial_ready.clone();".into();
+        let content = lines.join("\n") + "\n";
+        let path = d.path().join("registry.rs");
+        std::fs::write(&path, &content).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "registry.rs",
+                    "edits": [{
+                        "old_string": "            server_instructions = registry.server_instructions.clone();",
+                        "new_string": "            server_instructions = next.clone();"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error, "diagnostic must never write: {}", r.content);
+        assert!(
+            r.content.contains("Current file content near old_string:"),
+            "{}",
+            r.content
+        );
+        for expected in 733..=737 {
+            assert!(
+                r.content.contains(&format!("{expected}: ")),
+                "missing line {expected}:\n{}",
+                r.content
+            );
+        }
+        assert!(!r.content.contains("732: "), "{}", r.content);
+        assert!(!r.content.contains("738: "), "{}", r.content);
+
+        let result_lines: Vec<&str> = r.content.lines().collect();
+        let pos_735 = result_lines
+            .iter()
+            .position(|l| l.starts_with("735: "))
+            .expect("line 735 present");
+        let caret_line = result_lines[pos_735 + 1];
+        let let_col = result_lines[pos_735].find("let ").expect("let column");
+        assert_eq!(
+            caret_line,
+            format!("{}^^^", " ".repeat(let_col)),
+            "caret must align directly under `let`:\n{}",
+            r.content
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[tokio::test]
+    async fn miss_long_hunk_tail_mismatch_centers_on_mismatch_line() {
+        let d = tempfile::tempdir().unwrap();
+        let lines: Vec<String> = (1..=30)
+            .map(|n| format!("    let item_{n} = {n};"))
+            .collect();
+        let content = lines.join("\n") + "\n";
+        std::fs::write(d.path().join("long.rs"), &content).unwrap();
+
+        let mut old_lines = lines[0..22].to_vec();
+        old_lines[17] = "    let item_18 = WRONG_VALUE;".into();
+        // Also alter the closing anchor line so block-anchor auto-heal rejects
+        // the hunk while line 18 remains the first mismatch line.
+        old_lines[21] = "    let item_22 = DIFFERENT_END;".into();
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "long.rs",
+                    "edits": [{
+                        "old_string": old_lines.join("\n"),
+                        "new_string": "    let replaced = true;"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error);
+        assert!(
+            r.content.contains("Current file content near old_string:"),
+            "{}",
+            r.content
+        );
+        for expected in 16..=20 {
+            assert!(
+                r.content.contains(&format!("{expected}: ")),
+                "missing line {expected}:\n{}",
+                r.content
+            );
+        }
+        assert!(
+            !r.content.contains("1:     let item_1"),
+            "must not truncate from top:\n{}",
+            r.content
+        );
+        assert!(r.content.contains("^"), "{}", r.content);
+    }
+
+    #[test]
+    fn miss_ambiguous_or_low_confidence_candidate_does_not_guess() {
+        let dup_content = [
+            "fn alpha() {",
+            "    let server_instructions = registry.server_instructions.clone();",
+            "}",
+            "fn beta() {",
+            "    let server_instructions = registry.server_instructions.clone();",
+            "}",
+        ]
+        .join("\n");
+        let dup_norm = NormalizedFile::new(&dup_content);
+        assert!(
+            find_closest_match_snippet(
+                None,
+                &dup_norm,
+                "    server_instructions = registry.server_instructions.clone();"
+            )
+            .is_none(),
+            "ambiguous duplicate single-line candidates must not guess"
+        );
+
+        let multi_dup = [
+            "fn a() {",
+            "    step_one();",
+            "    step_two();",
+            "}",
+            "fn b() {",
+            "    step_one();",
+            "    step_two();",
+            "}",
+        ]
+        .join("\n");
+        let multi_norm = NormalizedFile::new(&multi_dup);
+        assert!(
+            find_closest_match_snippet(
+                None,
+                &multi_norm,
+                "    step_one();\n    step_two();\n    step_three();"
+            )
+            .is_none(),
+            "tied multi-line vote regions must not guess"
+        );
+
+        assert!(
+            find_closest_match_snippet(None, &dup_norm, "totally unrelated snippet here").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_identical_hunks_pass_through_and_disambiguate() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("dup.rs");
+        let initial = [
+            "fn one() {",
+            "    disabled: false,",
+            "    config: Stdio,",
+            "}",
+            "fn two() {",
+            "    disabled: false,",
+            "    config: Stdio,",
+            "}",
+            "fn three() {",
+            "    disabled: false,",
+            "    config: Stdio,",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &initial).unwrap();
+
+        let args = serde_json::json!({
+            "path": "dup.rs",
+            "edits": [
+                { "old_string": "    disabled: false,\n    config: Stdio,", "new_string": "    disabled: false,\n    description: String::new(),\n    config: Stdio," },
+                { "old_string": "    disabled: false,\n    config: Stdio,", "new_string": "    disabled: false,\n    description: String::new(),\n    config: Stdio," },
+                { "old_string": "    disabled: false,\n    config: Stdio,", "new_string": "    disabled: false,\n    description: String::new(),\n    config: Stdio," }
+            ]
+        })
+        .to_string();
+        let normalized = crate::argument_repair::normalize_edit_file_args(&args);
+        assert_eq!(normalized, args, "duplicate hunks must not be stripped");
+
+        let r = EditFileTool.execute(&normalized, &ctx(d.path())).await;
+        assert!(!r.is_error, "expected disambiguated success: {}", r.content);
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(updated.matches("description: String::new(),").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn partial_success_nine_of_ten_hunks_persist_and_sync_state() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("ten.rs");
+        let initial = (0..10)
+            .map(|i| {
+                if i == 3 {
+                    "    let val_3 = original_3();".to_string()
+                } else {
+                    format!("    let val_{i} = old_{i}();")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &initial).unwrap();
+        crate::tools::write_state::record_read(&path);
+
+        let edits: Vec<_> = (0..10)
+            .map(|i| {
+                if i == 3 {
+                    serde_json::json!({
+                        "old_string": "    val_3 = original_3();",
+                        "new_string": "    val_3 = new_3();"
+                    })
+                } else {
+                    serde_json::json!({
+                        "old_string": format!("    let val_{i} = old_{i}();"),
+                        "new_string": format!("    let val_{i} = new_{i}();")
+                    })
+                }
+            })
+            .collect();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({ "path": "ten.rs", "edits": edits }).to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error, "partial success must keep is_error=true");
+        assert!(
+            r.content
+                .contains("Partially applied: 9/10 hunks succeeded. The file WAS modified."),
+            "{}",
+            r.content
+        );
+        assert!(
+            r.content
+                .contains("Applied: edits[0, 1, 2, 4, 5, 6, 7, 8, 9]"),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("Failed: edits[3]"), "{}", r.content);
+        assert!(r.content.contains("[Failure 1] edits[3]:"), "{}", r.content);
+        assert!(r.content.contains("^^^"), "{}", r.content);
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        for i in 0..10 {
+            if i == 3 {
+                assert!(updated.contains("let val_3 = original_3();"));
+            } else {
+                assert!(updated.contains(&format!("let val_{i} = new_{i}();")));
+            }
+        }
+        // Downstream state must reflect the partial write (history + write_state).
+        let sibling = d.path().join("other.rs");
+        let found = crate::tools::edit_history::find_exact_match_in_recent_files(
+            &sibling,
+            "let val_0 = new_0();",
+            d.path(),
+        );
+        assert_eq!(
+            found.as_deref(),
+            Some(crate::pathnorm::canonicalize(&path).unwrap().as_path()),
+            "edit_history must record the committed partial content"
+        );
+        assert_eq!(
+            crate::tools::write_state::check_write_permitted(&path),
+            crate::tools::write_state::WritePermission::RefusedUnread,
+            "write_state::record_edit must run after partial success so stale full writes stay guarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_success_excludes_overlapping_and_dependent_hunks() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("deps.rs");
+        let initial = [
+            "fn alpha() { keep_a(); }",
+            "fn overlap() {",
+            "    stage_one();",
+            "    stage_two();",
+            "}",
+            "fn other_site() { marker(); }",
+            "fn shared() { target_tok(); }",
+            "fn fail_site() { target_tok(); }",
+            "fn independent() { old_ok(); }",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &initial).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "deps.rs",
+                    "edits": [
+                        // edits[0]: fails on stage_two (overlap with edits[1])
+                        { "old_string": "    stage_one();\n    stage_two_typo();", "new_string": "    bad();" },
+                        // edits[1]: overlaps edits[0] and produces mid_stage()
+                        { "old_string": "    stage_two();", "new_string": "    mid_stage();" },
+                        // edits[2]: depends on edits[1]'s output (mid_stage)
+                        { "old_string": "    mid_stage();", "new_string": "    final_stage();" },
+                        // edits[3]: fails directly on fail_site
+                        { "old_string": "fn fail_site() { target_tok_bad(); }", "new_string": "fn fail_site() { fixed(); }" },
+                        // edits[4]: replace_all hits both shared and fail_site (overlaps edits[3])
+                        { "old_string": "target_tok()", "new_string": "replaced_tok()", "replace_all": true },
+                        // edits[5]: completely independent
+                        { "old_string": "fn independent() { old_ok(); }", "new_string": "fn independent() { new_ok(); }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error);
+        assert!(
+            r.content
+                .contains("Partially applied: 1/6 hunks succeeded. The file WAS modified."),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("Applied: edits[5]"), "{}", r.content);
+        assert!(r.content.contains("Failed: edits[0, 3]"), "{}", r.content);
+        assert!(
+            r.content
+                .contains("Excluded (overlaps/depends on failed): edits[1, 2, 4]"),
+            "{}",
+            r.content
+        );
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("    stage_two();"),
+            "overlapping hunk must not commit"
+        );
+        assert!(
+            !updated.contains("mid_stage"),
+            "dependent hunk must not commit"
+        );
+        assert!(
+            !updated.contains("final_stage"),
+            "dependent hunk must not commit"
+        );
+        assert!(
+            !updated.contains("replaced_tok"),
+            "overlapping replace_all must not commit"
+        );
+        assert!(
+            updated.contains("fn independent() { new_ok(); }"),
+            "independent hunk must commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_hunks_failed_leaves_file_bytes_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("all_fail.rs");
+        let raw = b"fn a() { 1 }\r\nfn b() { 2 }\r\n";
+        std::fs::write(&path, raw).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "all_fail.rs",
+                    "edits": [
+                        { "old_string": "fn missing_1()", "new_string": "x" },
+                        { "old_string": "fn missing_2()", "new_string": "y" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error);
+        assert!(
+            r.content
+                .starts_with("All hunks failed. The file was NOT modified."),
+            "{}",
+            r.content
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_partial_success_is_accurate() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("race.rs");
+        std::fs::write(&path, "fn a() { 1 }\nfn b() { 2 }\nfn c() { 3 }\n").unwrap();
+
+        let canonical = crate::pathnorm::canonicalize(&path).unwrap();
+        let lock_key = crate::pathnorm::path_case_key(&canonical);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let held = acquire_edit_lock(&lock_key, &cancel).await.unwrap();
+
+        let d_path = d.path().to_path_buf();
+        let edit_task = tokio::spawn(async move {
+            EditFileTool
+                .execute(
+                    &serde_json::json!({
+                        "path": "race.rs",
+                        "edits": [
+                            { "old_string": "fn a() { 1 }", "new_string": "fn a() { 10 }" },
+                            { "old_string": "fn b() { 2 }", "new_string": "fn b() { 20 }" },
+                            { "old_string": "fn c() { 3 }", "new_string": "fn c() { 30 }" }
+                        ]
+                    })
+                    .to_string(),
+                    &ctx(&d_path),
+                )
+                .await
+        });
+
+        // Give the edit task a moment to snapshot the file and block on the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // Concurrent writer changes `fn b() { 2 }` -> `fn b() { 999 }`.
+        std::fs::write(&path, "fn a() { 1 }\nfn b() { 999 }\nfn c() { 3 }\n").unwrap();
+        drop(held);
+
+        let r = edit_task.await.unwrap();
+        assert!(
+            r.is_error,
+            "concurrent retry with 1 miss must return is_error=true: {}",
+            r.content
+        );
+        assert!(
+            r.content
+                .contains("Partially applied: 2/3 hunks succeeded. The file WAS modified."),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("Applied: edits[0, 2]"), "{}", r.content);
+        assert!(r.content.contains("Failed: edits[1]"), "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fn a() { 10 }\nfn b() { 999 }\nfn c() { 30 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_failure_never_reports_partial_success() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("readonly_partial.rs");
+        let initial = "fn a() { 1 }\nfn b() { 2 }\n";
+        std::fs::write(&path, initial).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "readonly_partial.rs",
+                    "edits": [
+                        { "old_string": "fn a() { 1 }", "new_string": "fn a() { 10 }" },
+                        { "old_string": "fn missing()", "new_string": "fn x()" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        // Restore writable so tempdir cleanup succeeds on Windows.
+        let mut restore = std::fs::metadata(&path).unwrap().permissions();
+        restore.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, restore);
+
+        assert!(r.is_error);
+        assert!(
+            !r.content.contains("Partially applied:"),
+            "write failure must never claim partial success: {}",
+            r.content
+        );
+        assert!(r.content.contains("NOT modified"), "{}", r.content);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+
+    #[test]
+    fn format_edit_index_list_collapses_long_contiguous_runs() {
+        assert_eq!(format_edit_index_list(&[3]), "edits[3]");
+        assert_eq!(
+            format_edit_index_list(&[0, 1, 2, 4, 5, 6, 7, 8, 9]),
+            "edits[0, 1, 2, 4, 5, 6, 7, 8, 9]"
+        );
+        assert_eq!(
+            format_edit_index_list(&[0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            "edits[0-2, 4-15]"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_success_excludes_token_normalized_overlap_both_directions() {
+        // Subcase A: exact runs first (line 2), token-normalized `a\u{200b}bc();` fails;
+        // independent tail hunk still commits while competing line 2 edit is excluded.
+        let d = tempfile::tempdir().unwrap();
+        let path_a = d.path().join("tok_a.rs");
+        let initial_a = "fn keep() { 1 }\nabc();\nfn tail() { 2 }\n";
+        std::fs::write(&path_a, initial_a).unwrap();
+
+        let r_a = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "tok_a.rs",
+                    "edits": [
+                        { "old_string": "a\u{200b}bc();", "new_string": "token_new();" },
+                        { "old_string": "abc();", "new_string": "exact_new();" },
+                        { "old_string": "fn tail() { 2 }", "new_string": "fn tail() { 20 }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r_a.is_error, "{}", r_a.content);
+        assert!(
+            r_a.content
+                .contains("Partially applied: 1/3 hunks succeeded. The file WAS modified."),
+            "{}",
+            r_a.content
+        );
+        assert!(r_a.content.contains("Applied: edits[2]"), "{}", r_a.content);
+        assert!(r_a.content.contains("Failed: edits[0]"), "{}", r_a.content);
+        assert!(
+            r_a.content
+                .contains("Excluded (overlaps/depends on failed): edits[1]"),
+            "{}",
+            r_a.content
+        );
+        assert!(
+            r_a.content.contains("Overlap conflict: edits[0]"),
+            "{}",
+            r_a.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_a).unwrap(),
+            "fn keep() { 1 }\nabc();\nfn tail() { 20 }\n"
+        );
+
+        // Subcase B: only competing token-normalized and exact hunks -> file untouched.
+        let path_b = d.path().join("tok_b.rs");
+        let initial_b = "fn keep() { 1 }\nabc();\n";
+        std::fs::write(&path_b, initial_b).unwrap();
+        let r_b = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "tok_b.rs",
+                    "edits": [
+                        { "old_string": "a\u{200b}bc();", "new_string": "token_new();" },
+                        { "old_string": "abc();", "new_string": "exact_new();" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r_b.is_error);
+        assert!(r_b.content.contains("NOT modified"), "{}", r_b.content);
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), initial_b);
+
+        // Subcase C: line 1 puts both hunks at read_start=0 so edits[0] (token-normalized)
+        // runs FIRST and succeeds, causing edits[1] (exact) to fail.
+        let path_c = d.path().join("tok_c.rs");
+        let initial_c = "abc();\nfn tail() { 2 }\n";
+        std::fs::write(&path_c, initial_c).unwrap();
+        let r_c = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "tok_c.rs",
+                    "edits": [
+                        { "old_string": "a\u{200b}bc();", "new_string": "token_new();" },
+                        { "old_string": "abc();", "new_string": "exact_new();" },
+                        { "old_string": "fn tail() { 2 }", "new_string": "fn tail() { 20 }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r_c.is_error, "{}", r_c.content);
+        assert!(
+            r_c.content
+                .contains("Partially applied: 1/3 hunks succeeded. The file WAS modified."),
+            "{}",
+            r_c.content
+        );
+        assert!(r_c.content.contains("Applied: edits[2]"), "{}", r_c.content);
+        assert!(r_c.content.contains("Failed: edits[1]"), "{}", r_c.content);
+        assert!(
+            r_c.content
+                .contains("Excluded (overlaps/depends on failed): edits[0]"),
+            "{}",
+            r_c.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_c).unwrap(),
+            "abc();\nfn tail() { 20 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_success_excludes_comment_style_block_anchor_and_boundary_overlaps() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("fuzzy_overlap.java");
+        let initial = [
+            "class Demo {",
+            "    /** 创建时间 */",
+            "    private String createTime;",
+            "    void work() {",
+            "        stepAlpha();",
+            "        stepBeta();",
+            "        stepGamma();",
+            "    }",
+            "    void boundary() {",
+            "        keepTop();",
+            "        targetMid();",
+            "        keepBot();",
+            "    }",
+            "    int independent = 1;",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &initial).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "fuzzy_overlap.java",
+                    "edits": [
+                        // comment-style overlap with edits[1]
+                        {
+                            "old_string": "    /**\n     * 创建时间\n     */\n    private String createTime;",
+                            "new_string": "    /** 创建时间 */\n    private String createdAt;"
+                        },
+                        {
+                            "old_string": "    private String createTime;",
+                            "new_string": "    private String ts;"
+                        },
+                        // block-anchor overlap with edits[3] (interior typo on stepBeta)
+                        {
+                            "old_string": "    void work() {\n        stepAlpha();\n        stepBetaTypo();\n        stepGamma();\n    }",
+                            "new_string": "    void work() {\n        rewritten();\n    }"
+                        },
+                        {
+                            "old_string": "        stepBeta();",
+                            "new_string": "        stepBetaOther();"
+                        },
+                        // trimmed-boundary overlap with edits[5] (extra matching first line;
+                        // dropping it lets try_fuzzy_replace match lines 10-12 directly)
+                        {
+                            "old_string": "        extraFake();\n        keepTop();\n        targetMid();\n        keepBot();",
+                            "new_string": "        extraFake();\n        keepTop();\n        boundaryNew();\n        keepBot();"
+                        },
+                        {
+                            "old_string": "        targetMid();",
+                            "new_string": "        targetOther();"
+                        },
+                        // independent hunk
+                        {
+                            "old_string": "    int independent = 1;",
+                            "new_string": "    int independent = 2;"
+                        }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error, "{}", r.content);
+        assert!(
+            r.content
+                .contains("Partially applied: 1/7 hunks succeeded. The file WAS modified."),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("Applied: edits[6]"), "{}", r.content);
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("private String createTime;"), "{updated}");
+        assert!(updated.contains("stepBeta();"), "{updated}");
+        assert!(updated.contains("targetMid();"), "{updated}");
+        assert!(updated.contains("int independent = 2;"), "{updated}");
+    }
+
+    #[tokio::test]
+    async fn miss_error_omits_outdated_exact_whitespace_claim() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("msg.rs"),
+            "fn demo() {\n    let alpha = 1;\n    let beta = 2;\n    let gamma = 3;\n}\n",
+        )
+        .unwrap();
+
+        let with_hint = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "msg.rs",
+                    "edits": [{
+                        "old_string": "    let alpha = 1;\n    let beta = WRONG;\n    let gamma = DIFFERENT;",
+                        "new_string": "    let ok = true;"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(with_hint.is_error);
+        assert!(with_hint.content.contains("Could not find old_string in"));
+        assert!(with_hint
+            .content
+            .contains("Current file content near old_string:"));
+        assert!(!with_hint.content.contains("It must match exactly"));
+
+        let without_hint = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "msg.rs",
+                    "edits": [{
+                        "old_string": "completely unrelated content that matches nothing at all",
+                        "new_string": "x"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(without_hint.is_error);
+        assert!(without_hint
+            .content
+            .contains("Could not find old_string in"));
+        assert!(!without_hint.content.contains("It must match exactly"));
+    }
+
+    #[tokio::test]
+    async fn multi_match_never_rewrites_wrong_site_via_history() {
+        // Regression for session 507d6a07 seq=1174 -> 1186 -> 1192:
+        // adding a second identical line must NOT allow an ambiguous single-line
+        // edit to bypass uniqueness by rebasing onto an earlier snapshot.
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("runtime.rs");
+        let v0 = [
+            "fn emit_tagged(tagged: Tagged) {",
+            "    let gen = tagged.generation;",
+            "    let _ = gen;",
+            "}",
+            "fn emit_direct(handle: Handle) {",
+            "    let envelope = SequencedRuntimeEvent {",
+            "        generation: handle.generation,",
+            "        event: CodingRuntimeEvent::Agent(event),",
+            "    };",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &v0).unwrap();
+
+        let r1 = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "runtime.rs",
+                    "edits": [{
+                        "old_string": "    let _ = gen;",
+                        "new_string": "    let envelope = SequencedRuntimeEvent {\n        generation: tagged.generation,\n        event: CodingRuntimeEvent::Agent(event),\n    };"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r1.is_error, "{}", r1.content);
+        let after_r1 = std::fs::read_to_string(&path).unwrap();
+
+        let r2 = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "runtime.rs",
+                    "edits": [{
+                        "old_string": "        event: CodingRuntimeEvent::Agent(event),",
+                        "new_string": "        event: unwrap_runtime_event_for_display(tagged.event),"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r2.is_error, "ambiguous edit must fail: {}", r2.content);
+        assert!(
+            r2.content.contains("old_string appears 2 times at lines"),
+            "{}",
+            r2.content
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after_r1);
+    }
+
+    #[tokio::test]
+    async fn trimmed_boundary_refuses_to_drop_structural_closing_delimiter() {
+        // Regression for session 507d6a07 seq=1554:
+        // when the file is missing `],`, boundary trimming must NOT silently drop
+        // the trailing `],` from old_string/new_string and report success.
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("registry.rs");
+        let initial = [
+            "Ok(ListToolsResult {",
+            "    tools: vec![",
+            "        McpToolDefinition {",
+            "            name: \"echo\".to_string(),",
+            "        },",
+            "})",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &initial).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "registry.rs",
+                    "edits": [{
+                        "old_string": "        McpToolDefinition {\n            name: \"echo\".to_string(),\n        },\n    ],",
+                        "new_string": "        McpToolDefinition {\n            name: \"echo\".to_string(),\n        },\n        McpToolDefinition {\n            name: \"update\".to_string(),\n        },\n    ],"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error, "must not drop missing `],`: {}", r.content);
+        assert!(
+            r.content.contains("Current file content near old_string:"),
+            "{}",
+            r.content
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+
+    #[test]
+    fn schema_describes_edits_as_json_array() {
+        let schema = EditFileTool.parameters_schema();
+        let desc = schema["properties"]["edits"]["description"]
+            .as_str()
+            .expect("edits description");
+        assert!(
+            desc.contains("JSON array"),
+            "unexpected description: {desc}"
+        );
     }
 }

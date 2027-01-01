@@ -68,3 +68,33 @@ test('mobile keyboard keeps the composer against the IME without a dead gap', ()
   assert.match(css, /html\[data-keyboard-open\] \.landing-input\s*\{[^}]*margin-top:\s*auto;/s);
   assert.match(css, /html\[data-keyboard-open\] \.landing-chips\s*\{[^}]*display:\s*none;/s);
 });
+
+test('mobile send collapses the soft keyboard once instead of bouncing focus back', () => {
+  const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
+
+  assert.match(chat, /function focusComposerSoon\(\)\s*\{\s*if \(isMobileComposer\(\)\) return;/);
+  assert.match(
+    chat,
+    /function settleComposerFocusAfterSend\(keepFocusOnDesktop:\s*boolean\)\s*\{[\s\S]*?if \(isMobileComposer\(\)\)\s*\{[\s\S]*?setComposerFocused\(false\);[\s\S]*?ta\.blur\(\);/,
+  );
+});
+
+test('mobile composer collapses to a compact single-row pill when idle without rebuilding DOM', () => {
+  const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
+  const css = readFileSync(join(root, 'src/styles/app.css'), 'utf8');
+
+  assert.match(chat, /subscribeSoftKeyboardOpen\(/);
+  assert.match(
+    chat,
+    /const isMobileComposerCompact = shouldMobileComposerBeCompact\(\{[\s\S]*?usesSoftKeyboard:\s*isTouchSoftKeyboardDevice\(\),[\s\S]*?softKeyboardOpen,[\s\S]*?composerFocused,[\s\S]*?draftExceedsSingleLine,[\s\S]*?hasAttachments:\s*pendingAttach\.length > 0,[\s\S]*?uploading,[\s\S]*?dragOver,[\s\S]*?hasAttachError:\s*Boolean\(attachError\),[\s\S]*?hasInlineMenuOpen:\s*slashOpen \|\| atOpen \|\| hashOpen \|\| modeMenuOpen,[\s\S]*?\}\);/,
+  );
+  assert.match(chat, /onOpenChange=\{setModeMenuOpen\}/);
+  assert.match(chat, /isMobileComposerCompact \? ' is-mobile-compact' : ''/);
+  assert.match(chat, /target\.closest\('\.btn-native-upload, \.btn-stop, \.btn-send, \.composer-compact-tokens'\)/);
+  assert.match(chat, /class=\{'composer-tokens-anchor' \+ \(hasData \? '' : ' is-empty'\)\}/);
+  assert.match(css, /@media \(max-width: 768px\)[\s\S]*?\.input-box\.is-mobile-compact\s*\{[^}]*flex-direction:\s*row;[^}]*border-radius:\s*9999px;/s);
+  assert.match(css, /\.input-box\.is-mobile-compact \.composer-meta-group\s*\{[^}]*display:\s*contents\s*!important;/s);
+  assert.match(css, /\.input-box\.is-mobile-compact \.composer-tokens-anchor\.is-empty\s*\{[^}]*display:\s*none\s*!important;/s);
+  assert.match(css, /\.input-box\.is-mobile-compact \.composer-compact-tokens \.token-pill\.token-total\s*\{[^}]*display:\s*none\s*!important;/s);
+  assert.match(css, /\.input-box\.is-mobile-compact \.input-footer-primary \.composer-model-controls,\s*\.input-box\.is-mobile-compact \.input-footer-actions > \.mode-selector\s*\{[^}]*display:\s*none\s*!important;/s);
+});

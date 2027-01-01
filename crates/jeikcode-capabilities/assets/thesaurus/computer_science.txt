@@ -8,6 +8,7 @@
 队列, 先进先出 = queue, fifo, deque
 双端队列 = deque, double_ended
 哈希表, 散列表 = hash, hashmap, hashtable, dict, unordered_map
+哈希, 摘要, 校验和 = hash, digest, sha256, sha1, md5, checksum, messagedigest
 集合, 去重 = set, hashset, dedup, unique
 映射, 键值对 = map, mapping, key_value, kv
 树, 二叉树 = tree, binary_tree, bst

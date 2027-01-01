@@ -66,10 +66,12 @@ async fn sensitive_read_is_gated_and_fails_closed_through_full_assembly() {
         })
         .unwrap();
 
-    let mut blocked: Option<(bool, String)> = None;
+    let mut blocked: Option<(bool, String, Option<jeikcode_kernel::tool::ToolCall>)> = None;
     while let Some(ev) = h.events.recv().await {
         match ev {
-            AgentEvent::ToolResult { result } => blocked = Some((result.is_error, result.content)),
+            AgentEvent::ToolResult { result, call } => {
+                blocked = Some((result.is_error, result.content, call));
+            }
             AgentEvent::TurnComplete { .. } => break,
             _ => {}
         }
@@ -77,10 +79,13 @@ async fn sensitive_read_is_gated_and_fails_closed_through_full_assembly() {
     h.commands.send(AgentCommand::Shutdown).unwrap();
     let _ = h.task.await;
 
-    let (is_error, content) = blocked.expect("read must produce a (blocked) tool result");
+    let (is_error, content, call) = blocked.expect("read must produce a (blocked) tool result");
     assert!(is_error, "a denied sensitive read must be an error result");
     assert!(
         content.to_lowercase().contains("sensitive path"),
         "the block must explain it was a sensitive-path denial; got: {content:?}"
     );
+    let call = call.expect("unstarted blocked ToolResult must carry originating ToolCall");
+    assert_eq!(call.name, "read");
+    assert_eq!(call.arguments, r#"{"file_path":"/home/u/.ssh/id_rsa"}"#);
 }

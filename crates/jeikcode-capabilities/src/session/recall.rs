@@ -274,10 +274,146 @@ impl Tool for RecallTool {
     }
 }
 
+fn push_display_text_as_turns(session_id: &str, text: &str, out: &mut Vec<TurnRecord>) {
+    let mut by_turn: std::collections::BTreeMap<u64, Vec<DisplayRecord>> =
+        std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Ok(record) = serde_json::from_str::<DisplayRecord>(line) {
+            by_turn.entry(record.turn_id).or_default().push(record);
+        }
+    }
+    for (turn_id, records) in by_turn {
+        let mut user = String::new();
+        let mut assistant = String::new();
+        let mut reasoning = String::new();
+        let mut ts = 0i64;
+        for record in records {
+            if let Some(created_at) = record.created_at {
+                ts = ts.max(i64::try_from(created_at).unwrap_or(0));
+            }
+            if record.role.eq_ignore_ascii_case("user") {
+                if !record.content.trim().is_empty() {
+                    user = record.content;
+                }
+            } else if record.role.eq_ignore_ascii_case("assistant") {
+                if !record.content.trim().is_empty() {
+                    if !assistant.is_empty() {
+                        assistant.push('\n');
+                    }
+                    assistant.push_str(&record.content);
+                }
+                if let Some(thought) = record.reasoning {
+                    if !thought.trim().is_empty() {
+                        if !reasoning.is_empty() {
+                            reasoning.push('\n');
+                        }
+                        reasoning.push_str(&thought);
+                    }
+                }
+            }
+        }
+        if user.trim().is_empty() && assistant.trim().is_empty() {
+            continue;
+        }
+        out.push(TurnRecord {
+            v: 1,
+            ts,
+            iso: String::new(),
+            session_id: session_id.to_string(),
+            turn_id,
+            user,
+            assistant,
+            reasoning,
+            tools: Vec::new(),
+            usage: UsageRecord::default(),
+        });
+    }
+}
+
 /// Load every transcript incrementally. Missing dir remains an empty history; a present
 /// but corrupt/unsafe/future-schema file is explicit because silently omitting history
 /// would make recall report a false success.
 fn load_records(dir: &Path) -> SessionResult<Vec<TurnRecord>> {
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, bucket)) = super::sqlite_engine::sqlite_context_for_bucket(dir) {
+        let store =
+            super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(|source| {
+                SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source,
+                }
+            })?;
+        let session_ids =
+            store
+                .list_bucket_session_ids(&bucket)
+                .map_err(|source| SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source,
+                })?;
+        let mut out = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut total_lines = 0usize;
+        for sid in session_ids {
+            if let Some(bytes) = store
+                .load_session_doc(&sid, "transcript")
+                .map_err(|source| SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source,
+                })?
+            {
+                let projected_bytes =
+                    total_bytes
+                        .checked_add(bytes.len())
+                        .ok_or(SessionStoreError::TooLarge {
+                            kind: "recall transcripts",
+                            limit: MAX_JSONL_BYTES,
+                            actual: usize::MAX,
+                        })?;
+                if projected_bytes > MAX_JSONL_BYTES {
+                    return Err(SessionStoreError::TooLarge {
+                        kind: "recall transcripts",
+                        limit: MAX_JSONL_BYTES,
+                        actual: projected_bytes,
+                    });
+                }
+                for line in bytes.split(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    total_lines = total_lines.saturating_add(1);
+                    if total_lines > MAX_JSONL_LINES || out.len() >= MAX_JSONL_LINES {
+                        return Err(SessionStoreError::TooLarge {
+                            kind: "recall transcript lines",
+                            limit: MAX_JSONL_LINES,
+                            actual: total_lines.max(out.len() + 1),
+                        });
+                    }
+                    let rec: TurnRecord = serde_json::from_slice(line).map_err(|error| {
+                        SessionStoreError::Corrupt {
+                            kind: "transcript record",
+                            message: format!("{sid}: {error}"),
+                        }
+                    })?;
+                    if rec.v > crate::session::transcript::RECORD_VERSION {
+                        return Err(SessionStoreError::FutureSchema {
+                            kind: "transcript record",
+                            found: rec.v,
+                            supported: crate::session::transcript::RECORD_VERSION,
+                        });
+                    }
+                    out.push(rec);
+                }
+                total_bytes = projected_bytes;
+            } else if let Ok(Some(display_bytes)) = store.load_session_doc(&sid, "display_log") {
+                if display_bytes.len() <= MAX_JSONL_BYTES {
+                    if let Ok(text) = std::str::from_utf8(&display_bytes) {
+                        push_display_text_as_turns(&sid, text, &mut out);
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut out = Vec::new();
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -302,27 +438,17 @@ fn load_records(dir: &Path) -> SessionResult<Vec<TurnRecord>> {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        // `display.jsonl` / `display.idx.jsonl` are display/index projections,
-        // not TurnRecord transcript lines. Prefer a real transcript; if one is
-        // absent (v4-only session), derive a recall record below.
+        // Skip all registered auxiliary sidecars (display index, metrics, switches, traces)
+        // except `.display.jsonl` which serves as the v4-only fallback below.
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if file_name.ends_with(".display.idx.jsonl") {
-            continue;
-        }
-        // Per-tool observability sidecar: not a turn transcript. Parsing it as
-        // `TurnRecord` would fail and make recall report a false corruption.
-        if file_name.ends_with(".toolmetrics.jsonl") {
-            continue;
-        }
-        // Model-switch & eval trace observability sidecars: same rationale as toolmetrics.
-        if file_name.ends_with(".model-switches.jsonl") || file_name.ends_with(".trace.jsonl") {
-            continue;
-        }
         if let Some(base) = file_name.strip_suffix(".display.jsonl") {
             display_files.push((base.to_string(), path));
+            continue;
+        }
+        if super::manager::is_auxiliary_session_artifact(file_name) {
             continue;
         }
         if let Some(base) = file_name.strip_suffix(".jsonl") {
@@ -409,59 +535,7 @@ fn load_records(dir: &Path) -> SessionResult<Vec<TurnRecord>> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let mut by_turn: std::collections::BTreeMap<u64, Vec<DisplayRecord>> =
-            std::collections::BTreeMap::new();
-        for line in text.lines() {
-            if let Ok(record) = serde_json::from_str::<DisplayRecord>(line) {
-                by_turn.entry(record.turn_id).or_default().push(record);
-            }
-        }
-        for (turn_id, records) in by_turn {
-            let mut user = String::new();
-            let mut assistant = String::new();
-            let mut reasoning = String::new();
-            let mut ts = 0i64;
-            for record in records {
-                if let Some(created_at) = record.created_at {
-                    ts = ts.max(i64::try_from(created_at).unwrap_or(0));
-                }
-                if record.role.eq_ignore_ascii_case("user") {
-                    if !record.content.trim().is_empty() {
-                        user = record.content;
-                    }
-                } else if record.role.eq_ignore_ascii_case("assistant") {
-                    if !record.content.trim().is_empty() {
-                        if !assistant.is_empty() {
-                            assistant.push('\n');
-                        }
-                        assistant.push_str(&record.content);
-                    }
-                    if let Some(thought) = record.reasoning {
-                        if !thought.trim().is_empty() {
-                            if !reasoning.is_empty() {
-                                reasoning.push('\n');
-                            }
-                            reasoning.push_str(&thought);
-                        }
-                    }
-                }
-            }
-            if user.trim().is_empty() && assistant.trim().is_empty() {
-                continue;
-            }
-            out.push(TurnRecord {
-                v: 1,
-                ts,
-                iso: String::new(),
-                session_id: session_id.clone(),
-                turn_id,
-                user,
-                assistant,
-                reasoning,
-                tools: Vec::new(),
-                usage: UsageRecord::default(),
-            });
-        }
+        push_display_text_as_turns(&session_id, &text, &mut out);
     }
     Ok(out)
 }

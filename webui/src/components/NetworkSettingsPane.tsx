@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { X } from 'lucide-react';
+import { createPortal } from 'preact/compat';
+import { Check, ChevronDown, X } from 'lucide-react';
 import {
   DEFAULT_NETWORK_SETTINGS,
   getNetworkSecurity,
@@ -17,7 +18,15 @@ import {
   clonePolicyShape,
   normalizeWhitelistEntry,
 } from '../lib/networkSecurityState';
+import {
+  DEFAULT_WEBUI_TOKEN_TTL_SECS,
+  TOKEN_TTL_UNITS,
+  ttlPartsToSecs,
+  ttlSecsToParts,
+  type TokenTtlUnit,
+} from '../lib/cidrHost';
 import { useSettings } from '../settings';
+import { getPageZoom } from '../lib/pageZoom';
 import { SettingsPaneHeader } from './SettingsPaneHeader';
 
 export interface NetworkSettingsPaneProps {
@@ -49,6 +58,7 @@ const DEFAULT_SECURITY: NetworkSecurityConfig = {
     require_intranet_https: false,
     require_public_https: false,
   },
+  webui_token_ttl_secs: DEFAULT_WEBUI_TOKEN_TTL_SECS,
 };
 
 function cloneNetwork(src: NetworkSettingsConfig): NetworkSettingsConfig {
@@ -61,6 +71,10 @@ function cloneSecurity(src: NetworkSecurityConfig): NetworkSecurityConfig {
   return {
     web_fetch: clonePolicyShape(src.web_fetch, DEFAULT_SECURITY.web_fetch),
     upstream_models: clonePolicyShape(src.upstream_models, DEFAULT_SECURITY.upstream_models),
+    webui_token_ttl_secs:
+      typeof src.webui_token_ttl_secs === 'number' && Number.isFinite(src.webui_token_ttl_secs)
+        ? Math.max(0, Math.round(src.webui_token_ttl_secs))
+        : DEFAULT_WEBUI_TOKEN_TTL_SECS,
   };
 }
 
@@ -75,6 +89,9 @@ function networkEqual(a: NetworkSettingsConfig, b: NetworkSettingsConfig): boole
 }
 
 function securityEqual(a: NetworkSecurityConfig, b: NetworkSecurityConfig): boolean {
+  const ttlA = a.webui_token_ttl_secs ?? DEFAULT_WEBUI_TOKEN_TTL_SECS;
+  const ttlB = b.webui_token_ttl_secs ?? DEFAULT_WEBUI_TOKEN_TTL_SECS;
+  if (ttlA !== ttlB) return false;
   return (['web_fetch', 'upstream_models'] as const).every(
     (k) =>
       a[k].mode === b[k].mode &&
@@ -116,6 +133,21 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
     web_fetch: null,
     upstream_models: null,
   });
+  const [ttlEditing, setTtlEditing] = useState(false);
+  const [ttlDraftText, setTtlDraftText] = useState('7');
+  const [ttlUnit, setTtlUnit] = useState<TokenTtlUnit>('d');
+  const [ttlAmount, setTtlAmount] = useState(7);
+  const [unitMenuOpen, setUnitMenuOpen] = useState(false);
+  const [unitMenuPos, setUnitMenuPos] = useState<{
+    top: number;
+    right: number;
+    minWidth: number;
+    openUp: boolean;
+  } | null>(null);
+  const ttlInputRef = useRef<HTMLInputElement | null>(null);
+  const ttlPillRef = useRef<HTMLSpanElement | null>(null);
+  const unitBtnRef = useRef<HTMLButtonElement | null>(null);
+  const unitMenuRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -149,8 +181,13 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
             setNetBaseline(cloneNetwork(netRes));
           }
           if (secRes && canSyncNetworkSecurity(secDirtyRef.current, savingRef.current)) {
-            setSecDraft(cloneSecurity(secRes));
-            setSecBaseline(cloneSecurity(secRes));
+            const cloned = cloneSecurity(secRes);
+            const parts = ttlSecsToParts(cloned.webui_token_ttl_secs ?? DEFAULT_WEBUI_TOKEN_TTL_SECS);
+            setTtlAmount(parts.amount);
+            setTtlUnit(parts.unit);
+            setTtlDraftText(String(parts.amount));
+            setSecDraft(cloned);
+            setSecBaseline(cloned);
           }
         })
         .finally(() => {
@@ -174,6 +211,11 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
   const handleResetDefaults = useCallback(() => {
     setNetDraft(cloneNetwork(DEFAULT_NETWORK_SETTINGS));
     setSecDraft(cloneSecurity(DEFAULT_SECURITY));
+    setTtlAmount(7);
+    setTtlUnit('d');
+    setTtlDraftText('7');
+    setTtlEditing(false);
+    setUnitMenuOpen(false);
     setWhitelistInputs({ web_fetch: '', upstream_models: '' });
     setWhitelistErrors({ web_fetch: null, upstream_models: null });
     setSavedSuccess(false);
@@ -281,6 +323,156 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
     }));
   };
 
+  const commitTtlDraft = () => {
+    const num = Number(ttlDraftText.replace(/[^\d]/g, ''));
+    const nextAmount = Number.isFinite(num) && num >= 1 ? Math.min(9999, Math.round(num)) : ttlAmount;
+    setTtlAmount(nextAmount);
+    setTtlDraftText(String(nextAmount));
+    setSecDraft((prev) => ({
+      ...prev,
+      webui_token_ttl_secs: ttlPartsToSecs(nextAmount, ttlUnit),
+    }));
+    setTtlEditing(false);
+  };
+
+  useEffect(() => {
+    if (ttlEditing) {
+      ttlInputRef.current?.focus();
+      ttlInputRef.current?.select();
+    }
+  }, [ttlEditing]);
+
+  const updateUnitMenuPos = useCallback(() => {
+    const el = ttlPillRef.current ?? unitBtnRef.current;
+    if (!el) return;
+    const zoom = getPageZoom() || 1.0;
+    const vv = window.visualViewport;
+    const vpWidth = (vv?.width ?? window.innerWidth) / zoom;
+    const vpHeight = (vv?.height ?? window.innerHeight) / zoom;
+    const vpTop = (vv?.offsetTop ?? 0) / zoom;
+    const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+    const rect = el.getBoundingClientRect();
+    const boxTop = rect.top / zoom;
+    const boxBottom = rect.bottom / zoom;
+    const boxRight = rect.right / zoom;
+    const boxWidth = rect.width / zoom;
+    const estimatedHeight = TOKEN_TTL_UNITS.length * 25 + 8;
+    const spaceBelow = vpTop + vpHeight - boxBottom;
+    const openUp = spaceBelow < estimatedHeight + 12 && boxTop - vpTop > estimatedHeight + 12;
+    setUnitMenuPos({
+      top: Math.round(openUp ? boxTop - 5 : boxBottom + 5),
+      right: Math.round(Math.max(8, vpLeft + vpWidth - boxRight)),
+      minWidth: Math.round(Math.max(66, Math.ceil(boxWidth))),
+      openUp,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!unitMenuOpen) return;
+    updateUnitMenuPos();
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        (unitBtnRef.current && target && unitBtnRef.current.contains(target)) ||
+        (unitMenuRef.current && target && unitMenuRef.current.contains(target))
+      ) {
+        return;
+      }
+      setUnitMenuOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setUnitMenuOpen(false);
+      }
+    };
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (unitMenuRef.current && target && unitMenuRef.current.contains(target)) return;
+      setUnitMenuOpen(false);
+    };
+    const handleResize = () => updateUnitMenuPos();
+    const vv = window.visualViewport;
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('jeikcode:zoom_change', handleResize);
+    vv?.addEventListener('resize', handleResize);
+    vv?.addEventListener('scroll', handleResize);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('jeikcode:zoom_change', handleResize);
+      vv?.removeEventListener('resize', handleResize);
+      vv?.removeEventListener('scroll', handleResize);
+    };
+  }, [unitMenuOpen, updateUnitMenuPos]);
+
+  const tokenTtlSecs = secDraft.webui_token_ttl_secs ?? DEFAULT_WEBUI_TOKEN_TTL_SECS;
+  const tokenCacheEnabled = tokenTtlSecs > 0;
+  const ttlUnitLabel = (unit: TokenTtlUnit) =>
+    t(
+      unit === 's'
+        ? 'settings.netTokenTtlUnitS'
+        : unit === 'm'
+          ? 'settings.netTokenTtlUnitM'
+          : unit === 'h'
+            ? 'settings.netTokenTtlUnitH'
+            : unit === 'd'
+              ? 'settings.netTokenTtlUnitD'
+              : unit === 'mo'
+                ? 'settings.netTokenTtlUnitMo'
+                : 'settings.netTokenTtlUnitY',
+    );
+
+  const handleSelectTtlUnit = (nextUnit: TokenTtlUnit) => {
+    setTtlUnit(nextUnit);
+    setUnitMenuOpen(false);
+    const rawNum = ttlEditing ? Number(ttlDraftText.replace(/[^\d]/g, '')) : NaN;
+    const effAmount =
+      Number.isFinite(rawNum) && rawNum >= 1
+        ? Math.min(9999, Math.round(rawNum))
+        : tokenCacheEnabled
+          ? ttlAmount
+          : 7;
+    setTtlAmount(effAmount);
+    if (!ttlEditing) setTtlDraftText(String(effAmount));
+    setSecDraft((prev) => ({
+      ...prev,
+      webui_token_ttl_secs: ttlPartsToSecs(effAmount, nextUnit),
+    }));
+    if (ttlEditing) {
+      window.requestAnimationFrame(() => ttlInputRef.current?.focus());
+    }
+  };
+
+  const ttlUnitTrigger = (
+    <button
+      ref={unitBtnRef}
+      type="button"
+      class={'ra-ttl-unit-btn' + (unitMenuOpen ? ' open' : '')}
+      disabled={saving}
+      aria-label={t('settings.netTokenTtlUnitAria')}
+      aria-haspopup="listbox"
+      aria-expanded={unitMenuOpen}
+      onMouseDown={(e) => {
+        if (ttlEditing) e.preventDefault();
+      }}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (saving) return;
+        setUnitMenuOpen((prev) => !prev);
+      }}
+    >
+      <span>{ttlUnitLabel(ttlUnit)}</span>
+      <ChevronDown size={10} strokeWidth={2.2} class="ra-ttl-unit-chevron" aria-hidden="true" />
+    </button>
+  );
+
   return (
     <div class="system-settings-pane ds-settings-pane cc-settings-pane">
       <SettingsPaneHeader
@@ -367,6 +559,140 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
           </div>
         )}
       </div>
+
+      <div class="cc-section-head">
+        <span class="cc-section-title">{t('settings.netTokenTtlSection')}</span>
+      </div>
+      <div class="ds-settings-list">
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.netTokenTtlTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.netTokenTtlDesc')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.netTokenTtlTitle')}>
+              <label class={'ds-seg-item' + (!tokenCacheEnabled ? ' active' : '')}>
+                <input
+                  type="radio"
+                  class="ds-sr-only"
+                  name="webui_token_ttl_mode"
+                  disabled={saving}
+                  checked={!tokenCacheEnabled}
+                  onChange={() => {
+                    setTtlEditing(false);
+                    setUnitMenuOpen(false);
+                    setSecDraft((prev) => ({ ...prev, webui_token_ttl_secs: 0 }));
+                  }}
+                />
+                <span>{t('settings.netTokenTtlNoCache')}</span>
+              </label>
+
+              {tokenCacheEnabled && ttlEditing ? (
+                <span ref={ttlPillRef} class="ds-seg-item active cc-seg-custom-editing ra-ttl-editing">
+                  <input
+                    ref={ttlInputRef}
+                    type="text"
+                    inputMode="numeric"
+                    class="cc-seg-inline-input ra-ttl-inline-input"
+                    style={{ width: `${Math.max(1.2, ttlDraftText.length + 0.4)}ch` }}
+                    disabled={saving}
+                    aria-label={t('settings.netTokenTtlAmountAria')}
+                    value={ttlDraftText}
+                    onInput={(e) =>
+                      setTtlDraftText((e.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, 4))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        setUnitMenuOpen(false);
+                        commitTtlDraft();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (unitMenuOpen) {
+                          setUnitMenuOpen(false);
+                          return;
+                        }
+                        setTtlDraftText(String(ttlAmount));
+                        setTtlEditing(false);
+                      }
+                    }}
+                    onBlur={commitTtlDraft}
+                  />
+                  {ttlUnitTrigger}
+                </span>
+              ) : (
+                <span
+                  ref={ttlPillRef}
+                  class={
+                    'ds-seg-item cc-seg-custom-btn ra-ttl-pill' +
+                    (tokenCacheEnabled ? ' active is-custom-value' : '')
+                  }
+                >
+                  <button
+                    type="button"
+                    class="cc-seg-custom-btn ra-ttl-num-btn"
+                    disabled={saving}
+                    onClick={() => {
+                      setUnitMenuOpen(false);
+                      const nextAmount = tokenCacheEnabled ? ttlAmount : 7;
+                      const nextUnit = tokenCacheEnabled ? ttlUnit : 'd';
+                      setTtlAmount(nextAmount);
+                      setTtlUnit(nextUnit);
+                      setTtlDraftText(String(nextAmount));
+                      setSecDraft((prev) => ({
+                        ...prev,
+                        webui_token_ttl_secs: ttlPartsToSecs(nextAmount, nextUnit),
+                      }));
+                      setTtlEditing(true);
+                    }}
+                    title={t('settings.netTokenTtlCustomTitle')}
+                  >
+                    <span class="cc-seg-custom-label">{ttlAmount}</span>
+                  </button>
+                  {ttlUnitTrigger}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {unitMenuOpen &&
+        unitMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={unitMenuRef}
+            class={'ra-ttl-unit-menu' + (unitMenuPos.openUp ? ' is-up' : '')}
+            role="listbox"
+            aria-label={t('settings.netTokenTtlUnitAria')}
+            style={{
+              top: `${unitMenuPos.top}px`,
+              right: `${unitMenuPos.right}px`,
+              minWidth: `${unitMenuPos.minWidth}px`,
+            }}
+          >
+            {TOKEN_TTL_UNITS.map((u) => {
+              const selected = u.unit === ttlUnit;
+              return (
+                <button
+                  key={u.unit}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  class={'ra-ttl-unit-option' + (selected ? ' selected' : '')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSelectTtlUnit(u.unit)}
+                >
+                  <span>{ttlUnitLabel(u.unit)}</span>
+                  {selected && <Check size={11} strokeWidth={2.5} aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>,
+          document.body,
+        )}
 
       <div class="cc-section-head">
         <span class="cc-section-title">{t('settings.netSecTitle')}</span>

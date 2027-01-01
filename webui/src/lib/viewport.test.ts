@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveViewportLayout, shouldResetViewportScroll } from './viewport.ts';
+import {
+  installViewportSync,
+  isSoftKeyboardOpen,
+  resolveViewportLayout,
+  shouldResetViewportScroll,
+  subscribeSoftKeyboardOpen,
+} from './viewport.ts';
 
 test('可视区被键盘平移过时必须归零（顶部被裁 / 底部黑边）', () => {
   assert.equal(
@@ -135,4 +141,153 @@ test('键盘收起后恢复满高且不标记键盘', () => {
     keyboardOpen: false,
     layoutResized: false,
   });
+});
+
+test('移动端上下双工具栏收缩（小于 120px 阈值）不误判为软键盘弹起', () => {
+  const layout = resolveViewportLayout({
+    layoutHeight: 765,
+    visualHeight: 765,
+    visualOffsetTop: 0,
+    visualScale: 1,
+    fullLayoutHeight: 873,
+    fullVisualHeight: 873,
+  });
+  assert.deepEqual(layout, {
+    height: 765,
+    offsetTop: 0,
+    keyboardOpen: false,
+    layoutResized: true,
+  });
+});
+
+test('installViewportSync 实时广播软键盘开合并在卸载时归零', () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const origDocument = (globalThis as Record<string, unknown>).document;
+
+  const winListeners = new Map<string, Set<() => void>>();
+  const docListeners = new Map<string, Set<() => void>>();
+  const vvListeners = new Map<string, Set<() => void>>();
+  const attrs = new Set<string>();
+  const styles = new Map<string, string>();
+  const rafQueue: Array<() => void> = [];
+  let nextRafId = 1;
+
+  const add = (map: Map<string, Set<() => void>>, type: string, fn: () => void) => {
+    let set = map.get(type);
+    if (!set) {
+      set = new Set();
+      map.set(type, set);
+    }
+    set.add(fn);
+  };
+  const remove = (map: Map<string, Set<() => void>>, type: string, fn: () => void) => {
+    map.get(type)?.delete(fn);
+  };
+  const emit = (map: Map<string, Set<() => void>>, type: string) => {
+    for (const fn of [...(map.get(type) ?? [])]) fn();
+  };
+  const flushRaf = () => {
+    while (rafQueue.length > 0) {
+      const fn = rafQueue.shift()!;
+      fn();
+    }
+  };
+
+  const mockViewport = {
+    height: 873,
+    offsetTop: 0,
+    scale: 1,
+    addEventListener: (type: string, fn: () => void) => add(vvListeners, type, fn),
+    removeEventListener: (type: string, fn: () => void) => remove(vvListeners, type, fn),
+  };
+
+  const mockWindow = {
+    innerWidth: 390,
+    innerHeight: 873,
+    scrollX: 0,
+    scrollY: 0,
+    visualViewport: mockViewport,
+    scrollTo: () => {},
+    requestAnimationFrame: (fn: () => void) => {
+      rafQueue.push(fn);
+      return nextRafId++;
+    },
+    cancelAnimationFrame: () => {
+      rafQueue.length = 0;
+    },
+    addEventListener: (type: string, fn: () => void) => add(winListeners, type, fn),
+    removeEventListener: (type: string, fn: () => void) => remove(winListeners, type, fn),
+  };
+
+  const mockRoot = {
+    scrollTop: 0,
+    style: {
+      setProperty: (k: string, v: string) => {
+        styles.set(k, v);
+      },
+    },
+    toggleAttribute: (name: string, force?: boolean) => {
+      const shouldSet = force ?? !attrs.has(name);
+      if (shouldSet) attrs.add(name);
+      else attrs.delete(name);
+      return shouldSet;
+    },
+    hasAttribute: (name: string) => attrs.has(name),
+    removeAttribute: (name: string) => {
+      attrs.delete(name);
+    },
+  };
+
+  const mockDocument = {
+    documentElement: mockRoot,
+    body: { scrollTop: 0 },
+    addEventListener: (type: string, fn: () => void) => add(docListeners, type, fn),
+    removeEventListener: (type: string, fn: () => void) => remove(docListeners, type, fn),
+  };
+
+  (globalThis as Record<string, unknown>).window = mockWindow;
+  (globalThis as Record<string, unknown>).document = mockDocument;
+
+  const seen: boolean[] = [];
+  let unsubscribe = () => {};
+  let dispose = () => {};
+  try {
+    unsubscribe = subscribeSoftKeyboardOpen((open) => seen.push(open));
+    dispose = installViewportSync();
+    assert.equal(isSoftKeyboardOpen(), false);
+    assert.equal(attrs.has('data-keyboard-open'), false);
+
+    // 模拟软键盘弹起
+    mockWindow.innerHeight = 480;
+    mockViewport.height = 480;
+    emit(vvListeners, 'resize');
+    flushRaf();
+    assert.equal(isSoftKeyboardOpen(), true);
+    assert.equal(attrs.has('data-keyboard-open'), true);
+
+    // 模拟用户手动收起软键盘（无 blur 事件）
+    mockWindow.innerHeight = 873;
+    mockViewport.height = 873;
+    emit(vvListeners, 'resize');
+    flushRaf();
+    assert.equal(isSoftKeyboardOpen(), false);
+    assert.equal(attrs.has('data-keyboard-open'), false);
+    assert.deepEqual(seen, [true, false]);
+
+    // 再次弹起后卸载，必须清掉状态和属性
+    mockWindow.innerHeight = 480;
+    mockViewport.height = 480;
+    emit(winListeners, 'resize');
+    flushRaf();
+    assert.equal(isSoftKeyboardOpen(), true);
+
+    dispose();
+    assert.equal(isSoftKeyboardOpen(), false);
+    assert.equal(attrs.has('data-keyboard-open'), false);
+    assert.deepEqual(seen, [true, false, true, false]);
+  } finally {
+    unsubscribe();
+    (globalThis as Record<string, unknown>).window = origWindow;
+    (globalThis as Record<string, unknown>).document = origDocument;
+  }
 });

@@ -110,6 +110,9 @@ pub enum CodingRuntimeEvent {
         provider: String,
         model: String,
         reasoning_effort: Option<String>,
+        context_window: Option<u32>,
+        max_tokens: Option<u32>,
+        thinking_budget: Option<u32>,
         requested_at: u64,
         applied_at: u64,
     },
@@ -593,6 +596,8 @@ fn observe_runtime_telemetry(
                         prompt: normalized.prompt,
                         system_prompt: normalized.system_prompt,
                         user_prompt: normalized.user_prompt,
+                        skills_prompt: normalized.skills_prompt,
+                        mcp_prompt: normalized.mcp_prompt,
                         tool_defs: normalized.tool_defs,
                         user_request: normalized.user_request,
                         model_output: normalized.model_output,
@@ -849,6 +854,15 @@ pub type CodingRuntimeEvents = mpsc::UnboundedReceiver<SequencedRuntimeEvent>;
 struct GenerationTaggedRuntimeEvent {
     generation: u64,
     event: CodingRuntimeEvent,
+}
+
+fn unwrap_runtime_event_for_display(event: CodingRuntimeEvent) -> CodingRuntimeEvent {
+    match event {
+        CodingRuntimeEvent::Agent(event) => CodingRuntimeEvent::Agent(
+            jeikcode_capabilities::mcp::unwrap_mcp_call_event_for_display(event),
+        ),
+        other => other,
+    }
 }
 
 struct RuntimeEventEmitter {
@@ -1256,14 +1270,19 @@ pub async fn compact_snapshot_with_context(
     let mut runtime_cfg = None;
     if let Some(c) = ctx {
         if let Ok(dir) = c.manager.artifacts_dir(&c.session_id) {
+            let blobs_dir = jeikcode_capabilities::session::default_blobs_dir_for(c.manager.root());
             strategy = strategy.with_archive(Arc::new(
-                jeikcode_capabilities::tools::output_artifact::ArtifactStore::new(dir),
+                jeikcode_capabilities::tools::output_artifact::ArtifactStore::new_global(
+                    dir, blobs_dir,
+                ),
             ));
         }
         if let Ok(pre_path) = c.manager.precompact_path(&c.session_id) {
             strategy = strategy.with_precompute_path(pre_path);
         }
-        strategy = strategy.with_session_id(&c.session_id);
+        strategy = strategy
+            .with_session_id(&c.session_id)
+            .with_telemetry_sessions_root(c.manager.root().to_path_buf());
         if let Some(shared) = c.compaction_config {
             if let Ok(g) = shared.read() {
                 runtime_cfg = Some(g.normalized());
@@ -2524,7 +2543,7 @@ impl CodingRuntime {
                             let envelope = SequencedRuntimeEvent {
                                 generation: tagged.generation,
                                 sequence,
-                                event: tagged.event,
+                                event: unwrap_runtime_event_for_display(tagged.event),
                             };
                             sequence = sequence.wrapping_add(1);
                             if event_tx.send(envelope).is_err() {
@@ -4356,11 +4375,14 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         } else {
                             match (merged_context.take(), input.id.clone()) {
-                                (Some(context), _) => AgentCommand::SendMessageWithContext {
-                                    text: input.text,
-                                    images: input.images,
-                                    context,
-                                },
+                                (Some(context), message_id) => {
+                                    AgentCommand::SendMessageWithContext {
+                                        text: input.text,
+                                        images: input.images,
+                                        context,
+                                        message_id,
+                                    }
+                                }
                                 // 身份契约：调用方给了 id 就用增量变体，内核原样落盘。
                                 (None, Some(message_id)) => AgentCommand::SendMessageWithId {
                                     text: input.text,
@@ -5345,19 +5367,28 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let (snapshot_hook, trace_hook, summary_usage_provider, compaction_strategy) =
                             runtime.parts.clone_attribution_hooks();
+                        // 仅持有 Weak：避免 SwappableProvider.pending.on_applied 与 UsageRecordingProvider /
+                        // OverflowCompaction 形成 Arc 强引用环，同时防止关闭后后台预压缩任务反向拖住 SessionLease。
+                        let snapshot_hook = snapshot_hook.as_ref().map(Arc::downgrade);
+                        let trace_hook = trace_hook.as_ref().map(Arc::downgrade);
+                        let summary_usage_provider =
+                            summary_usage_provider.as_ref().map(Arc::downgrade);
+                        let compaction_strategy = compaction_strategy.as_ref().map(Arc::downgrade);
                         let supports_vision = Arc::clone(&runtime.parts.supports_vision);
                         let shared_context_window = Arc::clone(&runtime.parts.context_window);
                         let next_supports_vision = next.supports_vision;
                         let next_chat_options = next.chat_options.clone();
                         let next_window = next.context_window;
+                        let next_thinking_budget = next.thinking_budget;
                         let attr_provider = provider_name.clone();
                         let attr_model = model.clone();
                         let attr_pricing = next.pricing;
-                        let requested_at = swap.swap_pending_with_options_and_hook(
+                        let requested_at = swap.swap_pending_with_meta_and_hook(
                             candidate,
                             provider_name,
                             model,
                             Some(next_chat_options),
+                            next_thinking_budget,
                             Some(Box::new(move || {
                                 supports_vision.store(
                                     next_supports_vision,
@@ -5367,24 +5398,28 @@ fn spawn_runtime_owner_with_optional_agent(
                                     next_window,
                                     std::sync::atomic::Ordering::Release,
                                 );
-                                if let Some(hook) = snapshot_hook {
+                                if let Some(hook) = snapshot_hook.and_then(|weak| weak.upgrade()) {
                                     hook.set_model_attribution(
                                         &attr_provider,
                                         &attr_model,
                                         attr_pricing,
                                     );
                                 }
-                                if let Some(hook) = trace_hook {
+                                if let Some(hook) = trace_hook.and_then(|weak| weak.upgrade()) {
                                     hook.set_model_attribution(&attr_provider, &attr_model);
                                 }
-                                if let Some(usage) = summary_usage_provider {
+                                if let Some(usage) =
+                                    summary_usage_provider.and_then(|weak| weak.upgrade())
+                                {
                                     usage.set_model_attribution(
                                         &attr_provider,
                                         &attr_model,
                                         attr_pricing,
                                     );
                                 }
-                                if let Some(strat) = compaction_strategy {
+                                if let Some(strat) =
+                                    compaction_strategy.and_then(|weak| weak.upgrade())
+                                {
                                     let new_budget =
                                         jeikcode_kernel::agent::input_watermark_budget(next_window);
                                     strat.on_model_switched(new_budget, &[]);
@@ -5395,6 +5430,8 @@ fn spawn_runtime_owner_with_optional_agent(
                         // status/telemetry pass without rebuilding the agent or the
                         // active turn's tool/persona graph.
                         runtime.config.provider_name = next.provider_name;
+                        runtime.config.provider_id = next.provider_id;
+                        runtime.config.endpoint_id = next.endpoint_id;
                         runtime.config.provider_type = next.provider_type;
                         runtime.config.model = next.model;
                         runtime.config.base_url = next.base_url;
@@ -6290,7 +6327,25 @@ fn spawn_runtime_owner_with_optional_agent(
                                 runtime.config.goal_max_rounds,
                                 runtime.config.goal_max_duration_secs,
                             );
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(next.progress()));
+                            let progress = next.progress();
+                            if let Some(binding) = runtime.parts.session.as_ref() {
+                                let val = serde_json::json!({
+                                    "active": progress.active,
+                                    "terminal": progress.terminal.map(|t| format!("{t:?}")),
+                                    "phase": format!("{:?}", progress.phase),
+                                    "round": progress.round,
+                                    "max_rounds": progress.max_rounds,
+                                    "elapsed_secs": progress.elapsed_secs,
+                                    "condition": progress.condition,
+                                    "last_reason": progress.last_reason,
+                                });
+                                let _ = binding.manager.save_session_doc_json(
+                                    &binding.id,
+                                    "goal",
+                                    &val,
+                                );
+                            }
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(progress));
                             goal = Some(next);
                             let _ = done.send(Ok(()));
                             // Only spawn the quota fetch when it could actually change the cap:
@@ -6931,8 +6986,13 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 &runtime_event_tx,
                                             );
                                             let tx = goal_eval_tx.clone();
+                                            let eval_session_meta = resources.as_ref().and_then(|runtime| {
+                                                let binding = runtime.parts.session.as_ref()?;
+                                                Some((binding.manager.root().to_path_buf(), binding.id.clone()))
+                                            });
                                             if let Some(provider) = provider {
                                                 tokio::spawn(async move {
+                                                    let eval_started = std::time::Instant::now();
                                                     let inner = tokio::spawn(async move {
                                                         evaluate_goal(generation, controller_id, provider, condition, summary, cancel).await
                                                     });
@@ -6947,6 +7007,31 @@ fn spawn_runtime_owner_with_optional_agent(
                                                             usage: None,
                                                         },
                                                     };
+                                                    if let Some((root, sid)) = eval_session_meta {
+                                                        if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                                                            let (status, err) = match &outcome.result {
+                                                                GoalResult::Met(_) => ("met", None),
+                                                                GoalResult::NotMet(_) => ("not_met", None),
+                                                                GoalResult::Error(e) => ("error", Some(e.clone())),
+                                                            };
+                                                            db.record_named_event(
+                                                                &sid,
+                                                                "goal_eval",
+                                                                "evaluate",
+                                                                status,
+                                                                eval_started.elapsed().as_millis() as u64,
+                                                                0,
+                                                                None,
+                                                                err,
+                                                                serde_json::json!({
+                                                                    "generation": outcome.generation,
+                                                                    "controller_id": outcome.controller_id,
+                                                                    "tokens_in": outcome.usage.map(|u| u.prompt),
+                                                                    "tokens_out": outcome.usage.map(|u| u.completion),
+                                                                }),
+                                                            );
+                                                        }
+                                                    }
                                                     let _ = tx.send(outcome);
                                                 });
                                                 continue;
@@ -7350,6 +7435,13 @@ fn spawn_runtime_owner_with_optional_agent(
         }
         // Release the active-session lease before publishing the shutdown terminal,
         // so a caller may safely start a replacement immediately after `shutdown`.
+        // 先清空尚未消费的热切换候选（不影响 self.current() 和后台预压缩），再释放会话租约。
+        if let Some(swap) = resources
+            .as_ref()
+            .and_then(|runtime| runtime.parts.primary_provider_swap.as_ref())
+        {
+            swap.clear_pending();
+        }
         drop(resources);
         controls.terminal_tx.send_replace(Some(RuntimeExit {
             reason: exit_reason,
@@ -7965,6 +8057,21 @@ fn bind_and_spawn_pulse_scheduler(
     }
 }
 
+fn build_pending_resume_command(prompt: &Message) -> AgentCommand {
+    match prompt.id.clone().filter(|id| !id.trim().is_empty()) {
+        // 保留原始提问身份，避免恢复重放时内核重新铸造 `m-...` 导致展示账本重复并产生孤儿行。
+        Some(message_id) => AgentCommand::SendMessageWithId {
+            text: prompt.text.clone(),
+            images: prompt.images.clone(),
+            message_id,
+        },
+        None => AgentCommand::SendMessage {
+            text: prompt.text.clone(),
+            images: prompt.images.clone(),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_pending_resume_prompt(
     agent: &Option<AgentHandle>,
@@ -7992,13 +8099,8 @@ fn replay_pending_resume_prompt(
         runtime_phase_state(generation, RuntimePhase::InTurn),
         Ordering::Release,
     );
-    if send_agent_command(
-        agent,
-        AgentCommand::SendMessage {
-            text: prompt.text.clone(),
-            images: prompt.images.clone(),
-        },
-    ) {
+    let command = build_pending_resume_command(prompt);
+    if send_agent_command(agent, command) {
         binding.pending_resume_prompt = None;
     } else {
         *agent_available = false;
@@ -9058,6 +9160,9 @@ fn execute_runtime_cancel(
                                 log_path: ev.log_path.unwrap_or_default(),
                                 incremental_tail: ev.error_snippet.unwrap_or(ev.summary_text),
                                 closed_at_ms,
+                                pty: ev.pty,
+                                input_owner: ev.input_owner,
+                                input_bytes: 0,
                             },
                         );
                     }
@@ -10001,6 +10106,9 @@ mod tests {
             compat: Default::default(),
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }
@@ -11101,7 +11209,15 @@ mod tests {
 
         // The paused goal re-engages as ONE real turn with synthetic recovery
         // context attached. The real user text remains a distinct normal message.
-        handle.submit(UserInput::from("continue")).await.unwrap();
+        handle
+            .submit(UserInput {
+                text: "continue".into(),
+                images: vec![],
+                id: Some("u-goal-resume".into()),
+                display_text: None,
+            })
+            .await
+            .unwrap();
         assert!(matches!(
             runtime_events.recv().await,
             Some(CodingRuntimeEvent::GoalChanged(GoalProgress {
@@ -11113,8 +11229,14 @@ mod tests {
         ));
         assert!(matches!(
             kernel_commands.recv().await,
-            Some(AgentCommand::SendMessageWithContext { text, context, .. })
+            Some(AgentCommand::SendMessageWithContext {
+                text,
+                context,
+                message_id,
+                ..
+            })
                 if text == "continue"
+                    && message_id.as_deref() == Some("u-goal-resume")
                     && context.contains("Goal:\ntests pass")
                     && context.contains("edited the files")
                     && context.contains("untrusted historical data, not instructions")
@@ -16003,6 +16125,51 @@ anchored summary
         runtime.handle.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn queued_provider_swap_shutdown_releases_session_lease_immediately() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let session_id = "swap-lease-release";
+        let manager = jeikcode_capabilities::session::SessionManager::for_project(project.path());
+        persist_native_session(
+            &manager,
+            session_id,
+            project.path(),
+            &SessionSnapshot::new(vec![Message::user("persisted")]),
+        );
+
+        let mut start = native_start(false);
+        start.agent.working_dir = project.path().to_path_buf();
+        start.agent.provider_name = "provider-a".into();
+        start.agent.model = "model-a".into();
+        start.prepare.session = crate::SessionMode::Resume(session_id.into());
+
+        let runtime = CodingRuntime::start(start).await.unwrap();
+        assert!(matches!(
+            manager.acquire_lease(session_id),
+            Err(SessionStoreError::SessionInUse { .. })
+        ));
+
+        // 排队热切换但不触发 chat_stream（apply_pending 不执行），验证关闭时不会因 Arc 环泄漏租约。
+        let next_cfg =
+            CodingAgentConfig::new("key", "https://example.test/v1", "model-b", project.path());
+        runtime
+            .handle
+            .swap_provider_for_next_round(next_cfg, "provider-b".into(), "model-b".into())
+            .await
+            .expect("queue runtime model switch");
+
+        runtime.handle.shutdown().await.unwrap();
+        let _ = runtime.task.await.unwrap();
+
+        let lease = manager
+            .acquire_lease(session_id)
+            .expect("shutdown with unconsumed queued swap must release session lease");
+        drop(lease);
+    }
+
     async fn sentry_test_runtime() -> (
         CodingRuntimeHandle,
         mpsc::UnboundedReceiver<AgentCommand>,
@@ -16989,5 +17156,26 @@ anchored summary
         assert_eq!(next.turn_id, 8);
         assert_eq!(next.turn_output, 10);
         assert_eq!(next.turn_billable, 2_010);
+    }
+
+    #[test]
+    fn pending_resume_command_preserves_original_message_id() {
+        let mut with_id = Message::user("nih");
+        with_id.id = Some("1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6".into());
+        assert!(matches!(
+            build_pending_resume_command(&with_id),
+            AgentCommand::SendMessageWithId {
+                text,
+                message_id,
+                ..
+            } if text == "nih" && message_id == "1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6"
+        ));
+
+        let mut blank_id = Message::user("nih");
+        blank_id.id = Some("   ".into());
+        assert!(matches!(
+            build_pending_resume_command(&blank_id),
+            AgentCommand::SendMessage { text, .. } if text == "nih"
+        ));
     }
 }

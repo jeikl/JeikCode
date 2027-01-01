@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.JeikCode" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/jc_brand</item>
+        <item name="colorOnPrimary">@color/jc_brand_text</item>
+        <item name="android:colorBackground">@color/jc_bg</item>
+        <item name="colorSurface">@color/jc_surface</item>
+        <item name="android:statusBarColor">@color/jc_bg</item>
+        <item name="android:navigationBarColor">@color/jc_bg</item>
+    </style>
+</resources>

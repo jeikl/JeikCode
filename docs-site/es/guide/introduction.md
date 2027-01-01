@@ -6,12 +6,12 @@ JeikCode es un agente de programación con IA minimalista, obsesionado con la ca
 
 Funciona con modelos orientados a herramientas desde los más ligeros hasta los de frontera, incluyendo Claude, Grok, DeepSeek y Step, así como modelos orientados a terminal como GPT y Mimo.
 
-## Multiplataforma
+## Multiplataforma y memoria mínima
 
-JeikCode es compatible con Windows, Linux, macOS, OpenWrt, iStoreOS y casi cualquier plataforma común. Se ejecuta en escritorio, TUI y web, e incluso puede ejecutarse en un router común de 512 MB, cajas Amlogic, Raspberry Pi, dispositivos NAS y servidores de gama baja. El acceso remoto admite HTTP y HTTPS.
+JeikCode es compatible con Windows, Linux, macOS, OpenWrt, iStoreOS y casi cualquier plataforma común. Sin servidores MCP montados, el arranque en frío del backend consume tan solo 20 MB de memoria. Se ejecuta en escritorio, TUI y web, e incluso puede ejecutarse en un router común de 256 MB, cajas Amlogic, Raspberry Pi, dispositivos NAS y servidores de gama baja. El acceso remoto admite HTTP y HTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="Espacio de trabajo de escritorio de JeikCode con sesiones, grafo de código y controles de Git"
   title="Espacio de trabajo de escritorio"
   description="Las sesiones, los grafos de código, las operaciones de Git y el editor conviven en un mismo espacio de trabajo."
@@ -27,10 +27,10 @@ Si has construido agentes en serio, sabes que el verdadero trabajo consiste en r
 
 ## Alta eficiencia de caché
 
-Cada solicitud de JeikCode sigue el comportamiento de los cuatro principales protocolos de IA. Las tasas de acierto de caché pueden alcanzar el 97 % o más, preservando la velocidad del primer token y manteniendo los costos bajo control.
+Cada solicitud de JeikCode sigue el comportamiento de los cuatro principales protocolos de IA. Las tasas de acierto de caché pueden alcanzar el 99 % o más, preservando la velocidad del primer token y manteniendo los costos bajo control.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="Panel de uso de tokens y caché de JeikCode"
   title="Aciertos de caché y uso de tokens"
   description="Inspecciona el uso de contexto, entrada, caché y salida directamente después de cada solicitud."
@@ -51,19 +51,19 @@ Puedes personalizar cada prompt, herramienta, servidor MCP, Skill, regla global 
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'Configuración de prompts y reglas de JeikCode',
       title: 'Prompts y reglas',
       description: 'Configura reglas del sistema, estrategia de ejecución y envoltura de prompts de forma global o por espacio de trabajo.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'Gestión de servidores MCP de JeikCode',
       title: 'Servidores MCP',
       description: 'Gestiona herramientas externas, estado de conexión y alcance en un solo lugar.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'Gestión de Skills de JeikCode',
       title: 'Skills',
       description: 'Convierte el conocimiento del dominio en flujos de trabajo reutilizables que se activan bajo demanda.',
@@ -80,7 +80,7 @@ Puedes responder a las preguntas del agente con las teclas numéricas, retrocede
 Una vez que te acostumbres a JeikCode, te quejarás del diseño de atajos de cualquier otro agente.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="Sesión TUI de terminal de JeikCode"
   title="TUI de terminal"
   description="Los comandos, la ejecución de herramientas y el historial de conversación permanecen en un único flujo centrado en el teclado."

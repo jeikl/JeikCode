@@ -21,6 +21,103 @@ pub fn disk_cache_path_db(root: &Path) -> PathBuf {
 
 static SHARED_DBS: OnceLock<Mutex<HashMap<PathBuf, Arc<IndexDb>>>> = OnceLock::new();
 
+/// Release idle SQLite page-cache memory on all currently open shared index handles.
+pub(crate) fn shrink_memory_shared_dbs() {
+    let Some(map) = SHARED_DBS.get() else {
+        return;
+    };
+    let Ok(guard) = map.try_lock() else {
+        return;
+    };
+    for db in guard.values() {
+        if let Ok(conn) = db.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            unsafe {
+                rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
+            }
+        }
+    }
+}
+
+/// Non-blocking occupancy summary of open code-graph SQLite index handles.
+pub(crate) fn shared_dbs_stats() -> serde_json::Value {
+    let Some(map) = SHARED_DBS.get() else {
+        return serde_json::json!({ "count": 0, "dbs": [] });
+    };
+    let Ok(guard) = map.try_lock() else {
+        return serde_json::json!({ "contended": true });
+    };
+    let mut total_db_bytes: u64 = 0;
+    let mut total_wal_bytes: u64 = 0;
+    let mut total_cache_used_bytes: u64 = 0;
+    let mut total_schema_used_bytes: u64 = 0;
+    let mut dbs = Vec::with_capacity(guard.len());
+    for (root, db) in guard.iter() {
+        let db_bytes = std::fs::metadata(&db.db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_path = db.db_path.with_extension("db-wal");
+        let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        total_db_bytes = total_db_bytes.saturating_add(db_bytes);
+        total_wal_bytes = total_wal_bytes.saturating_add(wal_bytes);
+        let (cache_used, schema_used) = db
+            .conn
+            .try_lock()
+            .ok()
+            .map(|conn| {
+                let mut cur: std::ffi::c_int = 0;
+                let mut hi: std::ffi::c_int = 0;
+                let mut c = 0u64;
+                let mut s = 0u64;
+                unsafe {
+                    let h = conn.handle();
+                    if rusqlite::ffi::sqlite3_db_status(
+                        h,
+                        rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                        &mut cur,
+                        &mut hi,
+                        0,
+                    ) == rusqlite::ffi::SQLITE_OK
+                    {
+                        c = cur.max(0) as u64;
+                    }
+                    if rusqlite::ffi::sqlite3_db_status(
+                        h,
+                        rusqlite::ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+                        &mut cur,
+                        &mut hi,
+                        0,
+                    ) == rusqlite::ffi::SQLITE_OK
+                    {
+                        s = cur.max(0) as u64;
+                    }
+                }
+                (c, s)
+            })
+            .unwrap_or((0, 0));
+        total_cache_used_bytes = total_cache_used_bytes.saturating_add(cache_used);
+        total_schema_used_bytes = total_schema_used_bytes.saturating_add(schema_used);
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        dbs.push(serde_json::json!({
+            "root_name": name,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "cache_used_bytes": cache_used,
+            "schema_used_bytes": schema_used,
+        }));
+    }
+    serde_json::json!({
+        "count": guard.len(),
+        "total_db_bytes": total_db_bytes,
+        "total_wal_bytes": total_wal_bytes,
+        "total_cache_used_bytes": total_cache_used_bytes,
+        "total_schema_used_bytes": total_schema_used_bytes,
+        "dbs": dbs,
+    })
+}
+
 /// Thread-safe SQLite connection wrapper for index operations.
 pub struct IndexDb {
     conn: Mutex<Connection>,
@@ -40,21 +137,25 @@ impl IndexDb {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
 
-        // Performance & concurrency tunings. Incremental agent edits must not
-        // stall on fsync or a cold page cache. mmap/cache used to be 512MB/128MB,
-        // which on a 16GB Linux box competing with a 15k-file first index left
-        // nothing for sshd. 128MB mmap + 32MB cache is enough for single-row
-        // upserts; journal_size_limit caps WAL growth between checkpoints.
+        // Performance & memory tunings: keep WAL single-row upserts snappy while
+        // bounding resident page cache and avoiding Windows mmap working-set bloat.
+        let mmap_pragma = if cfg!(windows) {
+            "PRAGMA mmap_size = 0;"
+        } else {
+            "PRAGMA mmap_size = 67108864;"
+        };
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = OFF;
+             PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -32768;
-             PRAGMA mmap_size = 134217728;
+             PRAGMA cache_size = -8192;
              PRAGMA journal_size_limit = 67108864;
-             PRAGMA wal_autocheckpoint = 1000;
-             CREATE TABLE IF NOT EXISTS meta (
+             PRAGMA wal_autocheckpoint = 1000;",
+        )?;
+        conn.execute_batch(mmap_pragma)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
@@ -101,13 +202,13 @@ impl IndexDb {
     /// keeps the "full re-parse, kept=0" contract without needing exclusive
     /// file access.
     pub fn clear_all(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().map_err(|_| {
+        let mut conn = self.conn.lock().map_err(|_| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some("lock poisoned".into()),
             )
         })?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "DELETE FROM file_units;
              DELETE FROM graph_meta;
@@ -195,6 +296,70 @@ impl IndexDb {
         map
     }
 
+    /// Loads metadata-only `FileUnit` headers in bounded 128-row chunks so cold
+    /// start with a valid `graph_meta` snapshot never holds every file's full
+    /// `nodes`/`calls` payload in memory at once. Empty-unit tombstone healing
+    /// runs before stripping payloads so legacy rows still get retried once.
+    pub fn load_unit_headers(&self) -> HashMap<PathBuf, FileUnit> {
+        use rayon::prelude::*;
+
+        const CHUNK_SIZE: usize = 128;
+        let mut map = HashMap::new();
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return map,
+        };
+        let mut stmt = match conn.prepare("SELECT path, data FROM file_units") {
+            Ok(s) => s,
+            Err(_) => return map,
+        };
+        let mut rows = match stmt.query([]) {
+            Ok(r) => r,
+            Err(_) => return map,
+        };
+
+        let flush_batch = |batch: Vec<(String, Vec<u8>)>, out: &mut HashMap<PathBuf, FileUnit>| {
+            let decoded: Vec<(PathBuf, FileUnit)> = batch
+                .into_par_iter()
+                .filter_map(|(p, blob)| {
+                    let decompressed = zstd::stream::decode_all(&blob[..]).ok()?;
+                    let mut unit = bincode::deserialize::<FileUnit>(&decompressed).ok()?;
+                    let norm_p = super::index::normalize_index_path(&PathBuf::from(p));
+                    // Trust persisted `parse_failed`: valid zero-symbol code files
+                    // (pure re-exports, test files, config scripts) legitimately have
+                    // empty `nodes`/`calls`. Forcing `parse_failed = true` here made
+                    // every cold load delete them and the next query reparse them.
+                    unit.nodes = Vec::new();
+                    unit.calls = Vec::new();
+                    Some((norm_p, unit))
+                })
+                .collect();
+            out.reserve(decoded.len());
+            for (p, u) in decoded {
+                out.insert(p, u);
+            }
+        };
+
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(CHUNK_SIZE);
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(path_str) = row.get::<_, String>(0) else {
+                continue;
+            };
+            let Ok(blob) = row.get::<_, Vec<u8>>(1) else {
+                continue;
+            };
+            batch.push((path_str, blob));
+            if batch.len() >= CHUNK_SIZE {
+                let to_decode = std::mem::replace(&mut batch, Vec::with_capacity(CHUNK_SIZE));
+                flush_batch(to_decode, &mut map);
+            }
+        }
+        if !batch.is_empty() {
+            flush_batch(batch, &mut map);
+        }
+        map
+    }
+
     /// Loads the cached `CodeGraph` from SQLite.
     pub fn load_graph(&self) -> Option<CodeGraph> {
         let conn = self.conn.lock().ok()?;
@@ -228,7 +393,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_unit_writes(&tx, upsert_units, deleted_paths)?;
         tx.commit()?;
         drop(conn);
@@ -251,7 +416,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_unit_writes(&tx, upsert_units, deleted_paths)?;
 
         // Full graph snapshot — only for cold-start / first-build callers.
@@ -287,7 +452,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_prepared_unit_writes(&tx, prepared, deleted)?;
         tx.commit()?;
         // No checkpoint here. Streaming init used to PASSIVE-checkpoint every
@@ -327,7 +492,7 @@ impl IndexDb {
                 let _ = conn.execute_batch(
                     "PRAGMA locking_mode = NORMAL;
                      PRAGMA journal_mode = WAL;
-                     PRAGMA synchronous = OFF;
+                     PRAGMA synchronous = NORMAL;
                      PRAGMA wal_autocheckpoint = 1000;
                      PRAGMA journal_size_limit = 67108864;",
                 );
@@ -355,7 +520,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_prepared_unit_writes(&tx, upsert_units, deleted_paths)?;
 
         if let Some(compressed) = compressed_graph {
@@ -379,28 +544,72 @@ impl IndexDb {
     /// one-time compose from existing SQLite units so the next process start
     /// can skip both the tree walk and call-graph recomposition.
     pub fn save_graph_only(&self, walk_fp: u64, graph: &CodeGraph) -> Result<(), rusqlite::Error> {
+        let compressed_graph = bincode::serialize(graph)
+            .ok()
+            .and_then(|bytes| zstd::stream::encode_all(&bytes[..], 1).ok());
+        let mut conn = self.conn.lock().map_err(|_| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("lock poisoned".into()),
+            )
+        })?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(compressed_graph) = compressed_graph {
+            tx.execute(
+                "INSERT INTO graph_meta (id, walk_fp, data)
+                 VALUES (1, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                     walk_fp = excluded.walk_fp,
+                     data = excluded.data",
+                params![walk_fp as i64, compressed_graph],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('walk_fp', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![walk_fp.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('graph_dirty', '0')
+             ON CONFLICT(key) DO UPDATE SET value = '0'",
+            [],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.checkpoint();
+        Ok(())
+    }
+
+    /// Mark whether `graph_meta` lags behind incremental `file_units` updates.
+    /// Cold restarts check this flag so stale graph blobs are recomposed once from
+    /// `file_units` instead of silently hiding newly parsed symbols (e.g. `vite.config.ts`).
+    pub fn set_graph_dirty(&self, dirty: bool) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().map_err(|_| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some("lock poisoned".into()),
             )
         })?;
-        if let Ok(graph_bytes) = bincode::serialize(graph) {
-            if let Ok(compressed_graph) = zstd::stream::encode_all(&graph_bytes[..], 1) {
-                conn.execute(
-                    "INSERT INTO graph_meta (id, walk_fp, data)
-                     VALUES (1, ?, ?)
-                     ON CONFLICT(id) DO UPDATE SET
-                         walk_fp = excluded.walk_fp,
-                         data = excluded.data",
-                    params![walk_fp as i64, compressed_graph],
-                )?;
-            }
-        }
-        drop(conn);
-        let _ = self.set_walk_fp(walk_fp);
-        self.checkpoint();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('graph_dirty', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if dirty { "1" } else { "0" }],
+        )?;
         Ok(())
+    }
+
+    /// True when an earlier incremental patch updated `file_units` without rewriting `graph_meta`.
+    pub fn is_graph_dirty(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = 'graph_dirty'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .is_some_and(|v| v == "1")
     }
 
     /// Persist walk fingerprint without rewriting a graph blob.
@@ -564,13 +773,13 @@ mod tests {
         let test_file = PathBuf::from("src/test.rs");
         let node = SymbolNode {
             id: 1,
-            name: "test_symbol".to_string(),
+            name: Arc::from("test_symbol"),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: test_file.clone(),
+            file: Arc::from(test_file.as_path()),
             start_line: 10,
             end_line: 20,
-            signature: Some("fn test_symbol()".to_string()),
+            signature: Some("fn test_symbol()".into()),
             ..Default::default()
         };
         graph.add_symbol(node.clone());
@@ -624,10 +833,10 @@ mod tests {
         let test_file = PathBuf::from("src/test.rs");
         let node = SymbolNode {
             id: 1,
-            name: "test_symbol".to_string(),
+            name: Arc::from("test_symbol"),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: test_file.clone(),
+            file: Arc::from(test_file.as_path()),
             start_line: 1,
             end_line: 2,
             signature: None,

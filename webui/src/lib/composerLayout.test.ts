@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   COMPOSER_MAX_HEIGHT,
   collapseComposerTextarea,
+  doesDraftExceedSingleLine,
+  estimateCompactSingleLineCapacity,
   resizeComposerTextarea,
+  shouldMobileComposerBeCompact,
   withPinnedTimelineViewport,
 } from './composerLayout.ts';
 
@@ -96,4 +99,71 @@ test('withPinnedTimelineViewport returns the callback result and restores nested
   assert.equal(result, 'ok');
   assert.equal(scroller.style.flex, '0 1 auto');
   assert.equal(scroller.style.height, '40px');
+});
+
+test('estimateCompactSingleLineCapacity deducts ring and dual turn controls consistently', () => {
+  assert.equal(
+    estimateCompactSingleLineCapacity({ boxWidth: 0, hasContextRing: true, turnControlCount: 1 }),
+    0,
+  );
+  const singleNoRing = estimateCompactSingleLineCapacity({
+    boxWidth: 374,
+    hasContextRing: false,
+    turnControlCount: 1,
+  });
+  const singleWithRing = estimateCompactSingleLineCapacity({
+    boxWidth: 374,
+    hasContextRing: true,
+    turnControlCount: 1,
+  });
+  const dualWithRing = estimateCompactSingleLineCapacity({
+    boxWidth: 374,
+    hasContextRing: true,
+    turnControlCount: 2,
+  });
+  assert.equal(singleNoRing, 374 - (12 + 38 + 38 + 10));
+  assert.equal(singleNoRing - singleWithRing, 36);
+  assert.equal(singleWithRing - dualWithRing, 40);
+});
+
+test('doesDraftExceedSingleLine detects empty, newline, overflow, and short drafts', () => {
+  assert.equal(doesDraftExceedSingleLine('', 100), false);
+  assert.equal(doesDraftExceedSingleLine('a\nb', 500), true);
+  assert.equal(doesDraftExceedSingleLine('a\rb', 500), true);
+  assert.equal(doesDraftExceedSingleLine('hello', 0), true);
+  assert.equal(doesDraftExceedSingleLine('hello', 100, (s) => s.length * 10), false);
+  assert.equal(doesDraftExceedSingleLine('hello world', 100, (s) => s.length * 10), true);
+});
+
+test('shouldMobileComposerBeCompact follows live soft-keyboard state on touch devices and focus on desktop', () => {
+  const baseTouch = {
+    usesSoftKeyboard: true,
+    softKeyboardOpen: false,
+    composerFocused: false,
+    draftExceedsSingleLine: false,
+    hasAttachments: false,
+    uploading: false,
+    dragOver: false,
+    hasAttachError: false,
+    hasInlineMenuOpen: false,
+  };
+
+  // 手动收起软键盘未触发 blur 时仍应立即收缩
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, composerFocused: true }), true);
+  // 无软键盘且草稿未超过一行时保持收缩
+  assert.equal(shouldMobileComposerBeCompact(baseTouch), true);
+  // 软键盘弹起时展开
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, softKeyboardOpen: true }), false);
+  // 任一扩展条件（超一行、附件、上传、拖拽、报错、内联菜单含模式菜单）保持展开
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, draftExceedsSingleLine: true }), false);
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, hasAttachments: true }), false);
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, uploading: true }), false);
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, dragOver: true }), false);
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, hasAttachError: true }), false);
+  assert.equal(shouldMobileComposerBeCompact({ ...baseTouch, hasInlineMenuOpen: true }), false);
+
+  // 窄屏桌面端（非触屏软键盘）继续沿用 composerFocused 判定
+  const baseDesktop = { ...baseTouch, usesSoftKeyboard: false };
+  assert.equal(shouldMobileComposerBeCompact(baseDesktop), true);
+  assert.equal(shouldMobileComposerBeCompact({ ...baseDesktop, composerFocused: true }), false);
 });

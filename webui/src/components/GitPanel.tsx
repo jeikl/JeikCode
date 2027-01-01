@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
+import { ChevronRight, GitCommitHorizontal } from 'lucide-react';
 import { useSettings } from '../settings';
 import { modalConfirm, modalPrompt } from './ConfirmDialog';
 import { showToast } from './Toast';
@@ -382,7 +383,7 @@ export function GitPanel({
     const ok = await modalConfirm({
       title: t('git.ctxRevert'),
       body: `Revert commit ${commit.short_hash} "${commit.message}"?`,
-      icon: '↺',
+      icon: 'reset',
       danger: true,
       confirmLabel: t('git.ctxRevert'),
       cancelLabel: t('common.cancel'),
@@ -450,7 +451,7 @@ export function GitPanel({
       title: t('git.ctxRenameBranch'),
       body: t('git.promptRenameBranch'),
       defaultValue: branch,
-      icon: '✏️',
+      icon: 'edit',
       confirmLabel: t('common.confirm') || '确定',
       cancelLabel: t('common.cancel') || '取消',
     });
@@ -620,7 +621,7 @@ export function GitPanel({
     const hasData = Boolean(storeState.branches || storeState.gitStatus);
     gitStore.scheduleRefresh(cwd, {
       immediate: triggered || !hasData,
-      forceAll: triggered,
+      forceAll: false,
       filterBranch,
     });
   }, [cwd, refreshTrigger, filterBranch]);
@@ -827,7 +828,7 @@ export function GitPanel({
     const ok = await modalConfirm({
       title: t('git.discardFile'),
       body: t('git.discardConfirm').replace('{path}', file.path),
-      icon: '⚠️',
+      icon: 'warning',
       danger: true,
       confirmLabel: t('git.discardFile'),
       cancelLabel: t('common.cancel'),
@@ -867,7 +868,7 @@ export function GitPanel({
     const ok = await modalConfirm({
       title: t('git.discardAll'),
       body: t('git.discardAllCountConfirm').replace('{count}', String(unstagedItems.length)),
-      icon: '⚠️',
+      icon: 'warning',
       danger: true,
       confirmLabel: t('git.discardAll'),
       cancelLabel: t('common.cancel'),
@@ -1735,7 +1736,9 @@ export function GitPanel({
                           {/* Expanded Bottom Bar: ⎇ short_hash [copy] | Actions Dropdown */}
                           <div class="git-expanded-bottom-bar">
                             <div class="git-hover-bottom-left">
-                              <span class="git-hover-branch-icon">⎇</span>
+                              <span class="git-hover-branch-icon" aria-hidden="true">
+                                <GitCommitHorizontal size={13} strokeWidth={1.8} />
+                              </span>
                               <span
                                 class="git-hover-hash"
                                 onClick={(e) => {
@@ -2133,7 +2136,9 @@ export function GitPanel({
             }}
           >
             <div class="git-commits-section-header" onClick={toggleCommitsCollapse}>
-              <span class="git-section-caret">{commitsCollapsed ? "▶" : "▼"}</span>
+              <span class={'git-section-caret' + (commitsCollapsed ? '' : ' expanded')} aria-hidden="true">
+                <ChevronRight size={12} strokeWidth={2} />
+              </span>
               <span class="git-section-title">{t("git.commits") || "Commits"}</span>
               <span class="git-badge-counter">{graphRows.length}</span>
               <div class="git-section-actions" onClick={(e) => e.stopPropagation()}>

@@ -15,28 +15,51 @@ export function AttachmentTray({
   if (attach.length === 0) return null;
   return (
     <div class="input-thumbs">
-      {attach.map((item) => (
-        <div key={item.id} class={'input-thumb' + (item.kind === 'file' ? ' input-thumb-file' : '')}>
-          {item.kind === 'image' ? (
-            <MsgImage img={item.image} />
-          ) : (
-            <>
-              <span class="input-thumb-file-icon" aria-hidden="true">file</span>
-              <span class="input-thumb-file-name" title={item.name}>{item.name}</span>
-            </>
-          )}
-          <button
-            type="button"
-            class="input-thumb-remove"
-            disabled={disabled}
-            onClick={() => onRemove(item.id)}
-            title={item.kind === 'image' ? t('attach.removeImage') : t('attach.removeFile')}
-            aria-label={item.kind === 'image' ? t('attach.removeImage') : t('attach.removeFile')}
+      {attach.map((item) => {
+        const isDir = item.kind === 'path' && item.isDir;
+        const removeTitle =
+          item.kind === 'image'
+            ? t('attach.removeImage')
+            : isDir
+              ? t('attach.removeFolder')
+              : t('attach.removeFile');
+        return (
+          <div
+            key={item.id}
+            class={
+              'input-thumb'
+              + (item.kind === 'file' || item.kind === 'path' ? ' input-thumb-file' : '')
+              + (isDir ? ' input-thumb-dir' : '')
+            }
           >
-            ×
-          </button>
-        </div>
-      ))}
+            {item.kind === 'image' ? (
+              <MsgImage img={item.image} />
+            ) : (
+              <>
+                <span class="input-thumb-file-icon" aria-hidden="true">
+                  {isDir ? 'dir' : 'file'}
+                </span>
+                <span
+                  class="input-thumb-file-name"
+                  title={item.kind === 'path' ? item.path : item.name}
+                >
+                  {item.name}
+                </span>
+              </>
+            )}
+            <button
+              type="button"
+              class="input-thumb-remove"
+              disabled={disabled}
+              onClick={() => onRemove(item.id)}
+              title={removeTitle}
+              aria-label={removeTitle}
+            >
+              ×
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }

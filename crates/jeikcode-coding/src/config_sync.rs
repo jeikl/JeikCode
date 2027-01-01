@@ -232,7 +232,7 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         content: include_str!(
             "../../jeikcode-capabilities/assets/teaches/04_thesaurus_and_retrieval.md"
         ),
-        description: "词林检索相关性指南 (teaches/04_thesaurus_and_retrieval.md)",
+        description: "CodeExplore 代码图谱与词林指南 (teaches/04_thesaurus_and_retrieval.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/05_tools_and_timeouts.md",
@@ -240,13 +240,6 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/05_tools_and_timeouts.md"
         ),
         description: "工具超时与策略指南 (teaches/05_tools_and_timeouts.md)",
-    },
-    BundledFileEntry {
-        relative_path: "teaches/06_directories_and_system.md",
-        content: include_str!(
-            "../../jeikcode-capabilities/assets/teaches/06_directories_and_system.md"
-        ),
-        description: "系统目录与文件全景指南 (teaches/06_directories_and_system.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/07_project_constraints_and_rules.md",
@@ -261,6 +254,13 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/08_updates_and_releases.md"
         ),
         description: "升级与发版指南 (teaches/08_updates_and_releases.md)",
+    },
+    BundledFileEntry {
+        relative_path: "teaches/09_session_diagnostics.md",
+        content: include_str!(
+            "../../jeikcode-capabilities/assets/teaches/09_session_diagnostics.md"
+        ),
+        description: "会话存储与排查指南 (teaches/09_session_diagnostics.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/en/00_overview_index.md",
@@ -291,7 +291,8 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         content: include_str!(
             "../../jeikcode-capabilities/assets/teaches/en/04_thesaurus_and_retrieval.md"
         ),
-        description: "英文词林检索指南 (teaches/en/04_thesaurus_and_retrieval.md)",
+        description:
+            "英文 CodeExplore 代码图谱与词林指南 (teaches/en/04_thesaurus_and_retrieval.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/en/05_tools_and_timeouts.md",
@@ -299,13 +300,6 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/en/05_tools_and_timeouts.md"
         ),
         description: "英文工具超时与策略指南 (teaches/en/05_tools_and_timeouts.md)",
-    },
-    BundledFileEntry {
-        relative_path: "teaches/en/06_directories_and_system.md",
-        content: include_str!(
-            "../../jeikcode-capabilities/assets/teaches/en/06_directories_and_system.md"
-        ),
-        description: "英文系统目录与文件指南 (teaches/en/06_directories_and_system.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/en/07_project_constraints_and_rules.md",
@@ -320,6 +314,13 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/en/08_updates_and_releases.md"
         ),
         description: "英文升级与发版指南 (teaches/en/08_updates_and_releases.md)",
+    },
+    BundledFileEntry {
+        relative_path: "teaches/en/09_session_diagnostics.md",
+        content: include_str!(
+            "../../jeikcode-capabilities/assets/teaches/en/09_session_diagnostics.md"
+        ),
+        description: "英文会话存储与排查指南 (teaches/en/09_session_diagnostics.md)",
     },
 ];
 
@@ -351,11 +352,34 @@ pub enum DiffKind {
     Obsolete,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSourceKind {
+    /// 内置默认模板（随当前可执行文件版本打包）
+    BuiltinAsset,
+    /// 由本地配置文件与内置默认模板合并生成（保留模型/账号/语言等自定义项）
+    MergedWithLocal,
+    /// 仅本地存在且已废弃的旧版本文件
+    LocalObsolete,
+}
+
+fn default_source_kind() -> DiffSourceKind {
+    DiffSourceKind::BuiltinAsset
+}
+
+fn builtin_asset_source_path(relative_path: &str) -> String {
+    format!("builtin://v{}/{relative_path}", env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfigDiffItem {
     pub relative_path: String,
     pub description: String,
     pub target_path: PathBuf,
+    #[serde(default = "default_source_kind")]
+    pub source_kind: DiffSourceKind,
+    #[serde(default)]
+    pub source_path: String,
     #[serde(skip_serializing, default)]
     pub new_content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +395,7 @@ pub const PRESERVE_CONFIG_KEYS: &[&str] = &[
     "default_provider",
     "providers",
     "provider_accounts",
+    "provider_endpoints",
     "provider",
     "model",
     "profiles",
@@ -419,20 +444,20 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "teaches/01_prompts_and_context.md" => "Prompts and context guide",
         "teaches/02_models_and_providers.md" => "Models and providers guide",
         "teaches/03_mcp_and_skills.md" => "MCP and skills guide",
-        "teaches/04_thesaurus_and_retrieval.md" => "Thesaurus and retrieval guide",
+        "teaches/04_thesaurus_and_retrieval.md" => "CodeExplore and thesaurus guide",
         "teaches/05_tools_and_timeouts.md" => "Tools and timeouts guide",
-        "teaches/06_directories_and_system.md" => "Directories and system guide",
         "teaches/07_project_constraints_and_rules.md" => "Project rules guide",
         "teaches/08_updates_and_releases.md" => "Updates and releases guide",
+        "teaches/09_session_diagnostics.md" => "Session diagnostics guide",
         "teaches/en/00_overview_index.md" => "English guide index (teaches/en/00_overview_index.md)",
         "teaches/en/01_prompts_and_context.md" => "English prompts and context guide",
         "teaches/en/02_models_and_providers.md" => "English models and providers guide",
         "teaches/en/03_mcp_and_skills.md" => "English MCP and skills guide",
-        "teaches/en/04_thesaurus_and_retrieval.md" => "English thesaurus and retrieval guide",
+        "teaches/en/04_thesaurus_and_retrieval.md" => "English CodeExplore and thesaurus guide",
         "teaches/en/05_tools_and_timeouts.md" => "English tools and timeouts guide",
-        "teaches/en/06_directories_and_system.md" => "English directories and system guide",
         "teaches/en/07_project_constraints_and_rules.md" => "English project rules guide",
         "teaches/en/08_updates_and_releases.md" => "English updates and releases guide",
+        "teaches/en/09_session_diagnostics.md" => "English session diagnostics guide",
         _ => return zh_fallback.to_string(),
     };
     en.to_string()
@@ -1130,6 +1155,8 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             diffs.push(ConfigDiffItem {
                 relative_path: entry.relative_path.to_string(),
                 description: localized_asset_description(entry.relative_path, entry.description),
+                source_kind: DiffSourceKind::BuiltinAsset,
+                source_path: builtin_asset_source_path(entry.relative_path),
                 target_path: target,
                 new_content: bundled_content.to_string(),
                 unified_diff: Some(compute_new_file_unified_diff(
@@ -1151,12 +1178,19 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             {
                 let unified_diff =
                     compute_modified_unified_diff(entry.relative_path, &existing_content, &merged);
+                let source_path = format!(
+                    "{} + {}",
+                    builtin_asset_source_path(entry.relative_path),
+                    target.display()
+                );
                 diffs.push(ConfigDiffItem {
                     relative_path: entry.relative_path.to_string(),
                     description: localized_asset_description(
                         entry.relative_path,
                         entry.description,
                     ),
+                    source_kind: DiffSourceKind::MergedWithLocal,
+                    source_path,
                     target_path: target,
                     new_content: merged,
                     unified_diff: Some(unified_diff),
@@ -1168,6 +1202,8 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             diffs.push(ConfigDiffItem {
                 relative_path: entry.relative_path.to_string(),
                 description: localized_asset_description(entry.relative_path, entry.description),
+                source_kind: DiffSourceKind::BuiltinAsset,
+                source_path: builtin_asset_source_path(entry.relative_path),
                 target_path: target,
                 new_content: bundled_content.to_string(),
                 unified_diff: Some(compute_modified_unified_diff(
@@ -1190,9 +1226,12 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             } else {
                 format!("废弃/旧版本遗留项 ({stale_rel})")
             };
+            let source_path = stale_path.display().to_string();
             diffs.push(ConfigDiffItem {
                 relative_path: stale_rel.to_string(),
                 description,
+                source_kind: DiffSourceKind::LocalObsolete,
+                source_path,
                 target_path: stale_path,
                 new_content: String::new(),
                 unified_diff: None,
@@ -1624,9 +1663,9 @@ max_rounds = 230
             "teaches/en/03_mcp_and_skills.md",
             "teaches/en/04_thesaurus_and_retrieval.md",
             "teaches/en/05_tools_and_timeouts.md",
-            "teaches/en/06_directories_and_system.md",
             "teaches/en/07_project_constraints_and_rules.md",
             "teaches/en/08_updates_and_releases.md",
+            "teaches/en/09_session_diagnostics.md",
         ] {
             assert!(
                 BUNDLED_ASSETS.iter().any(|e| e.relative_path == n),

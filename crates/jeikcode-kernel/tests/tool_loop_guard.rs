@@ -204,7 +204,7 @@ fn result_ids(events: &[AgentEvent]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|event| match event {
-            AgentEvent::ToolResult { result } => Some(result.call_id.as_str()),
+            AgentEvent::ToolResult { result, .. } => Some(result.call_id.as_str()),
             _ => None,
         })
         .collect()

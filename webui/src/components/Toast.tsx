@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
+import { AlertTriangle, Check, Info, X } from 'lucide-react';
 
 export type ToastType = 'info' | 'success' | 'warning' | 'error';
 
@@ -52,11 +53,11 @@ export function ToastHost() {
     <div class="webui-toast-container" aria-live="polite">
       {toasts.map((t) => (
         <div key={t.id} class={`webui-toast webui-toast-${t.type}`}>
-          <span class="webui-toast-icon">
-            {t.type === 'success' && '✓'}
-            {t.type === 'error' && '✕'}
-            {t.type === 'warning' && '⚠️'}
-            {t.type === 'info' && 'ℹ️'}
+          <span class="webui-toast-icon" aria-hidden="true">
+            {t.type === 'success' && <Check size={12} strokeWidth={2.5} />}
+            {t.type === 'error' && <X size={12} strokeWidth={2.5} />}
+            {t.type === 'warning' && <AlertTriangle size={12} strokeWidth={2.2} />}
+            {t.type === 'info' && <Info size={12} strokeWidth={2.2} />}
           </span>
           <span class="webui-toast-msg">{t.message}</span>
           <button
@@ -65,7 +66,7 @@ export function ToastHost() {
             onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
             aria-label="Close"
           >
-            ×
+            <X size={13} strokeWidth={2} aria-hidden="true" />
           </button>
         </div>
       ))}

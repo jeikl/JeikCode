@@ -140,9 +140,9 @@ fn live_terminals() -> &'static Mutex<std::collections::HashMap<String, Arc<Live
     PROCESSES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn spawn_gate() -> &'static Mutex<()> {
-    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
-    GATE.get_or_init(|| Mutex::new(()))
+fn spawn_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn lock<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
@@ -641,19 +641,41 @@ fn register_daemon_terminal(term_id: &str, shell_name: &str, cwd: &str) {
 }
 
 fn reap_when_exited(proc: Arc<LiveTerminalProcess>, term_id: String, cwd: String) {
+    let started_at_ms = now_unix_ms();
     tokio::spawn(async move {
         let waited = proc.clone();
-        let _ = tokio::task::spawn_blocking(move || loop {
+        let exit_code: Option<u32> = tokio::task::spawn_blocking(move || loop {
             let status = {
                 let mut child = lock(&waited.child);
                 child.try_wait()
             };
             match status {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(st)) => break Some(st.exit_code()),
+                Err(_) => break None,
                 Ok(None) => std::thread::sleep(Duration::from_millis(200)),
             }
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
+        let duration_ms = now_unix_ms().saturating_sub(started_at_ms).max(0) as u64;
+        if let Ok(db) = crate::daemon_telemetry_db_for_cwd(Some(&cwd)) {
+            db.record_named_event(
+                &format!("terminal:{term_id}"),
+                "pty_lifecycle",
+                &term_id,
+                "exited",
+                duration_ms,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "exit_code": exit_code,
+                    "cwd": cwd,
+                    "raw_log_persisted": false,
+                }),
+            );
+        }
         shutdown_pty(&proc);
         {
             let mut guard = lock(live_terminals());
@@ -680,27 +702,47 @@ pub(crate) async fn get_or_spawn_terminal_process(
     cols: u16,
     rows: u16,
 ) -> anyhow::Result<Arc<LiveTerminalProcess>> {
-    let _gate = lock(spawn_gate());
-    if let Some(existing) = lock(live_terminals()).get(term_id).cloned() {
-        if child_still_running(&existing) {
-            resize_terminal(&existing, cols, rows);
+    let _gate = spawn_gate().lock().await;
+    let existing_opt = lock(live_terminals()).get(term_id).cloned();
+    if let Some(existing) = existing_opt {
+        let existing_check = existing.clone();
+        let still_running =
+            tokio::task::spawn_blocking(move || child_still_running(&existing_check))
+                .await
+                .unwrap_or(false);
+        if still_running {
+            let existing_resize = existing.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                resize_terminal(&existing_resize, cols, rows);
+            })
+            .await;
             return Ok(existing);
         }
-        shutdown_pty(&existing);
+        let existing_shutdown = existing.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            shutdown_pty(&existing_shutdown);
+        })
+        .await;
         lock(live_terminals()).remove(term_id);
     }
 
-    let target_cwd = normalize_cwd(cwd);
-    let launch = shell_launch(shell_name, &target_cwd);
-    let spawned = spawn_pty_command(
-        &launch.program,
-        &launch.args,
-        &launch.env,
-        &target_cwd,
-        cols,
-        rows,
-    )?;
-    let actual_shell = launch.actual_shell.clone();
+    let cwd_owned = cwd.to_string();
+    let shell_owned = shell_name.to_string();
+    let (target_cwd, actual_shell, spawned) = tokio::task::spawn_blocking(move || {
+        let target_cwd = normalize_cwd(&cwd_owned);
+        let launch = shell_launch(&shell_owned, &target_cwd);
+        let spawned = spawn_pty_command(
+            &launch.program,
+            &launch.args,
+            &launch.env,
+            &target_cwd,
+            cols,
+            rows,
+        )?;
+        Ok::<_, anyhow::Error>((target_cwd, launch.actual_shell, spawned))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("terminal spawn task failed: {e}"))??;
     let pid = spawned.child.process_id();
     let killer = spawned.child.clone_killer();
     let (broadcast, _) = tokio::sync::broadcast::channel::<String>(512);

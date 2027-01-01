@@ -1,12 +1,16 @@
 import { render } from 'preact';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { App } from './app';
-import { AuthExpiredDialog } from './components/AuthExpiredDialog';
 import { SettingsProvider } from './settings';
 import { ensureRandomUUIDPolyfill } from './lib/randomId';
 import { initPageZoom, initEditorFontSize } from './lib/pageZoom';
 import { installViewportSync } from './lib/viewport';
 import { installNativeContextMenuSuppression } from './lib/nativeContextMenu';
-// Bundled serif for the landing greeting (close to claude.ai's display serif).
+import { autoStartPerfMonitorIfFlagged, registerPerfCacheStats } from './lib/perfMonitor';
+import { getSessionCacheStats } from './lib/sessionCache';
+// Bundled UI sans, monospace, and landing serif (offline-ready, crisp lowercase Latin).
+import '@fontsource-variable/geist';
+import '@fontsource-variable/geist-mono';
 import '@fontsource/source-serif-4/400.css';
 import '@fontsource/source-serif-4/500.css';
 import './styles/theme.css';
@@ -46,11 +50,29 @@ initEditorFontSize();
 installViewportSync();
 // 禁用桌面 WebView 与浏览器原生右键菜单（保留自定义菜单及输入框原生编辑菜单）
 installNativeContextMenuSuppression();
+registerPerfCacheStats('session_cache', getSessionCacheStats);
+autoStartPerfMonitorIfFlagged();
+
+// 仅在生产环境的安全浏览器上下文注册极简 Service Worker（启用 PWA 安装），
+// 跳过桌面 Tauri 壳与本地开发服务器，避免干扰 HMR 或桌面内嵌页面。
+if (
+  import.meta.env.PROD &&
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  window.isSecureContext &&
+  !(window as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown }).__TAURI__ &&
+  !(window as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+  });
+}
 
 render(
-  <SettingsProvider>
-    <App />
-    <AuthExpiredDialog />
-  </SettingsProvider>,
+  <ErrorBoundary scope="app">
+    <SettingsProvider>
+      <App />
+    </SettingsProvider>
+  </ErrorBoundary>,
   document.getElementById('app')!,
 );

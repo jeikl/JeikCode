@@ -3,7 +3,7 @@
 
 import { ComponentChildren } from 'preact';
 import { createPortal } from 'preact/compat';
-import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   getConfig,
   peekConfigCache,
@@ -11,11 +11,18 @@ import {
   ConfigInfo,
   ProviderInfo,
   AccountInfo,
-  createAccount,
+  ProviderCatalog,
+  EndpointInfo,
+  getProviderCatalog,
+  setupProvider,
+  createProviderEndpoint,
+  updateProviderEndpoint,
+  deleteProviderEndpoint,
   createOrUpdateAccount,
+  cloneAccount,
   deleteAccount,
-  createProvider,
   updateProvider,
+  cloneProvider,
   setDefaultProvider,
   deleteProvider,
   fetchUpstreamModels,
@@ -24,6 +31,7 @@ import {
   postGeneralConfigSettings,
   probeUpstreamModel,
   ModelCapabilities,
+  ProviderSetupModel,
   UpstreamModel,
 } from '../api';
 import { useSettings, Theme } from '../settings';
@@ -31,22 +39,46 @@ import { languageOptions, Lang, MsgKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Select, type SelectOption } from './Select';
 import { ContextWindowControl, fmtContextWindow } from './ContextWindowControl';
+import {
+  TextCapabilityIcon,
+  ImageCapabilityIcon,
+  VideoCapabilityIcon,
+  AudioCapabilityIcon,
+  RichMediaCapabilityIcon,
+  ReasoningCapabilityIcon,
+  ReasoningHistoryCapabilityIcon,
+} from './ModelCapabilityIcons';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
+import { defaultReasoningHistory } from '../lib/reasoningHistory';
+import { getPageZoom } from '../lib/pageZoom';
+import {
+  buildProviderEndpointChoices,
+  collectAccountProtocols,
+  formatProtocolShortLabel,
+  mergeUpstreamModelCandidates,
+  computeDuplicateModelBadges,
+  providerModelSelectionId,
+  resolveModelProtocol,
+  resolveProviderEndpointValue,
+  type MergedUpstreamModel,
+} from '../lib/providerEndpoints';
 import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiState';
-import { sortModelsByLabel, sortProviderGroupsByAccountId } from '../lib/modelSort';
+import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
 import {
-  PROVIDER_TYPE_OPTIONS,
   normalizeGeminiBaseUrl,
   normalizeProviderType,
-  toPresetProviderId,
   protocolTag,
 } from '../lib/providerProtocol';
 
 /** 最大输出预算预设档位（计算机标准二进制 1024 进制）：32K / 64K / 128K / 256K / 384K / 512K + 自定义。
  * 该值作为各协议的 max_tokens / max budget 原样下发。 */
 const MAX_OUTPUT_PRESETS = [32768, 65536, 131072, 262144, 393216, 524288];
+
+/** 未匹配到推荐能力时的默认输入/输出上限：256K / 128K。 */
+const DEFAULT_CONTEXT_WINDOW = 262144;
+const DEFAULT_MAX_OUTPUT_TOKENS = 131072;
 
 const DEFAULT_THINKING_BUDGETS: Record<string, number> = {
   minimal: 1024,
@@ -77,6 +109,15 @@ function PlusGlyph() {
   );
 }
 
+function CopyGlyph() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" />
+      <path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+    </svg>
+  );
+}
+
 function PencilGlyph() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
@@ -94,10 +135,10 @@ function TrashGlyph() {
   );
 }
 
-function StarGlyph({ filled = false }: { filled?: boolean }) {
+function CheckGlyph({ size = 12 }: { size?: number }) {
   return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true">
-      <path d="M8 1.8l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.2l-3.6 1.9.7-4.1-3-2.9 4.1-.6z" />
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3.2 8.4l3.1 3.1 6.5-6.9" />
     </svg>
   );
 }
@@ -110,49 +151,40 @@ function ChevronGlyph({ up = false }: { up?: boolean }) {
   );
 }
 
-function ContextGlyph() {
+function ChevronRightGlyph() {
   return (
-    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
-      <rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.4" />
-      <path d="M5.2 3.2v9.6M10.8 3.2v9.6" />
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M6 4l4 4-4 4" />
     </svg>
   );
 }
 
-function ImageGlyph() {
-  return (
-    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
-      <circle cx="5.6" cy="6" r="1.2" />
-      <path d="M2.8 12.2l3.6-3.6 2.5 2.5 2-2 2.3 2.3" />
-    </svg>
-  );
+/** 端点协议圆点指示器 */
+function ProtocolDot({ protocol }: { protocol?: string }) {
+  const tone = protocolTag(protocol)?.tone ?? 'neutral';
+  return <span class={`provider-proto-dot proto-${tone}`} aria-hidden="true" />;
 }
 
-function ReasoningGlyph() {
+/** 一体化端点项展示：等宽 URL 在左 + 竖向分隔 + 彩色协议简称在右 */
+function EndpointOptionLabel({
+  protocol,
+  baseUrl,
+  align = false,
+}: {
+  protocol?: string;
+  baseUrl: string;
+  align?: boolean;
+}) {
+  const tone = protocolTag(protocol)?.tone ?? 'neutral';
+  const shortLabel = formatProtocolShortLabel(protocol);
   return (
-    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M6.2 2.5a3.5 3.5 0 0 0-3.4 4.4A2.8 2.8 0 0 0 4 12.3a3.2 3.2 0 0 0 4.2 1.1V2.5z" />
-      <path d="M9.8 2.5a3.5 3.5 0 0 1 3.4 4.4 2.8 2.8 0 0 1-1.2 5.4 3.2 3.2 0 0 1-4.2 1.1V2.5z" />
-    </svg>
-  );
-}
-
-function HistoryGlyph() {
-  return (
-    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9" />
-      <path d="M2.5 2.8v3.6H6" />
-      <path d="M8 5.4V8l1.8 1.1" />
-    </svg>
-  );
-}
-
-function CheckGlyph() {
-  return (
-    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M3.4 8.6l3 3 6.2-6.8" />
-    </svg>
+    <span class={'provider-endpoint-option' + (align ? ' is-aligned' : '')}>
+      <span class="provider-endpoint-url">{baseUrl}</span>
+      <span class="provider-endpoint-sep" aria-hidden="true" />
+      <span class={`provider-endpoint-proto proto-${tone}`}>
+        <span class="provider-endpoint-proto-name">{shortLabel}</span>
+      </span>
+    </span>
   );
 }
 
@@ -173,6 +205,14 @@ function RefreshGlyph() {
   );
 }
 
+function ProbeGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2.2 8h3l1.4-4 2.8 8 1.4-4h3" />
+    </svg>
+  );
+}
+
 /** Shared modal chrome for the settings dialogs. */
 function SettingsModal({
   title,
@@ -182,6 +222,7 @@ function SettingsModal({
   hideFooter,
   cardClass,
   footer,
+  zIndex = 99999,
   onClose,
   children,
 }: {
@@ -195,6 +236,8 @@ function SettingsModal({
   cardClass?: string;
   /** 自定义底部操作区（与标准 modal-footer 对齐） */
   footer?: ComponentChildren;
+  /** 叠加弹窗层级（默认 99999） */
+  zIndex?: number;
   onClose: () => void;
   children: ComponentChildren;
 }) {
@@ -218,7 +261,7 @@ function SettingsModal({
     <div
       class="modal-overlay"
       {...backdropDismiss}
-      style={{ zIndex: 99999 }}
+      style={{ zIndex }}
     >
       <div class={'modal-card' + sizeClass + (cardClass ? ' ' + cardClass : '')} onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
@@ -314,39 +357,160 @@ export function LanguageDialog({ onClose }: { onClose: () => void }) {
 }
 
 /** 提供商账号编辑弹窗 */
+interface ProviderBaseUrlRow {
+  key: string;
+  /** Empty for the account-level compatibility URL until it is materialized. */
+  endpointId: string;
+  protocol: string;
+  value: string;
+  fullUrl: boolean;
+}
+
 function AccountFormDialog({
   editing,
+  catalog,
+  endpoints = [],
+  zIndex,
   onClose,
   onSaved,
 }: {
   editing?: AccountInfo;
+  catalog: ProviderCatalog;
+  endpoints?: EndpointInfo[];
+  zIndex?: number;
   onClose: () => void;
   onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
   const originalId = editing?.id ?? '';
+  const initialProvider = catalog.providers.find((entry) => entry.id === editing?.provider)
+    ?? catalog.providers.find((entry) => entry.id === 'custom')
+    ?? catalog.providers[0];
+  const initialProtocol = catalog.protocols.find((entry) => entry.id === editing?.protocol)
+    ?? catalog.protocols.find((entry) => entry.id === editing?.type)
+    ?? catalog.protocols.find((entry) => entry.id === initialProvider?.default_protocol)
+    ?? catalog.protocols[0];
   const [id, setId] = useState(editing?.id ?? '');
-  const [type, setType] = useState(normalizeProviderType(editing?.type));
-  const [baseUrl, setBaseUrl] = useState(editing?.base_url ?? '');
+  const [provider, setProvider] = useState(initialProvider?.id ?? 'custom');
+  const defaultEndpoint = editing?.default_endpoint
+    ? endpoints.find((endpoint) => endpoint.id === editing.default_endpoint)
+    : endpoints.find((endpoint) => endpoint.account === editing?.id);
+  const initialRows: ProviderBaseUrlRow[] = (() => {
+    const accountEndpoints = editing
+      ? endpoints.filter((endpoint) => endpoint.account === editing.id)
+      : [];
+    if (accountEndpoints.length > 0) {
+      return accountEndpoints.map((endpoint, index) => ({
+        key: `base-url-${index}`,
+        endpointId: endpoint.id,
+        protocol: endpoint.protocol,
+        value: endpoint.base_url,
+        fullUrl: Boolean(endpoint.full_url),
+      }));
+    }
+    return [{
+      key: 'base-url-0',
+      endpointId: '',
+      protocol: initialProtocol?.id ?? 'chat-completions',
+      value: defaultEndpoint?.base_url ?? editing?.base_url ?? initialProvider?.default_base_url ?? '',
+      fullUrl: Boolean(defaultEndpoint?.full_url),
+    }];
+  })();
+  const [baseUrlRows, setBaseUrlRows] = useState<ProviderBaseUrlRow[]>(initialRows);
+  const baseUrlRowSeq = useRef(baseUrlRows.length);
+  const baseUrlInputRefs = useRef(new Map<string, HTMLInputElement>());
+  const [focusBaseUrlKey, setFocusBaseUrlKey] = useState<string | null>(null);
   const [apiKey, setApiKey] = useState('');
   const [skipTls, setSkipTls] = useState(Boolean(editing?.skip_tls_verify));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ctrlSaveActionRef = useRef<() => void>(() => {});
+  const providerOptions = useMemo<SelectOption<string>[]>(() => catalog.providers.map((entry) => ({
+    value: entry.id,
+    label: entry.id === 'custom' ? t('settings.customProvider') : entry.display_name,
+    searchText: entry.id === 'custom' ? t('settings.customProvider') : `${entry.display_name} ${entry.id}`,
+  })), [catalog.providers, t]);
+  const protocolOptions = useMemo<SelectOption<string>[]>(() => catalog.protocols.map((entry) => {
+    const tone = protocolTag(entry.id)?.tone ?? 'neutral';
+    const shortLabel = formatProtocolShortLabel(entry.id);
+    const labelNode = (
+      <span class={`provider-proto-select-item proto-${tone}`}>
+        {shortLabel}
+      </span>
+    );
+    return {
+      value: entry.id,
+      title: entry.display_name,
+      selectedLabel: labelNode,
+      label: labelNode,
+    };
+  }), [catalog.protocols]);
 
-  const handleTypeChange = (nextType: string) => {
-    setType(nextType);
-    if (normalizeProviderType(nextType) === 'gemini') {
-      setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
+  const handleProviderChange = (nextProvider: string) => {
+    setProvider(nextProvider);
+    const descriptor = catalog.providers.find((entry) => entry.id === nextProvider);
+    if (descriptor) {
+      if (!isEdit) {
+        if (descriptor.default_endpoints && descriptor.default_endpoints.length > 0) {
+          setBaseUrlRows(descriptor.default_endpoints.map((ep) => ({
+            key: `base-url-${baseUrlRowSeq.current++}`,
+            endpointId: '',
+            protocol: ep.protocol,
+            value: ep.base_url,
+            fullUrl: false,
+          })));
+        } else {
+          setBaseUrlRows((rows) => rows.map((row, index) => index === 0
+            ? { ...row, protocol: descriptor.default_protocol, value: descriptor.default_base_url ?? '', fullUrl: false }
+            : row));
+        }
+      }
     }
   };
 
-  const normalizeCurrentGeminiUrl = () => {
-    if (normalizeProviderType(type) === 'gemini') {
-      setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
-    }
+  const insertBaseUrlRow = (afterIndex: number, focus = true) => {
+    const key = `base-url-${baseUrlRowSeq.current++}`;
+    const protocol = baseUrlRows[afterIndex]?.protocol
+      ?? initialProtocol?.id
+      ?? 'chat-completions';
+    setBaseUrlRows((rows) => {
+      const next = [...rows];
+      next.splice(Math.min(afterIndex + 1, next.length), 0, {
+        key,
+        endpointId: '',
+        protocol,
+        value: '',
+        fullUrl: false,
+      });
+      return next;
+    });
+    if (focus) setFocusBaseUrlKey(key);
   };
+
+  const appendBaseUrlRow = (focus = true) => {
+    insertBaseUrlRow(baseUrlRows.length - 1, focus);
+  };
+
+  const updateBaseUrlRow = (index: number, value: string) => {
+    setBaseUrlRows((rows) => rows.map((row, rowIndex) => (
+      rowIndex === index ? { ...row, value } : row
+    )));
+  };
+
+  const removeBaseUrlRow = (index: number) => {
+    const current = baseUrlRows[index];
+    if (!current || baseUrlRows.length <= 1) return;
+    const next = baseUrlRows.filter((_, rowIndex) => rowIndex !== index);
+    setBaseUrlRows(next);
+    setFocusBaseUrlKey(next[Math.max(0, index - 1)]?.key ?? null);
+  };
+
+  useEffect(() => {
+    if (!focusBaseUrlKey) return;
+    baseUrlInputRefs.current.get(focusBaseUrlKey)?.focus();
+    setFocusBaseUrlKey(null);
+  }, [focusBaseUrlKey]);
 
   const handleSave = async () => {
     const trimmedId = id.trim();
@@ -354,33 +518,89 @@ function AccountFormDialog({
       setError(t('settings.nameModelRequired'));
       return;
     }
-    const rawBaseUrl = baseUrl.trim();
-    const resolvedBaseUrl =
-      normalizeProviderType(type) === 'gemini'
-        ? normalizeGeminiBaseUrl(rawBaseUrl)
-        : rawBaseUrl;
-    if (resolvedBaseUrl !== baseUrl) {
-      setBaseUrl(resolvedBaseUrl);
+    const normalizedRows = baseUrlRows
+      .map((row) => ({
+        ...row,
+        value: !row.fullUrl && normalizeProviderType(row.protocol) === 'gemini'
+          ? normalizeGeminiBaseUrl(row.value)
+          : row.value.trim(),
+      }))
+      .filter((row) => row.value.trim());
+    if (normalizedRows.length === 0) {
+      setError(t('settings.allRequired'));
+      return;
     }
+    const primaryBaseUrl = normalizedRows[0]?.value;
+    const primaryProtocol = normalizedRows[0]?.protocol ?? initialProtocol?.id ?? 'chat-completions';
     setSaving(true);
     setError(null);
     try {
-      const payload = {
-        id: trimmedId,
-        type: toPresetProviderId(type),
-        base_url: resolvedBaseUrl || undefined,
-        clear_base_url: isEdit && !resolvedBaseUrl,
-        api_key: apiKey.trim() || undefined,
-        skip_tls_verify: skipTls,
-      };
       if (isEdit) {
-        // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名（重名自动加 `-2`）。
-        const saved = await createOrUpdateAccount(originalId, { ...payload, deduplicate: true });
-        onSaved(saved?.id || trimmedId);
+        const shouldMaterializeEndpoints = normalizedRows.some((row) => row.endpointId || row.fullUrl)
+          || normalizedRows.length > 1;
+        const saved = await createOrUpdateAccount(originalId, {
+          id: trimmedId,
+          deduplicate: true,
+          provider: isEdit && editing?.provider && !catalog.providers.some((entry) => entry.id === editing.provider)
+            ? undefined
+            : provider,
+          protocol: primaryProtocol,
+          base_url: shouldMaterializeEndpoints ? undefined : primaryBaseUrl || undefined,
+          clear_base_url: !shouldMaterializeEndpoints && !primaryBaseUrl,
+          api_key: apiKey.trim() || undefined,
+          skip_tls_verify: skipTls,
+        });
+        const accountId = saved.id;
+        const retainedEndpointIds = new Set(
+          normalizedRows.map((row) => row.endpointId).filter(Boolean),
+        );
+        const defaultEndpointId = editing?.default_endpoint
+          && retainedEndpointIds.has(editing.default_endpoint)
+          ? editing.default_endpoint
+          : normalizedRows.find((row) => row.endpointId)?.endpointId ?? '';
+
+        for (let index = 0; index < normalizedRows.length; index += 1) {
+          const row = normalizedRows[index]!;
+          const endpointId = row.endpointId || `${accountId}-endpoint-${index + 1}`;
+          const body = {
+            id: endpointId,
+            account: accountId,
+            protocol: row.protocol,
+            base_url: row.value,
+            full_url: row.fullUrl,
+            set_default: row.endpointId
+              ? row.endpointId === defaultEndpointId
+              : !defaultEndpointId && index === 0,
+          };
+          if (row.endpointId) await updateProviderEndpoint(row.endpointId, body);
+          else await createProviderEndpoint(body);
+        }
+
+        for (const endpoint of endpoints) {
+          if (endpoint.account === originalId && !retainedEndpointIds.has(endpoint.id)) {
+            await deleteProviderEndpoint(endpoint.id);
+          }
+        }
+        onSaved(accountId);
       } else {
-        // 新建统一走 POST，重名时由服务端自动生成 `-2`、`-3` 后缀，不覆盖已有账号。
-        const created = await createAccount(payload);
-        onSaved(created?.id || trimmedId);
+        const result = await setupProvider({
+          account: {
+            id: trimmedId,
+            provider,
+            protocol: primaryProtocol,
+            api_key: apiKey.trim() || undefined,
+            base_url: primaryBaseUrl || undefined,
+            skip_tls_verify: skipTls,
+          },
+          endpoints: normalizedRows.map((row, index) => ({
+            id: index === 0 ? `${trimmedId}-default` : `${trimmedId}-endpoint-${index + 1}`,
+            account: trimmedId,
+            protocol: row.protocol,
+            base_url: row.value,
+            full_url: row.fullUrl,
+          })),
+        });
+        onSaved(result.account_id);
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -412,7 +632,8 @@ function AccountFormDialog({
     <SettingsModal
       title={isEdit ? t('settings.editAccount') : t('settings.addAccount')}
       large
-      cardClass="provider-form-card"
+      cardClass="provider-form-card provider-form-card--account"
+      zIndex={zIndex}
       onClose={onClose}
       footer={
         <>
@@ -433,77 +654,165 @@ function AccountFormDialog({
         </>
       }
     >
-      {/* 与「添加 / 编辑模型」同一套行结构：标题在左、控件在右，窗口变宽时控件列仍然对齐 */}
-      <div class="provider-form">
-        <section class="provider-form-section">
-          <div class="ds-settings-list">
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.accountName')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <input
-                  class="menu-input"
-                  type="text"
-                  aria-label={t('settings.accountName')}
-                  placeholder="openai / deepseek / gemini"
-                  value={id}
-                  onInput={(e) => setId((e.target as HTMLInputElement).value)}
-                />
-              </div>
+      {/* 卡片分区结构：基本信息与凭据在上，多端点列表独立占满整行宽度 */}
+      <div class="provider-form provider-form--account">
+        <section class="provider-form-section provider-account-card">
+          <div class="provider-account-identity-grid">
+            <div class="provider-stacked-field">
+              <label class="provider-field-label" for="account-form-id">{t('settings.accountName')}</label>
+              <input
+                id="account-form-id"
+                class="menu-input"
+                type="text"
+                aria-label={t('settings.accountName')}
+                placeholder={t('settings.accountNamePlaceholder')}
+                value={id}
+                onInput={(e) => setId((e.target as HTMLInputElement).value)}
+              />
             </div>
 
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.providerType')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <Select
-                  portal
-                  ariaLabel={t('settings.providerType')}
-                  value={type}
-                  options={PROVIDER_TYPE_OPTIONS}
-                  onChange={handleTypeChange}
-                />
-              </div>
+            <div class="provider-stacked-field">
+              <span class="provider-field-label">{t('settings.providerSelect')}</span>
+              <Select
+                portal
+                searchable
+                menuMaxHeight={240}
+                ariaLabel={t('settings.providerSelect')}
+                value={provider}
+                options={providerOptions}
+                onChange={handleProviderChange}
+                disabled={isEdit}
+              />
             </div>
+          </div>
 
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.baseUrl')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <input
-                  class="menu-input"
-                  type="text"
-                  aria-label={t('settings.baseUrl')}
-                  placeholder={
-                    normalizeProviderType(type) === 'gemini'
-                      ? 'https://generativelanguage.googleapis.com/v1beta'
-                      : 'https://api.openai.com/v1'
-                  }
-                  value={baseUrl}
-                  onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
-                  onBlur={normalizeCurrentGeminiUrl}
-                />
-              </div>
-            </div>
+          <div class="provider-stacked-field">
+            <label class="provider-field-label" for="account-form-key">{t('settings.apiKeyInput')}</label>
+            <input
+              id="account-form-key"
+              class="menu-input provider-form-mono-input"
+              type="password"
+              aria-label={t('settings.apiKeyInput')}
+              placeholder={isEdit ? t('settings.apiKeyKeep') : 'sk-…'}
+              value={apiKey}
+              onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
+            />
+          </div>
+        </section>
 
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.apiKeyInput')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <input
-                  class="menu-input"
-                  type="password"
-                  aria-label={t('settings.apiKeyInput')}
-                  placeholder={isEdit ? t('settings.apiKeyKeep') : 'sk-…'}
-                  value={apiKey}
-                  onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
-                />
-              </div>
+        <section class="provider-form-section provider-endpoints-card">
+          <div class="provider-endpoints-header">
+            <div class="provider-endpoints-title-group">
+              <span class="provider-field-label">{t('settings.endpoints')}</span>
+              <span class="provider-endpoints-count">{baseUrlRows.length}</span>
             </div>
+            <button
+              class="provider-endpoints-add-btn"
+              type="button"
+              onClick={() => appendBaseUrlRow(true)}
+            >
+              <PlusGlyph />
+              <span>{t('settings.addEndpoint')}</span>
+            </button>
+          </div>
+
+          <div class="provider-endpoints-list">
+            {baseUrlRows.map((row, index) => {
+              const normalizedProto = normalizeProviderType(row.protocol);
+              const urlPlaceholder = normalizedProto === 'gemini'
+                ? 'https://generativelanguage.googleapis.com/v1beta'
+                : normalizedProto === 'anthropic'
+                  ? 'https://api.anthropic.com'
+                  : 'https://api.openai.com/v1';
+              return (
+                <div class="provider-endpoint-edit-row" key={row.key}>
+                  <div class="provider-endpoint-url-wrap">
+                    <input
+                      ref={(node) => {
+                        if (node) baseUrlInputRefs.current.set(row.key, node);
+                        else baseUrlInputRefs.current.delete(row.key);
+                      }}
+                      class="menu-input provider-form-mono-input provider-endpoint-url-input"
+                      type="text"
+                      aria-label={`${t('settings.baseUrl')} ${index + 1}`}
+                      placeholder={urlPlaceholder}
+                      value={row.value}
+                      onInput={(e) => updateBaseUrlRow(index, (e.target as HTMLInputElement).value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return;
+                        e.preventDefault();
+                        if (index === baseUrlRows.length - 1 && row.value.trim()) {
+                          appendBaseUrlRow(true);
+                        } else {
+                          const next = baseUrlRows[index + 1];
+                          if (next) baseUrlInputRefs.current.get(next.key)?.focus();
+                        }
+                      }}
+                      onBlur={() => {
+                        if (!row.fullUrl && normalizeProviderType(row.protocol) === 'gemini') {
+                          updateBaseUrlRow(index, normalizeGeminiBaseUrl(row.value));
+                        }
+                      }}
+                    />
+                    <label
+                      class="provider-endpoint-full-url-check"
+                      title={t('settings.endpointFullUrlTip')}
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
+                      <span class="provider-form-budget-check">
+                        <input
+                          type="checkbox"
+                          class="provider-form-budget-checkbox"
+                          checked={row.fullUrl}
+                          aria-label={`${t('settings.endpointFullUrl')} ${index + 1}`}
+                          onChange={(e) => {
+                            const checked = (e.target as HTMLInputElement).checked;
+                            setBaseUrlRows((rows) => rows.map((entry, rowIndex) => (
+                              rowIndex === index ? { ...entry, fullUrl: checked } : entry
+                            )));
+                          }}
+                        />
+                        <span class="provider-form-budget-check-box" aria-hidden="true">
+                          {row.fullUrl && <CheckGlyph size={10} />}
+                        </span>
+                      </span>
+                      <span class="provider-endpoint-full-url-label">{t('settings.endpointFullUrl')}</span>
+                    </label>
+                  </div>
+                  <Select
+                    portal
+                    class="provider-endpoint-protocol-select"
+                    ariaLabel={`${t('settings.providerType')} ${index + 1}`}
+                    value={row.protocol}
+                    options={protocolOptions}
+                    onChange={(protocol) => {
+                      setBaseUrlRows((rows) => rows.map((entry, rowIndex) => (
+                        rowIndex === index
+                          ? {
+                              ...entry,
+                              protocol,
+                              value: !entry.fullUrl && normalizeProviderType(protocol) === 'gemini'
+                                ? normalizeGeminiBaseUrl(entry.value)
+                                : entry.value,
+                            }
+                          : entry
+                      )));
+                    }}
+                  />
+                  <button
+                    class="provider-endpoint-remove-btn"
+                    type="button"
+                    disabled={baseUrlRows.length <= 1}
+                    title={t('settings.delete')}
+                    aria-label={t('settings.delete')}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => removeBaseUrlRow(index)}
+                  >
+                    <TrashGlyph />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </section>
 
@@ -547,6 +856,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [config, setConfig] = useState<ConfigInfo | null>(() => peekConfigCache());
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
+  const [catalog, setCatalog] = useState<ProviderCatalog>({ providers: [], protocols: [] });
 
   // 折叠状态（按 accountId 控制，默认全部展开；持久化至 localStorage 跨打开记忆）
   const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>(
@@ -562,6 +872,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [editAccountTarget, setEditAccountTarget] = useState<AccountInfo | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [deleteAccountTarget, setDeleteAccountTarget] = useState<string | null>(null);
+  const [cloningAccountId, setCloningAccountId] = useState<string | null>(null);
+  const [cloningModelName, setCloningModelName] = useState<string | null>(null);
   const [visionRole, setVisionRole] = useState<string>('');
   const [evaluatorRole, setEvaluatorRole] = useState<string>('');
   const [roleSaving, setRoleSaving] = useState(false);
@@ -607,6 +919,9 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   useEffect(() => {
     void reload();
     loadAuxiliaryRoles();
+    getProviderCatalog()
+      .then((next) => setCatalog(next))
+      .catch((e: unknown) => setLoadError(e instanceof Error ? e.message : String(e)));
   }, []);
 
   // Another instance may change the model catalog / default selection. The
@@ -668,6 +983,42 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     setCollapsedAccounts((prev) => ({ ...prev, [accId]: !prev[accId] }));
   };
 
+  // 1:1 复制提供商（服务端克隆凭据、端点与模型，并自动生成 `-2` 等后缀）。
+  const duplicateAccount = async (accountId: string) => {
+    if (cloningAccountId) return;
+    setCloningAccountId(accountId);
+    setLoadError(null);
+    try {
+      const cloned = await cloneAccount(accountId);
+      setCollapsedAccounts((prev) => {
+        if (!prev[cloned.id]) return prev;
+        const next = { ...prev };
+        delete next[cloned.id];
+        return next;
+      });
+      await reload(true);
+    } catch (e: unknown) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCloningAccountId(null);
+    }
+  };
+
+  // 1:1 复制模型（服务端克隆全量字段并自动生成 `-2` 等配置键后缀）。
+  const duplicateModel = async (name: string) => {
+    if (cloningModelName) return;
+    setCloningModelName(name);
+    setLoadError(null);
+    try {
+      await cloneProvider(name);
+      await reload(true);
+    } catch (e: unknown) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCloningModelName(null);
+    }
+  };
+
   useEffect(() => {
     patchSettingsUiState({ models: { collapsedAccounts } });
   }, [collapsedAccounts]);
@@ -687,12 +1038,21 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       {
         account: AccountInfo;
         models: ProviderInfo[];
+        endpoints: EndpointInfo[];
       }
     >();
 
+    const endpoints: EndpointInfo[] = Array.isArray(config.endpoints)
+      ? config.endpoints
+      : (Object.values(config.endpoints ?? {}) as EndpointInfo[]);
+
     // 先填入所有已知账号
     for (const acc of accounts) {
-      groupMap.set(acc.id, { account: acc, models: [] });
+      groupMap.set(acc.id, {
+        account: acc,
+        models: [],
+        endpoints: endpoints.filter((endpoint) => endpoint.account === acc.id),
+      });
     }
 
     // 归入模型
@@ -708,15 +1068,17 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
             skip_tls_verify: p.skip_tls_verify,
             last_used_at: p.last_used_at,
             created_at: p.created_at,
+            use_count: p.use_count,
           },
           models: [],
+          endpoints: [],
         });
       }
       groupMap.get(accId)!.models.push(p);
     }
 
-    // 稳定排序：只按名称。管理面板里“设为默认 / 最近使用”不能改变分组先后，否则每次激活都会整组跳位。
-    return sortProviderGroupsByAccountId(Array.from(groupMap.values()));
+    // 统一排序：选中模型的提供商置顶 → 刚好新增（含无模型提供商）→ 使用频次倒序 → 最近活跃倒序 → 最近添加倒序 → 名称序。
+    return sortProviderGroups(Array.from(groupMap.values()), (m) => m.name, config.default_provider);
   }, [config]);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -739,7 +1101,13 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
         const accMatch =
           group.account.id.toLowerCase().includes(q) ||
           group.account.type.toLowerCase().includes(q) ||
-          (group.account.base_url && group.account.base_url.toLowerCase().includes(q));
+          (group.account.provider && group.account.provider.toLowerCase().includes(q)) ||
+          (group.account.base_url && group.account.base_url.toLowerCase().includes(q)) ||
+          group.endpoints.some((endpoint) =>
+            endpoint.id.toLowerCase().includes(q) ||
+            endpoint.protocol.toLowerCase().includes(q) ||
+            endpoint.base_url.toLowerCase().includes(q)
+          );
         const matchingModels = group.models.filter(
           (m) =>
             providerDisplayName(m).toLowerCase().includes(q) ||
@@ -795,50 +1163,52 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                   <div class="model-config-overview-title">
                     <span>{t('settings.tabModels')}</span>
                   </div>
+                  <div class="model-config-overview-meta">
+                    <span
+                      class="model-config-meta-default"
+                      title={config.default_provider || t('settings.activeDefaultModel')}
+                    >
+                      <CheckGlyph size={11} />
+                      <span>{defaultModelDisplay}</span>
+                    </span>
+                    <span class="model-config-meta-sep" aria-hidden="true">·</span>
+                    <span class="model-config-meta-item">{t('settings.statsProviders', { n: accountGroups.length })}</span>
+                    <span class="model-config-meta-sep" aria-hidden="true">·</span>
+                    <span class="model-config-meta-item">{t('settings.statsModels', { n: config.providers?.length ?? 0 })}</span>
+                    {config.path && (
+                      <>
+                        <span class="model-config-meta-sep" aria-hidden="true">·</span>
+                        <span class="model-config-meta-path" title={config.path}>{config.path}</span>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 <div class="model-config-overview-actions">
                   <button
-                    class="btn btn-primary model-config-action-btn"
+                    class="model-config-action-btn is-primary"
                     type="button"
+                    title={t('settings.addModel')}
+                    aria-label={t('settings.addModel')}
                     onClick={() => {
                       setAddModelDefaultAccount(undefined);
                       setShowAddModel(true);
                     }}
                   >
                     <PlusGlyph />
-                    <span>{t('settings.addModel')}</span>
+                    <span>{t('settings.model')}</span>
                   </button>
                   <button
-                    class="btn model-config-action-btn"
+                    class="model-config-action-btn is-secondary"
                     type="button"
+                    title={t('settings.addAccount')}
+                    aria-label={t('settings.addAccount')}
                     onClick={() => setShowAddAccount(true)}
                   >
                     <PlusGlyph />
-                    <span>{t('settings.addAccount')}</span>
+                    <span>{t('settings.provider')}</span>
                   </button>
                 </div>
-              </div>
-
-              <div class="model-config-overview-stats">
-                <div
-                  class="model-config-stat-chip default-provider"
-                  title={config.default_provider || t('settings.activeDefaultModel')}
-                >
-                  <StarGlyph filled />
-                  <strong>{defaultModelDisplay}</strong>
-                </div>
-                <div class="model-config-stat-chip">
-                  <span>{t('settings.statsProviders', { n: accountGroups.length })}</span>
-                </div>
-                <div class="model-config-stat-chip">
-                  <span>{t('settings.statsModels', { n: config.providers?.length ?? 0 })}</span>
-                </div>
-                {config.path && (
-                  <div class="model-config-stat-chip config-path" title={config.path}>
-                    <span>{config.path}</span>
-                  </div>
-                )}
               </div>
             </div>
 
@@ -901,9 +1271,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                 </div>
               )}
 
-              {filteredAccountGroups.map(({ account, models }) => {
+              {filteredAccountGroups.map(({ account, models, endpoints: groupEndpoints }) => {
                 const isCollapsed = Boolean(collapsedAccounts[account.id]);
-                const tag = protocolTag(account.type);
+                const protocols = collectAccountProtocols(account, groupEndpoints);
+                const endpointSummary = groupEndpoints.length > 0
+                  ? groupEndpoints.map((ep) => `${formatProtocolShortLabel(ep.protocol)} · ${ep.base_url}`).join('\n')
+                  : account.base_url || account.id;
                 const hasDefault = models.some((m) => m.is_default);
                 return (
                   <div key={account.id} class="provider-group">
@@ -913,15 +1286,30 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                     >
                       <div class="provider-group-info">
                         <span class={`provider-group-toggle ${!isCollapsed ? 'open' : ''}`}>
-                          ▶
+                          <ChevronRightGlyph />
                         </span>
-                        <span class="provider-group-title" title={account.base_url || account.id}>
+                        <span class="provider-group-title" title={endpointSummary}>
                           {account.id}
                         </span>
-                        {tag && (
-                          <span class={`provider-group-badge proto-${tag.tone}`} title={account.type}>
-                            {tag.label}
-                          </span>
+                        {protocols.length > 0 && (
+                          <div class="provider-group-protocols">
+                            {protocols.map((proto) => {
+                              const tag = protocolTag(proto);
+                              if (!tag) return null;
+                              const protoUrls = groupEndpoints
+                                .filter((ep) => normalizeProviderType(ep.protocol) === proto)
+                                .map((ep) => ep.base_url)
+                                .join('\n');
+                              return (
+                                <span
+                                  key={proto}
+                                  class={`provider-proto-dot provider-group-proto-dot proto-${tag.tone}`}
+                                  title={`${formatProtocolShortLabel(proto)}${protoUrls ? `\n${protoUrls}` : ''}`}
+                                  aria-label={formatProtocolShortLabel(proto)}
+                                />
+                              );
+                            })}
+                          </div>
                         )}
                         <span
                           class="provider-group-count"
@@ -931,9 +1319,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                           {models.length}
                         </span>
                         {hasDefault && (
-                          <span class="provider-group-default-tag" title={t('settings.activeDefaultModel')}>
-                            <StarGlyph filled />
-                            <span>{t('settings.default')}</span>
+                          <span
+                            class="provider-group-default-check"
+                            title={t('settings.activeDefaultModel')}
+                            aria-label={t('settings.default')}
+                          >
+                            <CheckGlyph size={11} />
                           </span>
                         )}
                       </div>
@@ -951,6 +1342,16 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                             aria-label={t('settings.addModel')}
                           >
                             <PlusGlyph />
+                          </button>
+                          <button
+                            class="provider-group-icon-btn"
+                            type="button"
+                            disabled={cloningAccountId === account.id}
+                            onClick={() => void duplicateAccount(account.id)}
+                            title={t('settings.duplicateAccount')}
+                            aria-label={t('settings.duplicateAccount')}
+                          >
+                            <CopyGlyph />
                           </button>
                           <button
                             class="provider-group-icon-btn"
@@ -981,14 +1382,20 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                             <span>{t('settings.noModels')}</span>
                           </div>
                         ) : (
-                          sortModelsByLabel(models, (m) => m.name, providerDisplayName)
+                          (() => {
+                            const duplicateBadges = computeDuplicateModelBadges(models);
+                            return sortModelsForDisplay(models, (m) => m.name, providerDisplayName, config.default_provider)
                             .map((p) => {
                               const modelTitle = providerDisplayName(p);
+                              const modelProto = resolveModelProtocol(p, groupEndpoints);
+                              const dupNumber = duplicateBadges.get(p.name);
+                              const protoTag = protocolTag(modelProto);
+                              const modelProtoTag = protocols.length > 1 ? protoTag : null;
                               return (
                               <div
                                 key={p.name}
                                 class={'model-row' + (p.is_default ? ' default' : ' is-selectable')}
-                                title={p.is_default ? undefined : t('settings.setAsDefault')}
+                                title={p.is_default ? (p.base_url || undefined) : t('settings.setAsDefault')}
                                 onClick={(e) => {
                                   if (p.is_default) return;
                                   if ((e.target as HTMLElement).closest('button')) return;
@@ -999,9 +1406,53 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                               >
                                 <div class="model-row-info">
                                   <span class="model-row-name">{modelTitle}</span>
+                                  {p.reasoning_model && p.reasoning_effort && (() => {
+                                    const effortKey = `effort.${p.reasoning_effort.toLowerCase()}` as MsgKey;
+                                    const translated = t(effortKey);
+                                    const displayEffort = translated && translated !== effortKey ? translated : p.reasoning_effort;
+                                    return (
+                                      <span class="model-row-effort-inline" title={`${t('settings.reasoningEffort')}: ${displayEffort}`}>
+                                        <span class="model-row-effort-dot" aria-hidden="true">·</span>
+                                        <span class="model-row-effort-val">{displayEffort}</span>
+                                      </span>
+                                    );
+                                  })()}
+                                  {p.context_window && (
+                                    <span
+                                      class="model-row-ctx-tag"
+                                      title={`${t('settings.contextWindow')}: ${p.context_window.toLocaleString()}`}
+                                    >
+                                      {fmtContextWindow(p.context_window)}
+                                    </span>
+                                  )}
+                                  {p.reasoning_model && !p.reasoning_effort && (
+                                    <span class="model-row-cap-icon model-row-info-icon" title={t('settings.reasoningModel')}>
+                                      <ReasoningCapabilityIcon size={13} />
+                                    </span>
+                                  )}
+                                  {p.reasoning_model && p.reasoning_history === 'include' && (
+                                    <span class="model-row-cap-icon model-row-info-icon" title={t('settings.historyInclude')}>
+                                      <ReasoningHistoryCapabilityIcon size={13} />
+                                    </span>
+                                  )}
+                                  {dupNumber !== undefined && protoTag ? (
+                                    <span
+                                      class={`provider-model-proto-num proto-${protoTag.tone}`}
+                                      title={`${formatProtocolShortLabel(modelProto)} · ${p.name}${p.base_url ? `\n${p.base_url}` : ''}`}
+                                      aria-label={`${formatProtocolShortLabel(modelProto)} #${dupNumber}`}
+                                    >
+                                      {dupNumber}
+                                    </span>
+                                  ) : modelProtoTag ? (
+                                    <span
+                                      class={`provider-proto-dot provider-model-proto-dot proto-${modelProtoTag.tone}`}
+                                      title={`${formatProtocolShortLabel(modelProto)}${p.base_url ? ` · ${p.base_url}` : ''}`}
+                                      aria-label={formatProtocolShortLabel(modelProto)}
+                                    />
+                                  ) : null}
                                   {p.is_default && (
-                                    <span class="model-row-default-star" title={t('settings.default')}>
-                                      <StarGlyph filled />
+                                    <span class="model-row-default-check" title={t('settings.default')} aria-label={t('settings.default')}>
+                                      <CheckGlyph size={13} />
                                     </span>
                                   )}
                                   {p.model && p.model !== modelTitle && (
@@ -1009,47 +1460,43 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                   )}
                                 </div>
                                 <div class="model-row-side">
-                                  {(p.context_window || p.supports_vision || p.reasoning_model || p.reasoning_history) && (
-                                    <div class="model-row-meta">
-                                      {p.context_window && (
-                                        <span class="model-row-meta-item" title={t('settings.contextWindow')}>
-                                          <ContextGlyph />
-                                          <span class="pv">{fmtContextWindow(p.context_window)}</span>
-                                        </span>
-                                      )}
-                                      {p.supports_vision && (
-                                        <span class="model-row-meta-item" title={t('settings.supportsVision')}>
-                                          <ImageGlyph />
-                                        </span>
-                                      )}
-                                      {p.reasoning_model && (
-                                        <span class="model-row-meta-item" title={t('settings.reasoningModel')}>
-                                          <ReasoningGlyph />
-                                          {p.reasoning_effort && (
-                                            <span class="pv mono">{p.reasoning_effort}</span>
-                                          )}
-                                        </span>
-                                      )}
-                                      {p.reasoning_history && (
-                                        <span class="model-row-meta-item" title={t('settings.reasoningHistory')}>
-                                          <HistoryGlyph />
-                                          <span class="pv mono">{p.reasoning_history}</span>
-                                        </span>
-                                      )}
-                                    </div>
-                                  )}
-                                  <div class="model-row-actions" onClick={(e) => e.stopPropagation()}>
-                                    {!p.is_default && (
-                                      <button
-                                        class="model-row-icon-btn btn-accent"
-                                        type="button"
-                                        onClick={() => void activateModel(p.name)}
-                                        title={t('settings.setAsDefault')}
-                                        aria-label={t('settings.setAsDefault')}
-                                      >
-                                        <StarGlyph />
-                                      </button>
+                                  <div class="model-row-caps">
+                                    <span class="model-row-cap-icon" title={t('sidebar.chats')}>
+                                      <TextCapabilityIcon size={13} />
+                                    </span>
+                                    {p.supports_vision && (
+                                      <span class="model-row-cap-icon" title={t('settings.supportsVision')}>
+                                        <ImageCapabilityIcon size={13} />
+                                      </span>
                                     )}
+                                    {p.supports_video && (
+                                      <span class="model-row-cap-icon" title={t('settings.supportsVideo')}>
+                                        <VideoCapabilityIcon size={13} />
+                                      </span>
+                                    )}
+                                    {p.supports_audio && (
+                                      <span class="model-row-cap-icon" title={t('settings.supportsAudio')}>
+                                        <AudioCapabilityIcon size={13} />
+                                      </span>
+                                    )}
+                                    {p.supports_rich_media && (
+                                      <span class="model-row-cap-icon" title={t('settings.supportsRichMedia')}>
+                                        <RichMediaCapabilityIcon size={13} />
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span class="model-row-side-divider" aria-hidden="true" />
+                                  <div class="model-row-actions" onClick={(e) => e.stopPropagation()}>
+                                    <button
+                                      class="model-row-icon-btn"
+                                      type="button"
+                                      disabled={cloningModelName === p.name}
+                                      onClick={() => void duplicateModel(p.name)}
+                                      title={t('settings.duplicateModel')}
+                                      aria-label={t('settings.duplicateModel')}
+                                    >
+                                      <CopyGlyph />
+                                    </button>
                                     <button
                                       class="model-row-icon-btn"
                                       type="button"
@@ -1072,7 +1519,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                 </div>
                               </div>
                             );
-                            })
+                            });
+                          })()
                         )}
                       </div>
                     )}
@@ -1147,6 +1595,14 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         defaultAccount={addModelDefaultAccount}
         accounts={config?.accounts ?? []}
+        endpoints={config?.endpoints ?? []}
+        catalog={catalog}
+        onConfigUpdated={async (savedAccountId) => {
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          await reload(true);
+        }}
         onClose={() => {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
@@ -1166,6 +1622,14 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         editing={editModelTarget}
         accounts={config?.accounts ?? []}
+        endpoints={config?.endpoints ?? []}
+        catalog={catalog}
+        onConfigUpdated={async (savedAccountId) => {
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          await reload(true);
+        }}
         onClose={() => setEditModelTarget(null)}
         onSaved={(savedAccountId) => {
           setEditModelTarget(null);
@@ -1179,6 +1643,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
 
     {showAddAccount && (
       <AccountFormDialog
+        catalog={catalog}
+        endpoints={config?.endpoints ?? []}
         onClose={() => setShowAddAccount(false)}
         onSaved={(savedAccountId) => {
           setShowAddAccount(false);
@@ -1193,6 +1659,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {editAccountTarget && (
       <AccountFormDialog
         editing={editAccountTarget}
+        catalog={catalog}
+        endpoints={config?.endpoints ?? []}
         onClose={() => setEditAccountTarget(null)}
         onSaved={(savedAccountId) => {
           setEditAccountTarget(null);
@@ -1250,8 +1718,8 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
 
 /**
  * 「添加 / 编辑模型」弹窗。
- * 协议 / Base URL / API Key 只在提供商账号阶段配置；这里只选账号，并填写
- * 模型别名、模型 ID（可从上游刷新）、上下文与思考类设置。
+ * 账号与协议/Base URL 端点在提供商阶段配置；这里选择模型 ID 与端点，
+ * 并设置上下文、输出和能力参数。
  */
 function cleanReasoningLevels(raw: string[] | null | undefined): string[] | null {
   if (!Array.isArray(raw) || raw.length === 0) return null;
@@ -1272,112 +1740,262 @@ function ProviderFormDialog({
   editing,
   defaultAccount,
   accounts = [],
+  endpoints = [],
+  catalog = { providers: [], protocols: [] },
+  onConfigUpdated,
   onClose,
   onSaved,
 }: {
   editing?: ProviderInfo;
   defaultAccount?: string;
   accounts?: AccountInfo[];
+  endpoints?: EndpointInfo[];
+  catalog?: ProviderCatalog;
+  onConfigUpdated?: (savedAccountId?: string) => Promise<void> | void;
   onClose: () => void;
   onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
   const formId = useId();
-  const aliasInputId = `${formId}-alias`;
   const modelInputId = `${formId}-model`;
 
-  const initialAccount =
-    editing?.account ||
-    defaultAccount ||
-    (accounts.length > 0 ? accounts[0]!.id : '');
-  const [account, setAccount] = useState<string>(initialAccount);
-  const selectedAccount = accounts.find((a) => a.id === account);
+  const initialAccount = editing?.account || defaultAccount || accounts[0]?.id || '';
+  const [account, setAccount] = useState(initialAccount);
+  const [editingAccount, setEditingAccount] = useState<AccountInfo | null>(null);
+  const selectedAccount = accounts.find((entry) => entry.id === account);
 
-  const [name] = useState(editing?.name ?? '');
-  const [nameInput, setNameInput] = useState(editing ? providerDisplayName(editing) : '');
-  const [model, setModel] = useState(editing?.model ?? '');
-  const [contextWindow, setContextWindow] = useState<number | ''>(
-    editing?.context_window ?? 262144,
-  );
-  const [maxTokens, setMaxTokens] = useState<number | ''>(
-    editing?.max_tokens ?? 65536,
-  );
-  const [supportsVision, setSupportsVision] = useState(Boolean(editing?.supports_vision));
-  const [reasoningModel, setReasoningModel] = useState(Boolean(editing?.reasoning_model));
-  const [reasoningEffort, setReasoningEffort] = useState(editing?.reasoning_effort ?? '');
-  const [useFullReasoningLevels, setUseFullReasoningLevels] = useState(false);
-  const [budgetEnabled, setBudgetEnabled] = useState(
-    Boolean(editing?.thinking_budget && editing.thinking_budget > 0),
-  );
-  const [thinkingBudget, setThinkingBudget] = useState<number | ''>(
-    editing?.thinking_budget ?? '',
-  );
-  const [budgetEditing, setBudgetEditing] = useState(false);
-  const [budgetDraft, setBudgetDraft] = useState(() =>
-    editing?.thinking_budget ? String(editing.thinking_budget) : '',
-  );
-  const budgetInputRef = useRef<HTMLInputElement | null>(null);
-  const budgetEditPrevRef = useRef<{ enabled: boolean; value: number | '' }>({
-    enabled: false,
-    value: '',
+  interface ModelTag {
+    key: string;
+    model: string;
+    endpoint: string;
+    /** Existing selection id; new tags are named account/model on save. */
+    selectionName?: string;
+  }
+
+  interface ModelDraft {
+    contextWindow: number | '';
+    maxTokens: number | '';
+    supportsVision: boolean;
+    supportsVideo: boolean;
+    supportsAudio: boolean;
+    supportsRichMedia: boolean;
+    reasoningModel: boolean;
+    reasoningEffort: string;
+    useFullReasoningLevels: boolean;
+    budgetEnabled: boolean;
+    thinkingBudget: number | '';
+    reasoningHistory: string;
+    setDefault: boolean;
+    configuredReasoningLevels: string[] | null;
+    touched: {
+      contextWindow: boolean;
+      maxTokens: boolean;
+      supportsVision: boolean;
+      supportsVideo: boolean;
+      supportsAudio: boolean;
+      supportsRichMedia: boolean;
+      reasoningModel: boolean;
+      reasoningHistory: boolean;
+    };
+  }
+
+  const makeDraft = (source?: ProviderInfo, candidate?: MergedUpstreamModel): ModelDraft => ({
+    contextWindow: source
+      ? (source.context_window_override ?? source.context_window ?? DEFAULT_CONTEXT_WINDOW)
+      : (candidate?.context_window && candidate.context_window > 0
+          ? candidate.context_window
+          : DEFAULT_CONTEXT_WINDOW),
+    maxTokens: source
+      ? (source.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS)
+      : (candidate?.max_output_tokens && candidate.max_output_tokens > 0
+          ? candidate.max_output_tokens
+          : DEFAULT_MAX_OUTPUT_TOKENS),
+    supportsVision: source
+      ? Boolean(source.supports_vision)
+      : Boolean(candidate?.input_modalities?.some((m) => m.toLowerCase() === 'image')),
+    supportsVideo: source
+      ? Boolean(source.supports_video)
+      : Boolean(candidate?.input_modalities?.some((m) => m.toLowerCase() === 'video')),
+    supportsAudio: source
+      ? Boolean(source.supports_audio)
+      : Boolean(candidate?.input_modalities?.some((m) => m.toLowerCase() === 'audio')),
+    supportsRichMedia: source
+      ? Boolean(source.supports_rich_media)
+      : Boolean(candidate?.input_modalities?.some((m) => ['pdf', 'document', 'file'].includes(m.toLowerCase()))),
+    reasoningModel: source ? Boolean(source.reasoning_model) : Boolean(candidate?.reasoning_model),
+    reasoningEffort: source?.reasoning_effort ?? '',
+    useFullReasoningLevels: false,
+    budgetEnabled: Boolean(source?.thinking_budget && source.thinking_budget > 0),
+    thinkingBudget: source?.thinking_budget ?? '',
+    reasoningHistory: defaultReasoningHistory(
+      Boolean(source ? source.reasoning_model : candidate?.reasoning_model),
+      source?.reasoning_history,
+    ),
+    setDefault: source?.is_default ?? false,
+    configuredReasoningLevels: cleanReasoningLevels(source?.reasoning_levels ?? candidate?.reasoning_levels),
+    touched: {
+      contextWindow: false,
+      maxTokens: false,
+      supportsVision: false,
+      supportsVideo: false,
+      supportsAudio: false,
+      supportsRichMedia: false,
+      reasoningModel: false,
+      reasoningHistory: false,
+    },
   });
-  const budgetCancelRef = useRef(false);
-  const [reasoningHistory, setReasoningHistory] = useState(
-    editing?.reasoning_history ?? 'exclude',
-  );
-  const [setDefault, setSetDefault] = useState(editing?.is_default ?? false);
+
+  const initialTagKey = 'model-tag-0';
+  const [tags, setTags] = useState<ModelTag[]>(() => editing ? [{
+    key: initialTagKey,
+    model: editing.model,
+    endpoint: editing.endpoint ?? '',
+    selectionName: editing.name,
+  }] : []);
+  const [activeTagKey, setActiveTagKey] = useState(initialTagKey);
+  const activeTagKeyRef = useRef(initialTagKey);
+  const tagSeq = useRef(1);
+  const [drafts, setDrafts] = useState<Record<string, ModelDraft>>(() => {
+    const initial: Record<string, ModelDraft> = {};
+    if (editing) initial[initialTagKey] = makeDraft(editing);
+    return initial;
+  });
+  const emptyDraft = useMemo(() => makeDraft(), []);
+  const activeTag = tags.find((tag) => tag.key === activeTagKey) ?? tags[0];
+  const draft = drafts[activeTag?.key ?? ''] ?? emptyDraft;
+
+  const [model, setModel] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ctrlSaveActionRef = useRef<() => void>(() => {});
-
-  const [candidates, setCandidates] = useState<UpstreamModel[]>([]);
+  const [candidates, setCandidates] = useState<MergedUpstreamModel[]>([]);
   const [fetching, setFetching] = useState(false);
   const [fetchStatus, setFetchStatus] = useState<string | null>(null);
+  const [fetchTone, setFetchTone] = useState<'info' | 'ok' | 'error'>('info');
   const [capabilities, setCapabilities] = useState<ModelCapabilities | null>(null);
   const capabilityMemoRef = useRef(new Map<string, ModelCapabilities>());
   const capabilityRequestRef = useRef(0);
-  const touchedRef = useRef({
-    contextWindow: false,
-    maxTokens: false,
-    supportsVision: false,
-    reasoningModel: false,
-    reasoningHistory: false,
-  });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelMenuPos, setModelMenuPos] = useState<{ top: number; left: number; width: number; maxHeight: number } | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelInputRef = useRef<HTMLInputElement | null>(null);
+  const modelRefreshRef = useRef<HTMLButtonElement | null>(null);
+  const [highlight, setHighlight] = useState(0);
+  const [highlightActive, setHighlightActive] = useState(false);
+  const modelWrapRef = useRef<HTMLDivElement | null>(null);
+  const budgetInputRef = useRef<HTMLInputElement | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [probeResults, setProbeResults] = useState<Record<string, {
+    ok: boolean;
+    latencyMs: number;
+    error?: string;
+  }>>({});
+
+  const updateDraft = (patch: Partial<ModelDraft>) => {
+    if (!activeTag) return;
+    const key = activeTag.key;
+    setDrafts((previous) => ({
+      ...previous,
+      [key]: { ...(previous[key] ?? emptyDraft), ...patch },
+    }));
+  };
+  const markTouched = (key: keyof ModelDraft['touched']) => {
+    updateDraft({ touched: { ...draft.touched, [key]: true } });
+  };
+  const setContextWindow = (value: number | '') => updateDraft({ contextWindow: value });
+  const setMaxTokens = (value: number | '') => updateDraft({ maxTokens: value });
+  const setSupportsVision = (value: boolean) => updateDraft({ supportsVision: value });
+  const setSupportsVideo = (value: boolean) => updateDraft({ supportsVideo: value });
+  const setSupportsAudio = (value: boolean) => updateDraft({ supportsAudio: value });
+  const setSupportsRichMedia = (value: boolean) => updateDraft({ supportsRichMedia: value });
+  const setReasoningModel = (value: boolean) => updateDraft({
+    reasoningModel: value,
+    ...(draft.touched.reasoningHistory ? {} : { reasoningHistory: value ? 'include' : 'exclude' }),
+  });
+  const setReasoningEffort = (value: string) => updateDraft({ reasoningEffort: value });
+  const setUseFullReasoningLevels = (value: boolean) => updateDraft({ useFullReasoningLevels: value });
+  const setBudgetEnabled = (value: boolean) => updateDraft({ budgetEnabled: value });
+  const setThinkingBudget = (value: number | '') => updateDraft({ thinkingBudget: value });
+  const setReasoningHistory = (value: string) => updateDraft({ reasoningHistory: value });
+  const setSetDefault = (value: boolean) => updateDraft({ setDefault: value });
+
+  const accountOptions = useMemo<SelectOption<string>[]>(() => accounts.map((entry) => {
+    const protos = collectAccountProtocols(entry, endpoints);
+    return {
+      value: entry.id,
+      selectedLabel: entry.id,
+      title: entry.id,
+      label: (
+        <span class="provider-account-option">
+          <span class="provider-account-option-name">{entry.id}</span>
+          {protos.length > 0 && (
+            <span class="provider-account-option-dots" aria-hidden="true">
+              {protos.map((proto) => (
+                <ProtocolDot key={proto} protocol={proto} />
+              ))}
+            </span>
+          )}
+        </span>
+      ),
+    };
+  }), [accounts, endpoints]);
+
+  const accountEndpoints = useMemo(
+    () => endpoints.filter((endpoint) => endpoint.account === account),
+    [endpoints, account],
+  );
+  const fallbackEndpoint = useMemo<EndpointInfo | undefined>(() => {
+    if (!selectedAccount?.base_url?.trim()) return undefined;
+    return {
+      id: '',
+      account: selectedAccount.id,
+      protocol: selectedAccount.protocol ?? selectedAccount.type,
+      base_url: selectedAccount.base_url,
+    };
+  }, [selectedAccount]);
+  const refreshTargets = accountEndpoints.length > 0 ? accountEndpoints : fallbackEndpoint ? [fallbackEndpoint] : [];
+  const endpointChoices = useMemo(
+    () => buildProviderEndpointChoices(selectedAccount, endpoints, editing?.base_url),
+    [selectedAccount, endpoints, editing?.base_url],
+  );
+  const endpointValue = useMemo(
+    () => resolveProviderEndpointValue(endpointChoices, activeTag?.endpoint ?? ''),
+    [endpointChoices, activeTag?.endpoint],
+  );
+  const endpointProtocol = endpointChoices.find((entry) => entry.value === endpointValue)?.protocol
+    ?? selectedAccount?.protocol
+    ?? selectedAccount?.type
+    ?? '';
+  const unifiedEndpointOptions = useMemo<SelectOption<string>[]>(() => endpointChoices.map((choice) => ({
+    value: choice.value,
+    title: `${formatProtocolShortLabel(choice.protocol)} · ${choice.label}`,
+    selectedLabel: <EndpointOptionLabel protocol={choice.protocol} baseUrl={choice.label} align />,
+    label: <EndpointOptionLabel protocol={choice.protocol} baseUrl={choice.label} align />,
+  })), [endpointChoices]);
 
   useEffect(() => {
-    if (!budgetEditing) return;
-    const input = budgetInputRef.current;
-    if (!input) return;
-    input.focus();
-    input.select();
-  }, [budgetEditing]);
+    if (!activeTag || activeTag.endpoint === endpointValue) return;
+    setTags((previous) => previous.map((tag) => (
+      tag.key === activeTag.key ? { ...tag, endpoint: endpointValue } : tag
+    )));
+  }, [activeTag, endpointValue]);
 
-  // 推荐档位到达后即时替换下拉选项（按全局档位权重排序，不写入配置，保存时才落库）；
-  // 默认展示云端推荐档位，也可在卡片内切换为软件内置全量档位；无推荐时回退已配置档位或全量档位。
   const recommendedReasoningLevels = useMemo(
     () => cleanReasoningLevels(capabilities?.reasoning_levels),
     [capabilities?.reasoning_levels],
   );
-  const configuredReasoningLevels = useMemo(
-    () => (isEdit && model.trim() === editing?.model.trim()
-      ? cleanReasoningLevels(editing?.reasoning_levels)
-      : null),
-    [isEdit, editing?.model, editing?.reasoning_levels, model],
-  );
+  const configuredReasoningLevels = draft.configuredReasoningLevels;
   useEffect(() => {
     setUseFullReasoningLevels(false);
-  }, [capabilities?.reasoning_levels, model]);
+  }, [capabilities?.reasoning_levels, activeTag?.key]);
   const effectiveReasoningLevels = useMemo(() => {
-    if (useFullReasoningLevels) return STANDARD_REASONING_LEVELS;
+    if (draft.useFullReasoningLevels) return STANDARD_REASONING_LEVELS;
     return recommendedReasoningLevels ?? configuredReasoningLevels ?? STANDARD_REASONING_LEVELS;
-  }, [recommendedReasoningLevels, configuredReasoningLevels, useFullReasoningLevels]);
+  }, [recommendedReasoningLevels, configuredReasoningLevels, draft.useFullReasoningLevels]);
 
   const reasoningEffortOptions = useMemo<SelectOption<string>[]>(() => {
-    const options: SelectOption<string>[] = [
-      { value: '', label: t('settings.effortDefault') },
-    ];
+    const options: SelectOption<string>[] = [{ value: '', label: t('settings.effortDefault') }];
     for (const level of effectiveReasoningLevels) {
       const key = `effort.${level}` as MsgKey;
       let label = level;
@@ -1393,45 +2011,28 @@ function ProviderFormDialog({
   }, [effectiveReasoningLevels, t]);
 
   useEffect(() => {
-    if (!reasoningEffort) return;
-    if (!effectiveReasoningLevels.includes(reasoningEffort.toLowerCase())) {
+    if (!draft.reasoningEffort) return;
+    if (!effectiveReasoningLevels.includes(draft.reasoningEffort.toLowerCase())) {
       setReasoningEffort('');
     }
-  }, [effectiveReasoningLevels, reasoningEffort]);
-
-  // 探活：用当前账号 key/url 按协议发一次极小「Hi」，展示 OK+延迟 / Failed。
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<{
-    ok: boolean;
-    latencyMs: number;
-    error?: string;
-  } | null>(null);
-  const [highlight, setHighlight] = useState(0);
-  const modelWrapRef = useRef<HTMLDivElement | null>(null);
-
-  const accountOptions = useMemo(
-    () =>
-      accounts.map((a) => ({
-        value: a.id,
-        label: a.base_url ? `${a.id} · ${a.type}` : `${a.id} (${a.type})`,
-      })),
-    [accounts],
-  );
+  }, [effectiveReasoningLevels, draft.reasoningEffort]);
 
   const filtered = useMemo(() => {
-    const q = model.trim().toLowerCase();
-    if (!q) return candidates;
-    return candidates.filter((entry) => entry.id.toLowerCase().includes(q));
+    const query = model.trim().toLowerCase();
+    if (!query) return candidates;
+    return candidates.filter((entry) => entry.id.toLowerCase().includes(query));
   }, [candidates, model]);
 
   useEffect(() => {
     setHighlight(0);
+    setHighlightActive(false);
   }, [model, candidates]);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (!modelWrapRef.current?.contains(target) && !modelMenuRef.current?.contains(target)) {
         setModelMenuOpen(false);
       }
     };
@@ -1439,343 +2040,518 @@ function ProviderFormDialog({
     return () => document.removeEventListener('mousedown', onDown);
   }, [modelMenuOpen]);
 
-  const applyCapabilities = (next: ModelCapabilities, force = false) => {
-    if (force || !touchedRef.current.contextWindow) {
-      if (next.context_window !== null) setContextWindow(next.context_window);
+  useLayoutEffect(() => {
+    if (!modelMenuOpen) {
+      setModelMenuPos(null);
+      return;
     }
-    if (force || !touchedRef.current.maxTokens) {
-      if (next.max_output_tokens !== null) setMaxTokens(next.max_output_tokens);
-    }
-    if (force || !touchedRef.current.supportsVision) {
-      if (next.supports_vision !== null) setSupportsVision(next.supports_vision);
-    }
-    if (force || !touchedRef.current.reasoningModel) {
-      if (next.reasoning_model !== null) setReasoningModel(next.reasoning_model);
-    }
+    const place = () => {
+      const anchor = modelInputRef.current;
+      const menu = modelMenuRef.current;
+      if (!anchor || !menu) return;
+      const zoom = getPageZoom() || 1;
+      const rect = anchor.getBoundingClientRect();
+      const refreshRect = modelRefreshRef.current?.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      const viewLeft = (viewport?.offsetLeft ?? 0) / zoom;
+      const viewTop = (viewport?.offsetTop ?? 0) / zoom;
+      const viewWidth = (viewport?.width ?? window.innerWidth) / zoom;
+      const viewHeight = (viewport?.height ?? window.innerHeight) / zoom;
+      const margin = 8;
+      const gap = 4;
+      const maxWidth = Math.max(0, viewWidth - margin * 2);
+      // 先量内容宽度，再以“输入框左边缘到刷新按钮右边缘”的距离为下限。
+      const previousWidth = menu.style.width;
+      const previousMinWidth = menu.style.minWidth;
+      const previousMaxWidth = menu.style.maxWidth;
+      menu.style.width = 'max-content';
+      menu.style.minWidth = '0';
+      menu.style.maxWidth = `${maxWidth}px`;
+      const naturalWidth = menu.getBoundingClientRect().width / zoom;
+      menu.style.width = previousWidth;
+      menu.style.minWidth = previousMinWidth;
+      menu.style.maxWidth = previousMaxWidth;
+      const minWidth = Math.max(
+        rect.width / zoom,
+        refreshRect ? (refreshRect.right - rect.left) / zoom : 0,
+      );
+      const width = Math.max(0, Math.min(Math.max(minWidth, naturalWidth), maxWidth));
+      const left = Math.max(viewLeft + margin, Math.min(rect.left / zoom, viewLeft + viewWidth - width - margin));
+      const borderHeight = Math.max(0, menu.offsetHeight - menu.clientHeight);
+      const naturalHeight = Math.ceil(menu.scrollHeight + borderHeight);
+      const spaceBelow = viewTop + viewHeight - rect.bottom / zoom - gap - margin;
+      const spaceAbove = rect.top / zoom - viewTop - gap - margin;
+      const minUsefulBelow = Math.min(naturalHeight, 240);
+      const openBelow = spaceBelow >= minUsefulBelow || spaceBelow >= spaceAbove;
+      const maxHeight = Math.max(48, Math.min(naturalHeight, openBelow ? spaceBelow : spaceAbove));
+      const top = openBelow
+        ? rect.bottom / zoom + gap
+        : Math.max(viewTop + margin, rect.top / zoom - gap - maxHeight);
+      setModelMenuPos({ top: Math.round(top), left: Math.round(left), width: Math.round(width), maxHeight: Math.round(maxHeight) });
+    };
+    place();
+    const frame = window.requestAnimationFrame(place);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    window.addEventListener('jeikcode:zoom_change', place);
+    window.visualViewport?.addEventListener('resize', place);
+    window.visualViewport?.addEventListener('scroll', place);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+      window.removeEventListener('jeikcode:zoom_change', place);
+      window.visualViewport?.removeEventListener('resize', place);
+      window.visualViewport?.removeEventListener('scroll', place);
+    };
+  }, [modelMenuOpen, filtered]);
+
+  const applyCapabilitiesToDraft = (tagKey: string, next: ModelCapabilities, force = false) => {
+    setDrafts((previous) => {
+      const current = previous[tagKey];
+      if (!current) return previous;
+      const patch: Partial<ModelDraft> = {};
+      if (force || !current.touched.contextWindow) {
+        if (next.context_window !== null && next.context_window > 0) {
+          patch.contextWindow = next.context_window;
+        } else if (current.contextWindow === '') {
+          patch.contextWindow = DEFAULT_CONTEXT_WINDOW;
+        }
+      }
+      if (force || !current.touched.maxTokens) {
+        if (next.max_output_tokens !== null && next.max_output_tokens > 0) {
+          patch.maxTokens = next.max_output_tokens;
+        } else if (current.maxTokens === '') {
+          patch.maxTokens = DEFAULT_MAX_OUTPUT_TOKENS;
+        }
+      }
+      if (force || !current.touched.supportsVision) {
+        if (next.supports_vision !== null) patch.supportsVision = next.supports_vision;
+      }
+      if (force || !current.touched.supportsVideo) {
+        if (next.supports_video !== null) patch.supportsVideo = next.supports_video;
+      }
+      if (force || !current.touched.supportsAudio) {
+        if (next.supports_audio !== null) patch.supportsAudio = next.supports_audio;
+      }
+      if (force || !current.touched.supportsRichMedia) {
+        if (next.supports_rich_media !== null) patch.supportsRichMedia = next.supports_rich_media;
+      }
+      if (force || !current.touched.reasoningModel) {
+        if (next.reasoning_model !== null) {
+          patch.reasoningModel = next.reasoning_model;
+          if (!current.touched.reasoningHistory) {
+            patch.reasoningHistory = next.reasoning_model ? 'include' : 'exclude';
+          }
+        }
+      }
+      const nextLevels = cleanReasoningLevels(next.reasoning_levels);
+      if (nextLevels) {
+        patch.configuredReasoningLevels = nextLevels;
+      }
+      const touched = force ? {
+        ...current.touched,
+        contextWindow: next.context_window !== null,
+        maxTokens: next.max_output_tokens !== null,
+        supportsVision: next.supports_vision !== null,
+        supportsVideo: next.supports_video !== null,
+        supportsAudio: next.supports_audio !== null,
+        supportsRichMedia: next.supports_rich_media !== null,
+        reasoningModel: next.reasoning_model !== null,
+      } : current.touched;
+      return { ...previous, [tagKey]: { ...current, ...patch, touched } };
+    });
   };
 
-  const queryCapabilities = async (
-    modelId: string,
-    options: { accountId?: string; force?: boolean } = {},
-  ): Promise<ModelCapabilities | null> => {
-    const id = modelId.trim();
-    const accountId = options.accountId ?? selectedAccount?.id;
-    if (!id || !accountId) return null;
-    const account = accounts.find((entry) => entry.id === accountId);
-    const key = `${accountId}\n${account?.type ?? ''}\n${id}`;
-    const requestId = ++capabilityRequestRef.current;
-    if (!options.force) {
+  const capabilityKey = (tag: ModelTag) => `${account}\n${tag.endpoint}\n${tag.model}`;
+  const getCapabilitiesForTag = async (tag: ModelTag, force = false): Promise<ModelCapabilities | null> => {
+    if (!selectedAccount || !tag.model.trim()) return null;
+    const key = capabilityKey(tag);
+    if (!force) {
       const cached = capabilityMemoRef.current.get(key);
-      if (cached) {
-        setCapabilities(cached);
-        if (!isEdit) applyCapabilities(cached);
-        return cached;
-      }
+      if (cached) return cached;
     }
     try {
       const next = await fetchModelCapabilities({
-        account: accountId,
-        provider_name: isEdit ? name : undefined,
-        skip_tls_verify: account?.skip_tls_verify,
-        model: id,
+        account,
+        endpoint: tag.endpoint || undefined,
+        skip_tls_verify: selectedAccount.skip_tls_verify,
+        model: tag.model,
       });
-      if (requestId !== capabilityRequestRef.current) return null;
       capabilityMemoRef.current.set(key, next);
-      setCapabilities(next);
-      if (!isEdit) applyCapabilities(next);
       return next;
     } catch {
-      if (requestId === capabilityRequestRef.current) setCapabilities(null);
       return null;
     }
   };
 
+  const loadCapabilities = async (tag: ModelTag, force = false) => {
+    const requestId = ++capabilityRequestRef.current;
+    const next = await getCapabilitiesForTag(tag, force);
+    if (!next || requestId !== capabilityRequestRef.current || activeTagKeyRef.current !== tag.key) return;
+    setCapabilities(next);
+    if (!tag.selectionName) applyCapabilitiesToDraft(tag.key, next);
+  };
+
+  const selectTag = (key: string) => {
+    const tag = tags.find((entry) => entry.key === key);
+    if (!tag) return;
+    capabilityRequestRef.current += 1;
+    activeTagKeyRef.current = key;
+    setActiveTagKey(key);
+    setModel('');
+    setModelMenuOpen(false);
+    setCapabilities(capabilityMemoRef.current.get(capabilityKey(tag)) ?? null);
+    if (tag.model) void loadCapabilities(tag);
+  };
+
+  const addTag = (modelId: string, endpointId?: string, candidate?: MergedUpstreamModel) => {
+    const id = modelId.trim();
+    if (!id || !selectedAccount) return;
+    const existing = tags.find((tag) => tag.model === id);
+    if (existing) {
+      selectTag(existing.key);
+      return;
+    }
+    const choices = buildProviderEndpointChoices(selectedAccount, endpoints);
+    const endpoint = endpointId && choices.some((choice) => choice.value === endpointId)
+      ? endpointId
+      : choices[0]?.value ?? '';
+    const key = `model-tag-${tagSeq.current++}`;
+    const tag: ModelTag = { key, model: id, endpoint };
+    const matchedCandidate = candidate ?? candidates.find((entry) => entry.id === id);
+    capabilityRequestRef.current += 1;
+    activeTagKeyRef.current = key;
+    setTags((previous) => [...previous, tag]);
+    setDrafts((previous) => ({ ...previous, [key]: makeDraft(undefined, matchedCandidate) }));
+    setActiveTagKey(key);
+    setModel('');
+    setModelMenuOpen(false);
+    setCapabilities(null);
+    void loadCapabilities(tag, true);
+  };
+
+  const removeTag = (key: string) => {
+    const index = tags.findIndex((tag) => tag.key === key);
+    if (index < 0) return;
+    const next = tags.filter((tag) => tag.key !== key);
+    setTags(next);
+    setDrafts((previous) => {
+      const copy = { ...previous };
+      delete copy[key];
+      return copy;
+    });
+    if (activeTagKeyRef.current === key) {
+      const nextActive = next[Math.min(index, next.length - 1)];
+      if (nextActive) selectTag(nextActive.key);
+      else {
+        activeTagKeyRef.current = '';
+        setActiveTagKey('');
+        setCapabilities(null);
+      }
+    }
+  };
+
+  const updateTagEndpoint = (key: string, endpoint: string) => {
+    const tag = tags.find((entry) => entry.key === key);
+    if (tag) capabilityMemoRef.current.delete(capabilityKey(tag));
+    setTags((previous) => previous.map((tag) => tag.key === key ? { ...tag, endpoint } : tag));
+    if (tag && activeTagKeyRef.current === key) {
+      setCapabilities(null);
+      void loadCapabilities({ ...tag, endpoint }, true);
+    }
+  };
+
   useEffect(() => {
-    if (isEdit && model.trim() && selectedAccount) {
-      void queryCapabilities(model, { accountId: selectedAccount.id });
+    if (isEdit && activeTag?.model && selectedAccount) {
+      void loadCapabilities(activeTag);
     }
     // 编辑已有模型时打开弹窗即拉取本地推荐，便于下拉框直接展示推荐档位。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [account]);
 
   const adoptRecommendations = () => {
-    if (!capabilities) return;
-    applyCapabilities(capabilities, true);
-    touchedRef.current = {
-      contextWindow: capabilities.context_window !== null,
-      maxTokens: capabilities.max_output_tokens !== null,
-      supportsVision: capabilities.supports_vision !== null,
-      reasoningModel: capabilities.reasoning_model !== null,
-      reasoningHistory: false,
-    };
+    if (!activeTag || !capabilities) return;
+    applyCapabilitiesToDraft(activeTag.key, capabilities, true);
   };
 
   const refreshUpstream = async () => {
-    if (!selectedAccount) {
+    if (!selectedAccount || refreshTargets.length === 0) {
+      setFetchTone('error');
       setFetchStatus(t('settings.needAccountFirst'));
       return;
     }
     setFetching(true);
+    setFetchTone('info');
     setFetchStatus(t('settings.upstreamFetching'));
     setModelMenuOpen(true);
-    try {
-      const models = await fetchUpstreamModels({
-        account: selectedAccount.id,
-        provider_name: isEdit ? name : undefined,
-        skip_tls_verify: selectedAccount.skip_tls_verify,
-      });
-      setCandidates(models);
-      capabilityMemoRef.current.clear();
-      setCapabilities(null);
-      setFetchStatus(
-        models.length
-          ? t('settings.upstreamLoaded', { n: models.length })
-          : t('settings.upstreamEmpty'),
-      );
-      if (model.trim()) {
-        void queryCapabilities(model, { accountId: selectedAccount.id, force: true });
+    const failures: string[] = [];
+    const results = await Promise.all(refreshTargets.map(async (endpoint) => {
+      try {
+        const models = await fetchUpstreamModels({
+          account,
+          endpoint: endpoint.id || undefined,
+          protocol: endpoint.protocol,
+          base_url: endpoint.id ? undefined : endpoint.base_url,
+          skip_tls_verify: selectedAccount.skip_tls_verify,
+        });
+        return { endpoint, models };
+      } catch (cause: unknown) {
+        failures.push(cause instanceof Error ? cause.message : String(cause));
+        return { endpoint, models: [] as UpstreamModel[] };
       }
-    } catch (e: unknown) {
-      setCandidates([]);
-      capabilityMemoRef.current.clear();
-      setCapabilities(null);
-      setFetchStatus(
-        `${t('settings.upstreamFailed')}: ${e instanceof Error ? e.message : String(e)}`,
-      );
-    } finally {
-      setFetching(false);
+    }));
+    const merged = mergeUpstreamModelCandidates(results);
+    setCandidates(merged);
+    if (merged.length) {
+      setFetchTone('ok');
+      setFetchStatus(t('settings.upstreamLoaded', { n: merged.length }));
+    } else if (failures.length) {
+      setFetchTone('error');
+      setFetchStatus(`${t('settings.upstreamFailed')}: ${failures[0]}`);
+    } else {
+      setFetchTone('info');
+      setFetchStatus(t('settings.upstreamEmpty'));
     }
+    setFetching(false);
   };
 
   const runProbe = async () => {
-    if (!selectedAccount) {
-      setFetchStatus(t('settings.needAccountFirst'));
-      return;
-    }
-    const id = model.trim();
-    if (!id) {
+    if (!selectedAccount || !activeTag?.model.trim()) {
+      setFetchTone('error');
       setFetchStatus(t('settings.allRequired'));
       return;
     }
+    const tag = activeTag;
     setProbing(true);
-    setProbeResult(null);
+    setProbeResults((previous) => {
+      const copy = { ...previous };
+      delete copy[tag.key];
+      return copy;
+    });
     try {
-      const res = await probeUpstreamModel({
-        account: selectedAccount.id,
-        provider_name: isEdit ? name : undefined,
+      const result = await probeUpstreamModel({
+        account,
+        endpoint: tag.endpoint || undefined,
         skip_tls_verify: selectedAccount.skip_tls_verify,
-        model: id,
+        model: tag.model,
       });
-      setProbeResult({ ok: res.ok, latencyMs: res.latency_ms, error: res.error });
-    } catch (e: unknown) {
-      setProbeResult({ ok: false, latencyMs: 0, error: e instanceof Error ? e.message : String(e) });
+      setProbeResults((previous) => ({
+        ...previous,
+        [tag.key]: { ok: result.ok, latencyMs: result.latency_ms, error: result.error },
+      }));
+    } catch (cause: unknown) {
+      setProbeResults((previous) => ({
+        ...previous,
+        [tag.key]: { ok: false, latencyMs: 0, error: cause instanceof Error ? cause.message : String(cause) },
+      }));
     } finally {
       setProbing(false);
     }
   };
 
-  const pickModel = (id: string) => {
-    setModel(id);
-    if (!nameInput.trim()) {
-      setNameInput(id);
-    }
-    setModelMenuOpen(false);
-    void queryCapabilities(id);
-  };
-
-  const startBudgetEdit = () => {
-    if (reasoningEffort === 'off') return;
-    const prevValue = typeof thinkingBudget === 'number' && thinkingBudget > 0 ? thinkingBudget : '';
-    budgetEditPrevRef.current = { enabled: budgetEnabled, value: prevValue };
-    budgetCancelRef.current = false;
-    const initial = budgetEnabled && prevValue !== ''
-      ? prevValue
-      : (DEFAULT_THINKING_BUDGETS[reasoningEffort] || 16384);
-    setBudgetEnabled(true);
-    setThinkingBudget(initial);
-    setBudgetDraft(String(initial));
-    setBudgetEditing(true);
-  };
-
-  const commitBudgetEdit = () => {
-    if (budgetCancelRef.current) {
-      budgetCancelRef.current = false;
-      return;
-    }
-    const digits = budgetDraft.replace(/[^\d]/g, '');
-    const parsed = digits ? parseInt(digits, 10) : NaN;
-    if (Number.isFinite(parsed) && parsed > 0) {
-      const normalized = Math.max(1024, parsed);
-      setThinkingBudget(normalized);
-      setBudgetDraft(String(normalized));
-      setBudgetEnabled(true);
-    } else {
-      const prev = budgetEditPrevRef.current;
-      const restoreValue = typeof prev.value === 'number' && prev.value > 0 ? prev.value : '';
-      setBudgetEnabled(prev.enabled && restoreValue !== '');
-      setThinkingBudget(restoreValue);
-      setBudgetDraft(restoreValue === '' ? '' : String(restoreValue));
-    }
-    setBudgetEditing(false);
-  };
-
-  const cancelBudgetEdit = () => {
-    budgetCancelRef.current = true;
-    const prev = budgetEditPrevRef.current;
-    const restoreValue = typeof prev.value === 'number' && prev.value > 0 ? prev.value : '';
-    setBudgetEnabled(prev.enabled && restoreValue !== '');
-    setThinkingBudget(restoreValue);
-    setBudgetDraft(restoreValue === '' ? '' : String(restoreValue));
-    setBudgetEditing(false);
-  };
-
   const handleSave = async () => {
-    const newName = nameInput.trim();
-    if (!selectedAccount) {
-      setError(t('settings.needAccountFirst'));
-      return;
-    }
-    if (!newName || !model.trim()) {
+    const pendingModelId = tags.length === 0 ? model.trim() : '';
+    const effectiveTags: ModelTag[] = pendingModelId && selectedAccount
+      ? [{
+          key: 'pending-inline-model',
+          model: pendingModelId,
+          endpoint: resolveProviderEndpointValue(endpointChoices, ''),
+        }]
+      : tags;
+    if (!selectedAccount || effectiveTags.length === 0) {
       setError(t('settings.allRequired'));
       return;
     }
     setSaving(true);
     setError(null);
-    const recommended = await queryCapabilities(model, { accountId: selectedAccount.id });
-    const finalSupportsVision =
-      !isEdit && !touchedRef.current.supportsVision && recommended?.supports_vision != null
-        ? (recommended?.supports_vision ?? supportsVision)
-        : supportsVision;
-    const finalReasoningModel =
-      !isEdit && !touchedRef.current.reasoningModel && recommended?.reasoning_model != null
-        ? (recommended?.reasoning_model ?? reasoningModel)
-        : reasoningModel;
-    const isOff = reasoningEffort === 'off';
-    const draftDigits = budgetDraft.replace(/[^\d]/g, '');
-    const draftParsed = draftDigits ? parseInt(draftDigits, 10) : NaN;
-    const effectiveBudget = budgetEditing && Number.isFinite(draftParsed) && draftParsed > 0
-      ? Math.max(1024, draftParsed)
-      : thinkingBudget;
-    const advanced = {
-      supports_vision: finalSupportsVision,
-      reasoning_model: finalReasoningModel,
-      reasoning_effort: finalReasoningModel && reasoningEffort ? reasoningEffort : null,
-      reasoning_levels: finalReasoningModel
-        ? (recommendedReasoningLevels
-            ? (useFullReasoningLevels ? [...STANDARD_REASONING_LEVELS] : recommendedReasoningLevels)
-            : configuredReasoningLevels)
-        : null,
-      reasoning_history: finalReasoningModel
-        ? (isEdit && !touchedRef.current.reasoningHistory && !editing?.reasoning_history
-            ? null
-            : reasoningHistory)
-        : null,
-      thinking_enabled: finalReasoningModel ? !isOff : (isEdit ? null : undefined),
-      // Only write an explicit disabled marker. "enabled" is protocol-specific
-      // (Claude legacy budget, Kimi K2, ...), so the adapters decide the mode
-      // from the model generation instead of this dialog forcing one.
-      // On edit, explicitly send `null` when not off so a prior "disabled" marker clears.
-      thinking_type: isOff ? 'disabled' : (isEdit ? null : undefined),
-      thinking_budget: isOff
-        ? 0
-        : (finalReasoningModel && budgetEnabled && effectiveBudget !== ''
-            ? Math.max(1024, Number(effectiveBudget))
-            : null),
-    };
-    const resolvedContextWindow =
-      !isEdit && !touchedRef.current.contextWindow && recommended?.context_window != null
-        ? recommended.context_window
-        : contextWindow;
-    const resolvedMaxTokens =
-      !isEdit && !touchedRef.current.maxTokens && recommended?.max_output_tokens != null
-        ? recommended.max_output_tokens
-        : maxTokens;
-    const cwVal = resolvedContextWindow !== '' && Number(resolvedContextWindow) > 0
-      ? Number(resolvedContextWindow)
-      : 262144;
-    const maxTokensVal = resolvedMaxTokens !== '' && Number(resolvedMaxTokens) > 0
-      ? Number(resolvedMaxTokens)
-      : null;
-    const accountType = normalizeProviderType(selectedAccount.type);
+    const saved: Array<{ name: string; setDefault: boolean }> = [];
+    const newTags: Array<{ tag: ModelTag; setDefault: boolean }> = [];
+    const newModels: ProviderSetupModel[] = [];
     try {
-      if (isEdit) {
-        const updated = await updateProvider(name, {
-          name: newName,
-          allow_duplicate: true,
-          model: model.trim(),
-          account: selectedAccount.id,
-          context_window: cwVal,
-          max_tokens: maxTokensVal,
-          clear_max_tokens: maxTokensVal === null,
-          ...advanced,
-        });
-        if (setDefault && !editing?.is_default) {
-          await setDefaultProvider(updated.name || name);
+      for (const tag of effectiveTags) {
+        const tagDraft = drafts[tag.key] ?? makeDraft();
+        const recommended = await getCapabilitiesForTag(tag);
+        const finalSupportsVision = !tag.selectionName && !tagDraft.touched.supportsVision && recommended?.supports_vision != null
+          ? recommended.supports_vision
+          : tagDraft.supportsVision;
+        const finalSupportsVideo = !tag.selectionName && !tagDraft.touched.supportsVideo && recommended?.supports_video != null
+          ? recommended.supports_video
+          : tagDraft.supportsVideo;
+        const finalSupportsAudio = !tag.selectionName && !tagDraft.touched.supportsAudio && recommended?.supports_audio != null
+          ? recommended.supports_audio
+          : tagDraft.supportsAudio;
+        const finalSupportsRichMedia = !tag.selectionName && !tagDraft.touched.supportsRichMedia && recommended?.supports_rich_media != null
+          ? recommended.supports_rich_media
+          : tagDraft.supportsRichMedia;
+        const finalReasoningModel = !tag.selectionName && !tagDraft.touched.reasoningModel && recommended?.reasoning_model != null
+          ? recommended.reasoning_model
+          : tagDraft.reasoningModel;
+        const isOff = tagDraft.reasoningEffort === 'off';
+        const effectiveBudget = tagDraft.thinkingBudget;
+        const recommendedLevels = cleanReasoningLevels(recommended?.reasoning_levels);
+        const advanced = {
+          supports_vision: finalSupportsVision,
+          supports_video: finalSupportsVideo,
+          supports_audio: finalSupportsAudio,
+          supports_rich_media: finalSupportsRichMedia,
+          reasoning_model: finalReasoningModel,
+          reasoning_effort: finalReasoningModel && tagDraft.reasoningEffort ? tagDraft.reasoningEffort : null,
+          reasoning_levels: finalReasoningModel
+            ? recommendedLevels
+              ? (tagDraft.useFullReasoningLevels ? [...STANDARD_REASONING_LEVELS] : recommendedLevels)
+              : tagDraft.configuredReasoningLevels
+            : null,
+          reasoning_history: finalReasoningModel
+            ? (tagDraft.touched.reasoningHistory || editing?.reasoning_history
+                ? tagDraft.reasoningHistory
+                : 'include')
+            : null,
+          thinking_enabled: finalReasoningModel ? !isOff : (tag.selectionName ? null : undefined),
+          thinking_type: isOff ? 'disabled' : (tag.selectionName ? null : undefined),
+          thinking_budget: isOff
+            ? 0
+            : (finalReasoningModel && tagDraft.budgetEnabled && effectiveBudget !== ''
+                ? Math.max(1024, Number(effectiveBudget))
+                : null),
+        };
+        const contextWindow = tag.selectionName
+          ? (tagDraft.touched.contextWindow && tagDraft.contextWindow !== '' && Number(tagDraft.contextWindow) > 0
+              ? Number(tagDraft.contextWindow)
+              : undefined)
+          : (!tagDraft.touched.contextWindow && recommended?.context_window != null && recommended.context_window > 0
+              ? recommended.context_window
+              : (tagDraft.contextWindow !== '' && Number(tagDraft.contextWindow) > 0
+                  ? Number(tagDraft.contextWindow)
+                  : DEFAULT_CONTEXT_WINDOW));
+        const maxTokens = !tag.selectionName && !tagDraft.touched.maxTokens && recommended?.max_output_tokens != null && recommended.max_output_tokens > 0
+          ? recommended.max_output_tokens
+          : tagDraft.maxTokens;
+        const maxTokensValue = maxTokens !== '' && Number(maxTokens) > 0
+          ? Number(maxTokens)
+          : (tag.selectionName ? null : DEFAULT_MAX_OUTPUT_TOKENS);
+        const endpoint = endpoints.find((entry) => entry.id === tag.endpoint && entry.account === account);
+
+        if (tag.selectionName) {
+          const updated = await updateProvider(tag.selectionName, {
+            model: tag.model.trim(),
+            account,
+            endpoint: endpoint?.id ?? null,
+            context_window: contextWindow,
+            clear_context_window: tagDraft.touched.contextWindow && contextWindow === undefined,
+            max_tokens: maxTokensValue,
+            clear_max_tokens: maxTokensValue === null,
+            allow_duplicate: true,
+            ...advanced,
+          });
+          saved.push({ name: updated.name || tag.selectionName, setDefault: tagDraft.setDefault });
+        } else {
+          newTags.push({ tag, setDefault: tagDraft.setDefault });
+          const setupModel: ProviderSetupModel = {
+            name: providerModelSelectionId(account, tag.model.trim()),
+            model: tag.model.trim(),
+            account,
+            endpoint: endpoint?.id,
+            context_window: contextWindow,
+            max_tokens: maxTokensValue ?? undefined,
+            supports_vision: advanced.supports_vision,
+            supports_video: advanced.supports_video,
+            supports_audio: advanced.supports_audio,
+            supports_rich_media: advanced.supports_rich_media,
+            reasoning_model: advanced.reasoning_model,
+            reasoning_effort: advanced.reasoning_effort ?? undefined,
+            reasoning_levels: advanced.reasoning_levels ?? undefined,
+            reasoning_history: advanced.reasoning_history ?? undefined,
+            thinking_enabled: advanced.thinking_enabled ?? undefined,
+            thinking_budget: advanced.thinking_budget ?? undefined,
+          };
+          newModels.push(setupModel);
         }
-      } else {
-        await createProvider({
-          name: newName,
-          allow_duplicate: true,
-          type: accountType,
-          model: model.trim(),
-          account: selectedAccount.id,
-          context_window: cwVal,
-          max_tokens: maxTokensVal,
-          set_default: setDefault || undefined,
-          ...advanced,
+      }
+
+      if (newModels.length > 0) {
+        const result = await setupProvider({
+          account: { id: account },
+          models: newModels,
+        });
+        result.model_ids.forEach((name, index) => {
+          saved.push({ name, setDefault: newTags[index]?.setDefault ?? false });
         });
       }
-      onSaved(selectedAccount.id);
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
+
+      if (isEdit && !tags.some((tag) => tag.selectionName === editing?.name)) {
+        await deleteProvider(editing!.name);
+      }
+      const defaultTarget = saved.find((entry) => entry.setDefault);
+      if (defaultTarget) await setDefaultProvider(defaultTarget.name);
+      else if (isEdit && editing?.is_default && !saved.some((entry) => entry.name === editing.name)) {
+        if (saved[0]) await setDefaultProvider(saved[0].name);
+      }
+      onSaved(account);
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSaving(false);
     }
   };
 
   ctrlSaveActionRef.current = () => {
-    if (saving || accounts.length === 0) return;
+    if (editingAccount || saving || accounts.length === 0) return;
     void handleSave();
   };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-      if (e.key.toLowerCase() !== 's') return;
-      e.preventDefault();
-      e.stopPropagation();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 's') return;
+      event.preventDefault();
+      event.stopPropagation();
       ctrlSaveActionRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // 上游/本地推荐可用时才展示「采用推荐设置」：它会一次性覆盖上下文、输出与能力开关。
   const hasRecommendations = Boolean(
     capabilities && (
       capabilities.context_window != null
       || capabilities.max_output_tokens != null
       || capabilities.supports_vision != null
+      || capabilities.supports_video != null
+      || capabilities.supports_audio != null
+      || capabilities.supports_rich_media != null
       || capabilities.reasoning_model != null
     ),
   );
+  const activeProbeResult = activeTag ? probeResults[activeTag.key] : undefined;
+  useEffect(() => {
+    if (!activeProbeResult || !activeTag) return;
+    const tagKey = activeTag.key;
+    const timer = window.setTimeout(() => {
+      setProbeResults((previous) => {
+        const copy = { ...previous };
+        delete copy[tagKey];
+        return copy;
+      });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [activeProbeResult, activeTag?.key]);
+
+  const canSubmit = !saving && accounts.length > 0 && (tags.length > 0 || Boolean(model.trim()));
 
   return (
+    <>
     <SettingsModal
       title={isEdit ? t('settings.editModel') : t('settings.addModel')}
       large
-      cardClass="provider-form-card"
+      cardClass="provider-form-card provider-form-card--models"
       onClose={onClose}
       footer={
         <>
           {hasRecommendations && (
-            <button
-              type="button"
-              class="btn btn-ghost provider-form-adopt-btn"
-              onClick={adoptRecommendations}
-            >
+            <button type="button" class="btn btn-ghost provider-form-adopt-btn" onClick={adoptRecommendations}>
               <SparkleGlyph />
               <span>{t('settings.adoptRecommendations')}</span>
             </button>
@@ -1786,463 +2562,633 @@ function ProviderFormDialog({
           <button
             class="btn btn-primary settings-save-shortcut-btn provider-form-save-btn"
             type="button"
-            disabled={saving || accounts.length === 0}
+            disabled={!canSubmit}
             onClick={() => void handleSave()}
           >
             <span>
               {isEdit
-                ? saving
-                  ? t('settings.saving')
-                  : t('settings.save')
-                : saving
-                  ? t('settings.adding')
-                  : t('settings.add')}
+                ? saving ? t('settings.saving') : t('settings.save')
+                : saving ? t('settings.adding') : t('settings.add')}
             </span>
-            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
-              Ctrl + S
-            </span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">Ctrl + S</span>
           </button>
         </>
       }
     >
-      <div class="provider-form">
-        {/* 基础信息：沿用系统设置的 ds-setting-row 单行结构（标题在左、控件在右），展开后也不变形 */}
-        <section class="provider-form-section">
-          <div class="provider-form-section-title">{t('settings.modelFormBasics')}</div>
-          <div class="ds-settings-list">
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.accountSelect')}</span>
-              </div>
-              <div class="ds-setting-control" title={t('settings.inheritAccountCreds')}>
+      <div class="provider-form provider-form--models">
+        {/* 卡片 1：来源提供商与模型选择区 */}
+        <section class="provider-form-section provider-form-picker-card">
+          <div class="provider-form-fields-group">
+            <div class="provider-form-inline-row">
+              <span class="provider-form-field-label">{t('settings.accountSelect')}</span>
+              <div class="provider-form-inline-control">
                 {accounts.length === 0 ? (
                   <span class="field-hint">{t('settings.needAccountFirst')}</span>
                 ) : (
-                  <Select
-                    portal
-                    ariaLabel={t('settings.accountSelect')}
-                    value={account}
-                    options={accountOptions}
-                    onChange={(v) => {
-                      setAccount(v);
-                      setCandidates([]);
-                      capabilityMemoRef.current.clear();
-                      setCapabilities(null);
-                      setFetchStatus(null);
-                      setProbeResult(null);
-                      if (model.trim()) {
-                        void queryCapabilities(model, { accountId: v, force: true });
-                      }
-                    }}
-                  />
+                  <div class="provider-account-picker-wrap">
+                    <Select
+                      portal
+                      searchable
+                      ariaLabel={t('settings.accountSelect')}
+                      value={account}
+                      options={accountOptions}
+                      onChange={(value) => {
+                        const nextAccount = accounts.find((entry) => entry.id === value);
+                        const choices = buildProviderEndpointChoices(nextAccount, endpoints);
+                        setAccount(value);
+                        setTags((previous) => previous.map((tag) => ({
+                          ...tag,
+                          endpoint: choices.some((choice) => choice.value === tag.endpoint)
+                            ? tag.endpoint
+                            : choices[0]?.value ?? '',
+                        })));
+                        setCandidates([]);
+                        setCapabilities(null);
+                        setFetchStatus(null);
+                        setProbeResults({});
+                        setModel('');
+                        capabilityMemoRef.current.clear();
+                        capabilityRequestRef.current += 1;
+                      }}
+                    />
+                    {selectedAccount && (
+                      <button
+                        type="button"
+                        class="provider-account-edit-btn"
+                        title={t('settings.editAccount')}
+                        aria-label={t('settings.editAccount')}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setEditingAccount(selectedAccount);
+                        }}
+                      >
+                        <PencilGlyph />
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
 
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.providerName')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <input
-                  id={aliasInputId}
-                  class="menu-input"
-                  type="text"
-                  aria-label={t('settings.providerName')}
-                  placeholder="my-deepseek"
-                  value={nameInput}
-                  onInput={(e) => setNameInput((e.target as HTMLInputElement).value)}
-                />
-              </div>
-            </div>
-
-            <div class="ds-setting-row provider-form-row-stack">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.modelId')}</span>
-              </div>
-              <div class="ds-setting-control provider-form-control-stack">
-                {/* 候选下拉锚在输入框上：宽度跟随输入框，展开时覆盖下方内容，不把后面的行顶走 */}
+            <div class="provider-form-inline-row provider-form-inline-row--model">
+              <label class="provider-form-field-label" for={modelInputId}>{t('settings.modelId')}</label>
+              <div class="provider-form-inline-control">
                 <div class="provider-form-combobox" ref={modelWrapRef}>
                   <div class="provider-form-model-row">
-                    <div class="provider-form-model-field">
+                    <div class="provider-form-model-input-wrap">
                       <input
+                        ref={modelInputRef}
                         id={modelInputId}
-                        class="menu-input provider-form-model-input"
+                        class={'menu-input provider-form-model-input' + (model.trim() ? ' has-add' : '')}
                         type="text"
                         aria-label={t('settings.modelId')}
                         placeholder={t('settings.modelIdPlaceholder')}
                         value={model}
                         onFocus={() => setModelMenuOpen(true)}
-                        onInput={(e) => {
-                          setModel((e.target as HTMLInputElement).value);
+                        onInput={(event) => {
+                          setModel((event.target as HTMLInputElement).value);
+                          setHighlightActive(false);
                           setModelMenuOpen(true);
-                          setProbeResult(null);
-                          capabilityRequestRef.current += 1;
-                          setCapabilities(null);
                         }}
-                        onBlur={() => {
-                          if (model.trim()) void queryCapabilities(model);
-                        }}
-                        onKeyDown={(e) => {
-                          if (!modelMenuOpen || filtered.length === 0) return;
-                          if (e.key === 'ArrowDown') {
-                            e.preventDefault();
-                            setHighlight((h) => Math.min(h + 1, filtered.length - 1));
-                          } else if (e.key === 'ArrowUp') {
-                            e.preventDefault();
-                            setHighlight((h) => Math.max(h - 1, 0));
-                          } else if (e.key === 'Enter' && filtered[highlight]) {
-                            e.preventDefault();
-                            pickModel(filtered[highlight]!.id);
-                          } else if (e.key === 'Escape') {
+                        onKeyDown={(event) => {
+                          if ((event as KeyboardEvent & { isComposing?: boolean }).isComposing) return;
+                          if (event.key === 'ArrowDown' && filtered.length > 0) {
+                            event.preventDefault();
+                            setModelMenuOpen(true);
+                            setHighlight((value) => (highlightActive ? Math.min(value + 1, filtered.length - 1) : 0));
+                            setHighlightActive(true);
+                          } else if (event.key === 'ArrowUp' && filtered.length > 0) {
+                            event.preventDefault();
+                            setModelMenuOpen(true);
+                            setHighlight((value) => (highlightActive ? Math.max(value - 1, 0) : filtered.length - 1));
+                            setHighlightActive(true);
+                          } else if (event.key === 'Enter') {
+                            event.preventDefault();
+                            const typed = model.trim();
+                            if (modelMenuOpen && highlightActive && filtered[highlight]) {
+                              const candidate = filtered[highlight]!;
+                              addTag(candidate.id, candidate.endpoint, candidate);
+                            } else if (typed) {
+                              const exact = candidates.find((entry) => entry.id.toLowerCase() === typed.toLowerCase());
+                              if (exact) addTag(exact.id, exact.endpoint, exact);
+                              else addTag(typed);
+                            } else if (modelMenuOpen && filtered[highlight]) {
+                              const candidate = filtered[highlight]!;
+                              addTag(candidate.id, candidate.endpoint, candidate);
+                            }
+                          } else if (event.key === 'Escape') {
+                            setHighlightActive(false);
                             setModelMenuOpen(false);
                           }
                         }}
                       />
-                      {modelMenuOpen && filtered.length > 0 && (
-                        <div class="provider-form-model-menu" role="listbox" aria-label={t('settings.modelId')}>
-                          {filtered.slice(0, 80).map((entry, i) => (
-                            <button
-                              key={entry.id}
-                              type="button"
-                              role="option"
-                              aria-selected={entry.id === model}
-                              class={'provider-form-model-option' + (i === highlight ? ' active' : '')}
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                pickModel(entry.id);
-                              }}
-                              onMouseEnter={() => setHighlight(i)}
-                            >
-                              <span class="provider-form-model-option-id">{entry.id}</span>
-                              {entry.id === model && <CheckGlyph />}
-                            </button>
-                          ))}
-                        </div>
+                      {model.trim() && (
+                        <button
+                          type="button"
+                          class="provider-form-model-add-inline"
+                          title={t('settings.add')}
+                          aria-label={t('settings.add')}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => addTag(model)}
+                        >
+                          <PlusGlyph />
+                        </button>
                       )}
+                      <button
+                        type="button"
+                        class="provider-form-model-chevron-btn"
+                        aria-label={t('settings.modelId')}
+                        aria-expanded={modelMenuOpen && filtered.length > 0}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          const inputEl = document.getElementById(modelInputId) as HTMLInputElement | null;
+                          if (modelMenuOpen && filtered.length > 0) {
+                            setModelMenuOpen(false);
+                          } else {
+                            inputEl?.focus();
+                            setModelMenuOpen(true);
+                          }
+                        }}
+                      >
+                        <ChevronGlyph up={modelMenuOpen && filtered.length > 0} />
+                      </button>
                     </div>
                     <button
+                      ref={modelRefreshRef}
                       type="button"
-                      class="btn provider-form-icon-btn"
-                      disabled={fetching || !selectedAccount}
-                      title={t('settings.upstreamRefresh')}
+                      class={'btn provider-form-refresh-btn' + (fetching ? ' is-loading' : '')}
+                      disabled={fetching || !selectedAccount || refreshTargets.length === 0}
+                      title={fetchStatus || t('settings.upstreamRefresh')}
                       aria-label={t('settings.upstreamRefresh')}
                       onClick={() => void refreshUpstream()}
                     >
-                      {fetching ? '…' : <RefreshGlyph />}
+                      <RefreshGlyph />
+                      {candidates.length > 0 && !fetching && (
+                        <span class="provider-form-refresh-count">{candidates.length}</span>
+                      )}
                     </button>
-                    <button
-                      type="button"
-                      class="btn provider-form-probe-btn"
-                      disabled={probing || !selectedAccount || !model.trim()}
-                      title={t('settings.probeHint')}
-                      onClick={() => void runProbe()}
+                  </div>
+                  {fetchStatus && (
+                    <div
+                      class={'provider-form-status' + (fetchTone === 'error' ? ' is-error' : fetchTone === 'ok' ? ' is-ok' : '')}
+                      role={fetchTone === 'error' ? 'alert' : 'status'}
+                      aria-live={fetchTone === 'error' ? 'assertive' : 'polite'}
                     >
-                      {probing ? '…' : t('settings.probe')}
-                    </button>
-                  </div>
+                      {fetchStatus}
+                    </div>
+                  )}
+                  {modelMenuOpen && filtered.length > 0 && typeof document !== 'undefined' && createPortal(
+                    <div
+                      ref={modelMenuRef}
+                      class="provider-form-model-menu"
+                      role="listbox"
+                      aria-label={t('settings.modelId')}
+                      style={modelMenuPos ? {
+                        position: 'fixed',
+                        top: `${modelMenuPos.top}px`,
+                        left: `${modelMenuPos.left}px`,
+                        width: `${modelMenuPos.width}px`,
+                        minWidth: `${modelMenuPos.width}px`,
+                        maxHeight: `${modelMenuPos.maxHeight}px`,
+                        visibility: 'visible',
+                        zIndex: 2_147_483_647,
+                      } : { position: 'fixed', top: '0', left: '0', width: 'max-content', maxWidth: 'calc(100vw - 16px)', visibility: 'hidden', zIndex: 2_147_483_647 }}
+                    >
+                      {filtered.slice(0, 80).map((entry, index) => {
+                        const alreadyAdded = tags.some((tag) => tag.model === entry.id);
+                        return (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            role="option"
+                            aria-selected={alreadyAdded}
+                            class={'provider-form-model-option' + (index === highlight ? ' active' : '') + (alreadyAdded ? ' is-added' : '')}
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              addTag(entry.id, entry.endpoint, entry);
+                            }}
+                            onMouseEnter={() => {
+                              setHighlight(index);
+                              setHighlightActive(true);
+                            }}
+                          >
+                            <span class="provider-form-model-option-main">
+                              <span class="provider-form-model-option-id">{entry.id}</span>
+                              <span class="provider-form-model-option-endpoint">
+                                <span class="provider-form-model-option-url" title={entry.base_url}>{entry.base_url}</span>
+                                <span class={`provider-proto-select-item proto-${protocolTag(entry.protocol)?.tone ?? 'neutral'}`}>
+                                  {formatProtocolShortLabel(entry.protocol)}
+                                </span>
+                              </span>
+                            </span>
+                            <span class="provider-form-model-option-icon">
+                              {alreadyAdded ? <CheckGlyph /> : <PlusGlyph />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>,
+                    document.body,
+                  )}
                 </div>
-                {(fetchStatus || probeResult) && (
-                  <div class="provider-form-status">
-                    {fetchStatus && <span class="field-hint">{fetchStatus}</span>}
-                    {probeResult && (
-                      <span
-                        class={'provider-form-probe-status ' + (probeResult.ok ? 'ok' : 'bad')}
-                        title={probeResult.error || ''}
-                      >
-                        {probeResult.ok ? `OK  ${probeResult.latencyMs} ms` : t('settings.probeFailedShort')}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 输入与输出限制（均支持标准计算机 K/M 预设档位与自由自定义输入） */}
-            <div class="ds-setting-row provider-form-row-stack">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.contextWindowInput')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <ContextWindowControl
-                  value={contextWindow}
-                  onChange={(value) => {
-                    touchedRef.current.contextWindow = true;
-                    setContextWindow(value);
-                  }}
-                />
-              </div>
-            </div>
-
-            <div class="ds-setting-row provider-form-row-stack">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.maxTokensOutput')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <div class="provider-form-token-select">
-                  <Select
-                    portal
-                    ariaLabel={t('settings.maxTokensOutput')}
-                    value={
-                      maxTokens === ''
-                        ? 'custom'
-                        : MAX_OUTPUT_PRESETS.includes(Number(maxTokens))
-                          ? String(maxTokens)
-                          : 'custom'
-                    }
-                    options={[
-                      ...MAX_OUTPUT_PRESETS.map((v) => ({
-                        value: String(v),
-                        label: fmtMaxTokens(v),
-                      })),
-                      { value: 'custom', label: t('settings.customTokens') },
-                    ]}
-                    onChange={(v) => {
-                      touchedRef.current.maxTokens = true;
-                      if (v === 'custom') {
-                        if (maxTokens === '' || MAX_OUTPUT_PRESETS.includes(Number(maxTokens))) {
-                          setMaxTokens(65536);
-                        }
-                      } else {
-                        setMaxTokens(Number(v));
-                      }
-                    }}
-                  />
-                </div>
-                <input
-                  type="number"
-                  class="menu-input provider-form-token-input"
-                  aria-label={t('settings.customTokens')}
-                  min="1"
-                  step="1"
-                  placeholder="Tokens"
-                  value={maxTokens}
-                  onInput={(e) => {
-                    touchedRef.current.maxTokens = true;
-                    const val = parseInt((e.target as HTMLInputElement).value, 10);
-                    setMaxTokens(isNaN(val) || val <= 0 ? '' : val);
-                  }}
-                />
               </div>
             </div>
           </div>
+
+          {tags.length > 0 && (
+            <div class="provider-form-tag-strip" role="tablist" aria-label={t('settings.modelId')}>
+              {tags.map((tag) => {
+                const selected = tag.key === activeTag?.key;
+                const tagEndpoint = endpointChoices.find((entry) => entry.value === tag.endpoint) ?? endpointChoices[0];
+                const tagProto = tagEndpoint?.protocol ?? selectedAccount?.protocol ?? selectedAccount?.type;
+                const tagIsDefault = Boolean(drafts[tag.key]?.setDefault);
+                return (
+                  <div
+                    class={'provider-form-model-chip' + (selected ? ' active' : '')}
+                    key={tag.key}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      class="provider-form-model-chip-main"
+                      onClick={() => selectTag(tag.key)}
+                      title={tag.model}
+                    >
+                      <ProtocolDot protocol={tagProto} />
+                      <span class="provider-form-model-chip-id">{tag.model}</span>
+                      {tagIsDefault && (
+                        <span class="provider-form-model-chip-star" aria-hidden="true">
+                          <CheckGlyph size={11} />
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      class="provider-form-model-chip-remove"
+                      title={t('settings.delete')}
+                      aria-label={t('settings.delete')}
+                      onClick={() => removeTag(tag.key)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
-        {/* 能力与思考：布尔项统一用系统设置的 ds-switch，思考参数缩进挂在「思考模型」下 */}
-        <section class="provider-form-section">
-          <div class="provider-form-section-title">{t('settings.modelFormCapabilities')}</div>
-          <div class="ds-settings-list">
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.setAsDefault')}</span>
+        {/* 卡片 2：当前选中模型的详细配置 */}
+        {activeTag && (
+          <section class="provider-form-section provider-form-config-card">
+            <div class="provider-form-config-head">
+              <div class="provider-form-config-identity">
+                <ProtocolDot protocol={endpointProtocol} />
+                <span class="provider-form-config-model-name" title={activeTag.model}>
+                  {activeTag.model}
+                </span>
               </div>
-              <div class="ds-setting-control">
-                <label class="ds-switch">
+              <div class="provider-form-config-actions">
+                {activeProbeResult && (
+                  <span
+                    class={'provider-form-probe-pill ' + (activeProbeResult.ok ? 'ok' : 'bad')}
+                    title={activeProbeResult.error || (activeProbeResult.ok ? `${activeProbeResult.latencyMs} ms` : undefined)}
+                    aria-label={activeProbeResult.ok ? `${activeProbeResult.latencyMs} ms` : t('settings.probeFailedShort')}
+                  >
+                    {activeProbeResult.ok ? `${activeProbeResult.latencyMs} ms` : t('settings.probeFailedShort')}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  class="provider-form-probe-trigger"
+                  disabled={probing || !selectedAccount || !activeTag.model.trim()}
+                  title={t('settings.probeHint')}
+                  aria-label={t('settings.probe')}
+                  onClick={() => void runProbe()}
+                >
+                  <ProbeGlyph />
+                  <span>{probing ? '…' : t('settings.probe')}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="provider-form-fields-group">
+              {endpointChoices.length > 0 && (
+                <div class="provider-form-inline-row">
+                  <span class="provider-form-field-label">{t('settings.endpoint')}</span>
+                  <div class="provider-form-inline-control">
+                    {endpointChoices.length === 1 ? (
+                      <div
+                        class="provider-endpoint-static"
+                        title={`${formatProtocolShortLabel(endpointChoices[0]!.protocol)} · ${endpointChoices[0]!.label}`}
+                      >
+                        <EndpointOptionLabel
+                          protocol={endpointChoices[0]!.protocol}
+                          baseUrl={endpointChoices[0]!.label}
+                        />
+                      </div>
+                    ) : (
+                      <Select
+                        portal
+                        searchable
+                        class="provider-endpoint-select"
+                        ariaLabel={t('settings.endpoint')}
+                        value={endpointValue}
+                        options={unifiedEndpointOptions}
+                        onChange={(value) => updateTagEndpoint(activeTag.key, value)}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div class="provider-form-inline-row">
+                <span class="provider-form-field-label">{t('settings.contextWindowInput')}</span>
+                <div class="provider-form-inline-control">
+                  <ContextWindowControl
+                    portal
+                    searchable
+                    value={draft.contextWindow}
+                    onChange={(value) => {
+                      markTouched('contextWindow');
+                      setContextWindow(value);
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div class="provider-form-inline-row">
+                <span class="provider-form-field-label">{t('settings.maxTokensOutput')}</span>
+                <div class="provider-form-inline-control">
+                  <div class="provider-form-token-select">
+                    <Select
+                      portal
+                      searchable
+                      ariaLabel={t('settings.maxTokensOutput')}
+                      value={draft.maxTokens === '' ? 'custom' : MAX_OUTPUT_PRESETS.includes(Number(draft.maxTokens)) ? String(draft.maxTokens) : 'custom'}
+                      options={[
+                        ...MAX_OUTPUT_PRESETS.map((value) => ({ value: String(value), label: fmtMaxTokens(value) })),
+                        { value: 'custom', label: t('settings.customTokens') },
+                      ]}
+                      onChange={(value) => {
+                        markTouched('maxTokens');
+                        if (value === 'custom') {
+                          if (draft.maxTokens === '') setMaxTokens(DEFAULT_MAX_OUTPUT_TOKENS);
+                        } else {
+                          setMaxTokens(Number(value));
+                        }
+                      }}
+                    />
+                    <input
+                      type="number"
+                      class="menu-input provider-form-token-input"
+                      aria-label={t('settings.customTokens')}
+                      min="1"
+                      step="1"
+                      placeholder="Tokens"
+                      value={draft.maxTokens}
+                      onInput={(event) => {
+                        markTouched('maxTokens');
+                        const value = parseInt((event.target as HTMLInputElement).value, 10);
+                        setMaxTokens(isNaN(value) || value <= 0 ? '' : value);
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="provider-form-switches-group">
+              <label class="provider-form-toggle-row">
+                <span class="provider-form-field-label">{t('settings.setAsDefault')}</span>
+                <span class="ds-switch">
                   <input
                     type="checkbox"
                     class="ds-switch-input"
                     aria-label={t('settings.setAsDefault')}
-                    checked={setDefault}
-                    disabled={editing?.is_default}
-                    onChange={(e) => setSetDefault((e.target as HTMLInputElement).checked)}
+                    checked={draft.setDefault}
+                    disabled={editing?.is_default && activeTag?.selectionName === editing.name}
+                    onChange={(event) => setSetDefault((event.target as HTMLInputElement).checked)}
                   />
-                  <span class="ds-switch-track" aria-hidden="true">
-                    <span class="ds-switch-thumb" />
-                  </span>
-                </label>
-              </div>
-            </div>
+                  <span class="ds-switch-track" aria-hidden="true"><span class="ds-switch-thumb" /></span>
+                </span>
+              </label>
 
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.supportsVision')}</span>
+              <div class="provider-form-modality-grid">
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsVision ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsVision}
+                  onClick={() => {
+                    markTouched('supportsVision');
+                    setSupportsVision(!draft.supportsVision);
+                  }}
+                >
+                  <ImageCapabilityIcon size={14} />
+                  <span>{t('settings.supportsVision')}</span>
+                </button>
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsVideo ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsVideo}
+                  disabled
+                  title={t('settings.supportsVideo')}
+                >
+                  <VideoCapabilityIcon size={14} />
+                  <span>{t('settings.supportsVideo')}</span>
+                </button>
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsAudio ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsAudio}
+                  disabled
+                  title={t('settings.supportsAudio')}
+                >
+                  <AudioCapabilityIcon size={14} />
+                  <span>{t('settings.supportsAudio')}</span>
+                </button>
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsRichMedia ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsRichMedia}
+                  disabled
+                  title={t('settings.supportsRichMedia')}
+                >
+                  <RichMediaCapabilityIcon size={14} />
+                  <span>{t('settings.supportsRichMedia')}</span>
+                </button>
               </div>
-              <div class="ds-setting-control">
-                <label class="ds-switch">
-                  <input
-                    type="checkbox"
-                    class="ds-switch-input"
-                    aria-label={t('settings.supportsVision')}
-                    checked={supportsVision}
-                    onChange={(e) => {
-                      touchedRef.current.supportsVision = true;
-                      setSupportsVision((e.target as HTMLInputElement).checked);
-                    }}
-                  />
-                  <span class="ds-switch-track" aria-hidden="true">
-                    <span class="ds-switch-thumb" />
-                  </span>
-                </label>
-              </div>
-            </div>
 
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.reasoningModel')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <label class="ds-switch">
+              <label class="provider-form-toggle-row">
+                <span class="provider-form-field-label">{t('settings.reasoningModel')}</span>
+                <span class="ds-switch">
                   <input
                     type="checkbox"
                     class="ds-switch-input"
                     aria-label={t('settings.reasoningModel')}
-                    checked={reasoningModel}
-                    onChange={(e) => {
-                      touchedRef.current.reasoningModel = true;
-                      const next = (e.target as HTMLInputElement).checked;
+                    checked={draft.reasoningModel}
+                    onChange={(event) => {
+                      markTouched('reasoningModel');
+                      const next = (event.target as HTMLInputElement).checked;
                       setReasoningModel(next);
-                      if (next && !touchedRef.current.reasoningHistory) {
-                        setReasoningHistory('exclude');
-                      }
                     }}
                   />
-                  <span class="ds-switch-track" aria-hidden="true">
-                    <span class="ds-switch-thumb" />
-                  </span>
-                </label>
-              </div>
+                  <span class="ds-switch-track" aria-hidden="true"><span class="ds-switch-thumb" /></span>
+                </span>
+              </label>
             </div>
 
-            {reasoningModel && (
-              <>
-                <div class="ds-setting-row provider-form-subrow">
-                  <div class="ds-setting-info">
-                    <span class="ds-setting-title">{t('settings.reasoningEffort')}</span>
-                  </div>
-                  <div class="ds-setting-control">
-                    <div class="provider-form-effort-select">
-                      <Select
-                        portal
-                        ariaLabel={t('settings.reasoningEffort')}
-                        value={reasoningEffort}
-                        options={reasoningEffortOptions}
-                        onChange={(v) => {
-                          setReasoningEffort(v);
-                          if (v === 'off') {
-                            setBudgetEnabled(false);
-                            setThinkingBudget('');
-                            setBudgetDraft('');
-                            setBudgetEditing(false);
-                          } else if (budgetEnabled) {
-                            const nextBudget = DEFAULT_THINKING_BUDGETS[v] || 16384;
-                            setThinkingBudget(nextBudget);
-                            setBudgetDraft(String(nextBudget));
-                            setBudgetEditing(false);
-                          }
-                        }}
-                      />
-                    </div>
-                    {reasoningEffort && reasoningEffort !== 'off' && (
-                      budgetEditing ? (
-                        <span class="reasoning-budget-editing">
+            {draft.reasoningModel && (
+              <div class="provider-form-reasoning-panel">
+                <div class="provider-form-inline-row">
+                  <span class="provider-form-field-label">{t('settings.reasoningEffort')}</span>
+                  <div class="provider-form-inline-control provider-form-effort-control">
+                    <Select
+                      portal
+                      searchable
+                      ariaLabel={t('settings.reasoningEffort')}
+                      value={draft.reasoningEffort}
+                      options={reasoningEffortOptions}
+                      onChange={(value) => {
+                        setReasoningEffort(value);
+                        if (value === 'off' || value === 'none') {
+                          setBudgetEnabled(false);
+                          setThinkingBudget('');
+                        } else if (draft.budgetEnabled) {
+                          const nextBudget = DEFAULT_THINKING_BUDGETS[value] || 16384;
+                          setThinkingBudget(nextBudget);
+                        }
+                      }}
+                    />
+                    {draft.reasoningEffort && draft.reasoningEffort !== 'off' && draft.reasoningEffort !== 'none' && (
+                      <div
+                        class={'provider-form-unit-input provider-form-budget-inline' + (!draft.budgetEnabled ? ' is-disabled' : '')}
+                        title={t('settings.reasoningBudget')}
+                      >
+                        <label class="provider-form-budget-check">
                           <input
-                            ref={budgetInputRef}
-                            type="text"
-                            inputMode="numeric"
-                            class="reasoning-budget-inline-input"
-                            aria-label={t('settings.customBudget')}
-                            placeholder="16384"
-                            value={budgetDraft}
-                            onInput={(e) =>
-                              setBudgetDraft(
-                                (e.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, 7),
-                              )
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                commitBudgetEdit();
-                              } else if (e.key === 'Escape') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                cancelBudgetEdit();
+                            type="checkbox"
+                            class="provider-form-budget-checkbox"
+                            aria-label={t('settings.reasoningBudget')}
+                            checked={draft.budgetEnabled}
+                            onChange={(event) => {
+                              const checked = (event.target as HTMLInputElement).checked;
+                              if (checked) {
+                                const fallback = DEFAULT_THINKING_BUDGETS[draft.reasoningEffort] || 16384;
+                                updateDraft({
+                                  budgetEnabled: true,
+                                  thinkingBudget: draft.thinkingBudget !== '' && Number(draft.thinkingBudget) > 0
+                                    ? draft.thinkingBudget
+                                    : fallback,
+                                });
+                                window.requestAnimationFrame(() => budgetInputRef.current?.focus());
+                              } else {
+                                updateDraft({ budgetEnabled: false, thinkingBudget: '' });
                               }
                             }}
-                            onBlur={commitBudgetEdit}
                           />
-                          <span class="reasoning-budget-unit" aria-hidden="true">tokens</span>
-                        </span>
-                      ) : budgetEnabled && typeof thinkingBudget === 'number' && thinkingBudget > 0 ? (
-                        <button
-                          type="button"
-                          class="effort-budget-capsule-btn is-custom-value"
-                          onClick={startBudgetEdit}
-                          title={t('settings.customBudget')}
-                        >
-                          <span class="budget-btn-check">✓</span>
-                          <span class="reasoning-budget-value">{thinkingBudget.toLocaleString()}</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          class="effort-budget-capsule-btn"
-                          onClick={startBudgetEdit}
-                        >
-                          <span class="budget-btn-check">+</span>
-                          <span>{t('settings.customBudget')}</span>
-                        </button>
-                      )
+                          <span class="provider-form-budget-check-box" aria-hidden="true">
+                            {draft.budgetEnabled && <CheckGlyph size={10} />}
+                          </span>
+                        </label>
+                        {draft.budgetEnabled ? (
+                          <>
+                            <input
+                              ref={budgetInputRef}
+                              type="number"
+                              inputMode="numeric"
+                              class="provider-form-unit-input-field"
+                              aria-label={t('settings.reasoningBudget')}
+                              placeholder={String(DEFAULT_THINKING_BUDGETS[draft.reasoningEffort] || 16384)}
+                              min="1024"
+                              step="1024"
+                              value={draft.thinkingBudget}
+                              onInput={(event) => {
+                                const raw = (event.target as HTMLInputElement).value;
+                                const parsed = Number(raw);
+                                setThinkingBudget(raw && Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : '');
+                              }}
+                              onBlur={() => {
+                                if (typeof draft.thinkingBudget === 'number' && draft.thinkingBudget > 0) {
+                                  setThinkingBudget(Math.max(1024, draft.thinkingBudget));
+                                }
+                              }}
+                            />
+                            <span class="provider-form-unit-suffix" aria-hidden="true">tokens</span>
+                          </>
+                        ) : (
+                          <span class="provider-form-budget-placeholder">
+                            {t('settings.reasoningBudgetOptional')}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {recommendedReasoningLevels && (
+                      <button
+                        type="button"
+                        class="provider-form-levels-pill"
+                        onClick={() => setUseFullReasoningLevels(!draft.useFullReasoningLevels)}
+                      >
+                        {draft.useFullReasoningLevels
+                          ? t('settings.useRecommendedReasoningLevels')
+                          : t('settings.useFullReasoningLevels')}
+                      </button>
                     )}
                   </div>
                 </div>
 
-                <div class="ds-setting-row provider-form-subrow">
-                  <div class="ds-setting-info">
-                    <span class="ds-setting-title">{t('settings.historyInclude')}</span>
-                  </div>
-                  <div class="ds-setting-control">
-                    <label class="ds-switch">
-                      <input
-                        type="checkbox"
-                        class="ds-switch-input"
-                        aria-label={t('settings.historyInclude')}
-                        checked={reasoningHistory === 'include'}
-                        onChange={(e) => {
-                          setReasoningHistory((e.target as HTMLInputElement).checked ? 'include' : 'exclude');
-                          touchedRef.current.reasoningHistory = true;
-                        }}
-                      />
-                      <span class="ds-switch-track" aria-hidden="true">
-                        <span class="ds-switch-thumb" />
-                      </span>
-                    </label>
-                  </div>
-                </div>
-
-                {recommendedReasoningLevels && (
-                  <div class="ds-setting-row provider-form-subrow provider-form-hint-row">
-                    <div class="ds-setting-info">
-                      <span class="ds-setting-desc">
-                        {useFullReasoningLevels
-                          ? t('settings.reasoningLevelsBuiltinHint')
-                          : t('settings.reasoningLevelsRecommendedHint')}
-                      </span>
-                    </div>
-                    <div class="ds-setting-control">
-                      <button
-                        type="button"
-                        class="reasoning-levels-tag-btn"
-                        onClick={() => setUseFullReasoningLevels((v) => !v)}
-                      >
-                        {useFullReasoningLevels
-                          ? t('settings.useRecommendedReasoningLevels')
-                          : t('settings.useFullReasoningLevels')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </>
+                <label class="provider-form-toggle-row provider-form-reasoning-toggle">
+                  <span class="provider-form-field-label">{t('settings.historyInclude')}</span>
+                  <span class="ds-switch">
+                    <input
+                      type="checkbox"
+                      class="ds-switch-input"
+                      aria-label={t('settings.historyInclude')}
+                      checked={draft.reasoningHistory === 'include'}
+                      onChange={(event) => {
+                        setReasoningHistory((event.target as HTMLInputElement).checked ? 'include' : 'exclude');
+                        markTouched('reasoningHistory');
+                      }}
+                    />
+                    <span class="ds-switch-track" aria-hidden="true"><span class="ds-switch-thumb" /></span>
+                  </span>
+                </label>
+              </div>
             )}
-          </div>
-        </section>
+          </section>
+        )}
 
         {error && (
           <div class="modal-error">
-            {(isEdit ? t('settings.updateFailed') : t('settings.addFailed'))}: {error}
+            {isEdit ? t('settings.updateFailed') : t('settings.addFailed')}: {error}
           </div>
         )}
       </div>
     </SettingsModal>
+
+    {editingAccount && (
+      <AccountFormDialog
+        editing={editingAccount}
+        catalog={catalog}
+        endpoints={endpoints}
+        zIndex={100020}
+        onClose={() => setEditingAccount(null)}
+        onSaved={(savedAccountId) => {
+          setEditingAccount(null);
+          capabilityMemoRef.current.clear();
+          setProbeResults({});
+          setFetchStatus(null);
+          if (savedAccountId && savedAccountId !== account) {
+            setAccount(savedAccountId);
+            setCandidates([]);
+          }
+          void onConfigUpdated?.(savedAccountId);
+        }}
+      />
+    )}
+    </>
   );
 }
 

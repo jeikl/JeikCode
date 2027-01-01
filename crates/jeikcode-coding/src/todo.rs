@@ -23,7 +23,7 @@ use jeikcode_kernel::message::{Conversation, Message, Role};
 /// per real-user turn (and the kernel `max_continuations` fuse bounds it), so it can never spin.
 const TODO_COMPLETION_NUDGE_PREFIX: &str = "Before you finish: the task list still has open items.";
 
-fn format_completion_nudge(todos: &[TodoItem]) -> String {
+fn format_completion_nudge(todos: &[TodoItem], request_user_input_enabled: bool) -> String {
     let open_items = todos
         .iter()
         .enumerate()
@@ -31,19 +31,25 @@ fn format_completion_nudge(todos: &[TodoItem]) -> String {
         .map(|(i, t)| format!("{} {}. {}", todo_glyph(t.status, false), i + 1, t.content))
         .collect::<Vec<_>>()
         .join("\n");
+    let ask_guidance = if request_user_input_enabled {
+        "and call `request_user_input` when appropriate to inquire about user intent."
+    } else {
+        "and ask the user directly in plain text to confirm their intent."
+    };
 
     format!(
         "{TODO_COMPLETION_NUDGE_PREFIX}\n\
 The following items are NOT completed yet:\n\
 {open_items}\n\n\
 Guidance:\n\
-1. If not done: If the user previously instructed you to complete all tasks, continue driving forward to finish the remaining tasks. If there are uncertainties, items requiring approval or confirmation, or tasks lacking clear intent to proceed, you may stop without completing the remaining tasks, briefly explain to the user, and call `request_user_input` when appropriate to inquire about user intent.\n\
+1. If not done: If the user previously instructed you to complete all tasks, continue driving forward to finish the remaining tasks. If there are uncertainties, items requiring approval or confirmation, or tasks lacking clear intent to proceed, you may stop without completing the remaining tasks, briefly explain to the user, {ask_guidance}\n\
 2. If actually completed: Mark all task items as completed via `update` (or emit a new `plan`), and conclude this turn with a concise single sentence."
     )
 }
 
 pub struct TodoHook {
     live: Option<TodoLive>,
+    request_user_input_enabled: bool,
 }
 
 impl Drop for TodoHook {
@@ -62,11 +68,22 @@ impl Default for TodoHook {
 
 impl TodoHook {
     pub fn new() -> Self {
-        Self { live: None }
+        Self {
+            live: None,
+            request_user_input_enabled: true,
+        }
     }
 
     pub fn with_live(live: TodoLive) -> Self {
-        Self { live: Some(live) }
+        Self {
+            live: Some(live),
+            request_user_input_enabled: true,
+        }
+    }
+
+    pub fn with_request_user_input_enabled(mut self, enabled: bool) -> Self {
+        self.request_user_input_enabled = enabled;
+        self
     }
 
     fn sync_live(&self, todos: &[TodoItem]) {
@@ -187,7 +204,10 @@ impl LifecycleHooks for TodoHook {
         {
             return None;
         }
-        Some(format_completion_nudge(&todos))
+        Some(format_completion_nudge(
+            &todos,
+            self.request_user_input_enabled,
+        ))
     }
 
     /// 大轮结束。只有清单已经全部完成时才清掉内存里的实时副本。
@@ -642,6 +662,41 @@ mod tests {
         assert!(
             fixture.live_items().is_empty(),
             "pre_request on next turn must not resurrect completed checklist from prior turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_nudge_adapts_to_request_user_input_availability() {
+        let fixture = BoardFixture::new("nudge-ask-gate");
+        fixture.set_items(&[("finish step", TodoStatus::InProgress)]);
+        let convo = convo_with(vec![
+            Message::user("do it"),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo hi"}"#.into(),
+                }],
+            ),
+        ]);
+
+        let with_tool = fixture
+            .hook
+            .offer_continuation(&convo)
+            .await
+            .expect("should nudge with open todo");
+        assert!(with_tool.contains("call `request_user_input`"));
+
+        let hook_without_tool =
+            TodoHook::with_live(fixture.live.clone()).with_request_user_input_enabled(false);
+        let without_tool = hook_without_tool
+            .offer_continuation(&convo)
+            .await
+            .expect("should nudge with open todo");
+        assert!(!without_tool.contains("request_user_input"));
+        assert!(
+            without_tool.contains("ask the user directly in plain text to confirm their intent.")
         );
     }
 }

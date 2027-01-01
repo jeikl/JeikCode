@@ -9,10 +9,19 @@
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/inputHistory';
-import { stripExtendedPathPrefix } from '../lib/displayPath';
+import { isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
 import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard, ESC_STOP_CONFIRM_WINDOW_MS, hasModelOutputSinceLastUser, lastUserMessageIsSteer } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
-import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
+import {
+  collapseComposerTextarea,
+  doesDraftExceedSingleLine,
+  estimateCompactSingleLineCapacity,
+  isTouchSoftKeyboardDevice,
+  measureElementTextWidth,
+  resizeComposerTextarea,
+  shouldMobileComposerBeCompact,
+} from '../lib/composerLayout';
+import { isSoftKeyboardOpen, subscribeSoftKeyboardOpen } from '../lib/viewport';
 
 /** First paint / page size for long transcripts. Older messages load on demand.
  *  Hard cap: a tail must not grow past this when the cut falls mid-turn.
@@ -78,7 +87,7 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, watchSessionView, SSEEvent, type SessionViewFrame, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, watchSessionView, SSEEvent, type SessionViewFrame, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, pickDirectoryWithFallback, checkFsPath, stageLocalSessionFile, readDesktopDroppedFile, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
 import {
   sessionViewStore,
   type SessionViewSnapshot,
@@ -119,6 +128,7 @@ import { anchorForSteer, decideSteerPaint } from '../lib/steerAnchor';
 import { imagesToPending, pendingImageData, sameImageSet } from '../lib/imageIdentity';
 import { collectImageSrcs } from '../lib/imageGallery';
 import { formatArgs } from '../lib/toolArgs';
+import { unwrapMcpDisplayEvent, unwrapMcpHistoryMessage } from '../lib/mcpDisplay';
 import { detachUnfinishedTodoFromLatestAssistant, freezeTodosIntoLastAssistant } from '../lib/todoMessages';
 import {
   cacheMissingSettledAssistant,
@@ -135,6 +145,7 @@ import { QueuedMessageCard } from './chat/QueuedMessageCard';
 import { StatusRow } from './chat/StatusRow';
 import { NoticeCard } from './chat/NoticeCard';
 import { AttachmentTray } from './chat/AttachmentTray';
+import { CwdPicker } from './CwdPicker';
 import { SlashMenu } from './chat/SlashMenu';
 import { AtMentionMenu } from './chat/AtMentionMenu';
 import { JumpToBottomButton } from './chat/JumpToBottomButton';
@@ -150,12 +161,14 @@ import { TaskActionsContext, type OpenTaskLogPayload, type TaskActionsContextVal
 import { backgroundKindToToolStatus } from '../lib/toolRows';
 import { highlightText } from './chat/highlight';
 import { DiffStatBadge, ToolArgPreview, ToolStatusIcon } from './chat/ToolBits';
-import { ConfirmDialog } from './ConfirmDialog';
+import { AlertTriangle } from 'lucide-react';
+import { ConfirmDialog, type ConfirmDialogIcon } from './ConfirmDialog';
 import { showToast } from './Toast';
 import {
   loadComposerDraft,
   saveComposerDraft,
   clearComposerDraft,
+  getComposerDraftKey,
   loadBubbleEditDraft,
   saveBubbleEditDraft,
   clearBubbleEditDraft,
@@ -233,7 +246,6 @@ import {
   MAX_IMAGE_MB,
   MAX_TOTAL_IMAGE_BASE64_BYTES,
   MAX_TOTAL_IMAGE_MB,
-  ACCEPTED_IMAGE_INPUT_ACCEPT,
   adaptiveImageBudget,
   appendImagesWithinBudget,
   countPending,
@@ -241,11 +253,14 @@ import {
   formatUserMessageWithAttachments,
   imageBase64Bytes,
   isImageFile,
+  isImageFileName,
   looksLikeHeif,
   normalizeMimeType,
+  partitionDroppedDataTransfer,
   type PendingAttach,
   type PendingFile,
   type PendingImage,
+  type PendingLocalPath,
 } from '../lib/attachments';
 import {
   collectClipboardFiles,
@@ -286,6 +301,7 @@ import {
   isWritingTool,
   isViewOnlyShellDiff,
   computeToolDiffStats,
+  frontendToolAlias,
   type DiffPreviewLine,
 } from '../lib/toolDisplay';
 import {
@@ -321,6 +337,7 @@ import {
   updateSessionCacheMeta,
 } from '../lib/sessionCache';
 import { gitStore, type GitProjectState } from '../lib/gitStore';
+import { registerPerfCacheStats } from '../lib/perfMonitor';
 import { isInternalHistoryAssistantMessage } from '../lib/historyMessages';
 import { legacyUserTextsMatch as userTextsMatch, resolveEditable, resolveInternal, resolveUserDisplayText, stripInjectedRemindersForDisplay, stripSteerEnvelopeForDisplay, visibleUserText } from '../lib/wire/legacy';
 import {
@@ -460,7 +477,6 @@ import {
   stampUserClientInputId,
   stampUserSourceIndex,
   steerInsertAfterAnchor,
-  visibleToolChunk,
   withAssistantIdentity,
   type TurnUserAnchor,
 } from '../lib/sessionProjection';
@@ -536,6 +552,8 @@ interface ChatProps {
    *  （用户在 POST 飞行期间已切到别的会话时必须用这个模式，否则视图会被拽回）。 */
   onSessionId: (id: string, opts?: { claimView?: boolean }) => void;
   cwd: string;
+  /** 当前项目的稳定 hash，用于隔离尚未分配 session id 的新建草稿。 */
+  projectHash?: string;
   projects?: ProjectInfo[];
   onSelectSession?: (session: SessionMetaWithProject) => void;
   onPermission: (req: PermissionRequestEvent) => void;
@@ -612,6 +630,7 @@ export function Chat({
   liveRunning = false,
   onSessionId,
   cwd,
+  projectHash = '',
   projects = [],
   onSelectSession,
   onPermission,
@@ -684,7 +703,9 @@ export function Chat({
     },
     [],
   );
-  const initialDraft = loadComposerDraft(sessionId);
+  const composerDraftScope = { projectHash, cwd };
+  const composerDraftScopeRef = useRef(composerDraftScope);
+  const initialDraft = loadComposerDraft(sessionId, composerDraftScope);
   const [input, setInput] = useState(() => initialDraft?.text ?? '');
   const inputRef = useRef(input);
   inputRef.current = input;
@@ -958,7 +979,10 @@ export function Chat({
     if (next) {
       startTurnClock(undefined, explicitStartTs);
       lastLiveContentRef.current = serverNowMs();
-    } else finishTurnClock(opts);
+    } else {
+      finishTurnClock(opts);
+      clearPreparingTools(activeIdRef.current);
+    }
     busyRef.current = next;
     setBusy(next);
   }
@@ -1676,6 +1700,103 @@ export function Chat({
   const pendingSteersRef = useRef(pendingSteers);
   pendingSteersRef.current = pendingSteers;
   const pendingSteersBySessionRef = useRef(new Map<string, PendingLiveSteer[]>());
+  type PreparingToolCall = {
+    index: number;
+    id?: string;
+    name?: string;
+    argChars: number;
+    hint?: string;
+    messageId?: string;
+  };
+  const [preparingTools, setPreparingTools] = useState<PreparingToolCall[]>([]);
+  const preparingToolsBySessionRef = useRef(new Map<string, PreparingToolCall[]>());
+  function setPreparingToolsForSession(sid: string | null | undefined, next: PreparingToolCall[]) {
+    if (!sid) return;
+    if (next.length > 0) preparingToolsBySessionRef.current.set(sid, next);
+    else preparingToolsBySessionRef.current.delete(sid);
+    if (activeIdRef.current === sid) setPreparingTools(next);
+  }
+  function upsertPreparingTool(
+    sid: string | null | undefined,
+    frame: {
+      index: number;
+      id?: string;
+      name?: string;
+      arg_chars: number;
+      hint?: string;
+      message_id?: string;
+    },
+  ) {
+    if (!sid) return;
+    const rawPrev = preparingToolsBySessionRef.current.get(sid) ?? [];
+    // 若进入新的 assistant 消息轮次，丢弃上一轮残留的 preparing 项。
+    const prev =
+      frame.message_id && rawPrev.some((item) => item.messageId && item.messageId !== frame.message_id)
+        ? []
+        : rawPrev;
+    const idx = prev.findIndex((item) => item.index === frame.index);
+    const prevItem = idx >= 0 ? prev[idx] : undefined;
+    const entry: PreparingToolCall = {
+      index: frame.index,
+      id: frame.id ?? prevItem?.id,
+      name: frame.name ?? prevItem?.name,
+      argChars: frame.arg_chars,
+      hint: frame.hint ?? prevItem?.hint,
+      messageId: frame.message_id ?? prevItem?.messageId,
+    };
+    const next =
+      idx >= 0
+        ? prev.map((item, i) => (i === idx ? { ...item, ...entry } : item))
+        : [...prev, entry].sort((a, b) => a.index - b.index);
+    setPreparingToolsForSession(sid, next);
+  }
+  function removePreparingToolOnStart(
+    sid: string | null | undefined,
+    id: string,
+    name: string,
+  ) {
+    if (!sid) return;
+    const prev = preparingToolsBySessionRef.current.get(sid);
+    if (!prev || prev.length === 0) return;
+    const matchById = prev.findIndex((item) => item.id && item.id === id);
+    const matchByName =
+      matchById >= 0 ? matchById : prev.findIndex((item) => item.name && item.name === name);
+    const dropIdx =
+      matchByName >= 0
+        ? matchByName
+        : prev.length === 1 && !prev[0]!.id && !prev[0]!.name
+          ? 0
+          : -1;
+    if (dropIdx < 0) return;
+    setPreparingToolsForSession(
+      sid,
+      prev.filter((_, i) => i !== dropIdx),
+    );
+  }
+  function prunePreparingToolsForMessage(
+    sid: string | null | undefined,
+    messageId: string | undefined,
+  ) {
+    if (!sid || !messageId) return;
+    const prev = preparingToolsBySessionRef.current.get(sid);
+    if (!prev || prev.length === 0) return;
+    if (prev.some((item) => item.messageId && item.messageId !== messageId)) {
+      const kept = prev.filter((item) => !item.messageId || item.messageId === messageId);
+      setPreparingToolsForSession(sid, kept);
+    }
+  }
+  function clearPreparingTools(sid: string | null | undefined) {
+    if (!sid) {
+      setPreparingTools([]);
+      return;
+    }
+    preparingToolsBySessionRef.current.delete(sid);
+    if (activeIdRef.current === sid) setPreparingTools([]);
+  }
+  function formatPreparingChars(count: number): string {
+    if (count >= 1000) return `${(count / 1000).toFixed(1)}K`;
+    return String(count);
+  }
   // 已被内核 fold（`steered` 回执）的转向指纹，保留到本回合终态。
   // 终态判断排队卡是否已经并入本轮时必须先看这份账本：画布可能因刷新/缓存落后丢了气泡，
   // 但内核确实已经消费过这条转向；只看画布会把它当成未发送再 drain 一遍，
@@ -1745,7 +1866,38 @@ export function Chat({
   const tokensAuthoritativeRef = useRef(false);
   const lastUserTokensRef = useRef(0);
   const [showTokenDetails, setShowTokenDetails] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(() => isSoftKeyboardOpen());
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const inputBoxRef = useRef<HTMLDivElement>(null);
+  const [composerBoxWidth, setComposerBoxWidth] = useState(0);
+  const prevSoftKeyboardOpenRef = useRef(softKeyboardOpen);
+  useEffect(() => {
+    setSoftKeyboardOpen(isSoftKeyboardOpen());
+    return subscribeSoftKeyboardOpen((open) => {
+      setSoftKeyboardOpen(open);
+    });
+  }, []);
+  // 移动端手动收起软键盘时（如 Android 返回键/收起键）浏览器往往不会 blur textarea；
+  // 视觉上已立即随 softKeyboardOpen=false 收缩，这里延迟一拍确认键盘确实收起后清除残留焦点，
+  // 避免收起态遗留闪烁光标与 focus-within 高亮环，同时不误伤输入法面板瞬时切换。
+  useEffect(() => {
+    const wasOpen = prevSoftKeyboardOpenRef.current;
+    prevSoftKeyboardOpenRef.current = softKeyboardOpen;
+    if (!wasOpen || softKeyboardOpen || !isMobileComposer()) return;
+    const timer = window.setTimeout(() => {
+      if (isSoftKeyboardOpen()) return;
+      const ta = textareaRef.current;
+      if (ta && document.activeElement === ta) {
+        ta.blur();
+      }
+      setComposerFocused(false);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [softKeyboardOpen]);
   const tokenPopoverRef = useRef<HTMLDivElement>(null);
+  const tokenTriggerRef = useRef<HTMLButtonElement>(null);
+  const [tokenPopoverPos, setTokenPopoverPos] = useState<Record<string, string> | null>(null);
   const [contextBreakdown, setContextBreakdown] = useState<ContextBreakdown | null>(null);
   const contextBreakdownCacheRef = useRef<Map<string, ContextBreakdown>>(new Map());
 
@@ -1769,6 +1921,8 @@ export function Chat({
       prompt: 0,
       systemPrompt: 0,
       userPrompt: 0,
+      skillsPrompt: 0,
+      mcpPrompt: 0,
       toolDefs: 0,
       userRequest: 0,
       modelOutput: 0,
@@ -2425,7 +2579,11 @@ export function Chat({
   useEffect(() => {
     if (!showTokenDetails) return;
     const handleClickOutside = (e: MouseEvent) => {
-      if (tokenPopoverRef.current && !tokenPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        tokenPopoverRef.current && !tokenPopoverRef.current.contains(target) &&
+        !(tokenTriggerRef.current && tokenTriggerRef.current.contains(target))
+      ) {
         setShowTokenDetails(false);
       }
     };
@@ -2437,6 +2595,68 @@ export function Chat({
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showTokenDetails]);
+
+  // 智能视口避让定位：渲染到 body portal 并按触发按钮与 zoom 归一化，防止被左侧栏/右侧栏或窗口边缘裁切。
+  useLayoutEffect(() => {
+    if (!showTokenDetails || typeof window === 'undefined') {
+      setTokenPopoverPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const trigger = tokenTriggerRef.current;
+      if (!trigger) return;
+      const zoom = getPageZoom() || 1.0;
+      const vv = window.visualViewport;
+      const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+      const vpTop = (vv?.offsetTop ?? 0) / zoom;
+      const vpWidth = (vv?.width ?? window.innerWidth) / zoom;
+      const vpHeight = (vv?.height ?? window.innerHeight) / zoom;
+      const layoutVh = window.innerHeight / zoom;
+      const rect = trigger.getBoundingClientRect();
+      const margin = 10;
+      const gap = 10;
+      const width = Math.min(316, vpWidth - margin * 2);
+      const triggerCenterX = (rect.left + rect.right) / (2 * zoom);
+      const left = Math.max(vpLeft + margin, Math.min(triggerCenterX - width / 2, vpLeft + vpWidth - margin - width));
+      const spaceAbove = rect.top / zoom - vpTop - margin - gap;
+      const spaceBelow = vpTop + vpHeight - rect.bottom / zoom - margin - gap;
+      if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
+        setTokenPopoverPos({
+          position: 'fixed',
+          left: `${Math.round(left)}px`,
+          right: 'auto',
+          top: 'auto',
+          bottom: `${Math.round(layoutVh - rect.top / zoom + gap)}px`,
+          width: `${Math.round(width)}px`,
+          maxHeight: `${Math.max(160, Math.min(480, Math.floor(spaceAbove)))}px`,
+        });
+      } else {
+        setTokenPopoverPos({
+          position: 'fixed',
+          left: `${Math.round(left)}px`,
+          right: 'auto',
+          bottom: 'auto',
+          top: `${Math.round(rect.bottom / zoom + gap)}px`,
+          width: `${Math.round(width)}px`,
+          maxHeight: `${Math.max(160, Math.min(480, Math.floor(spaceBelow)))}px`,
+        });
+      }
+    };
+    updatePosition();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('jeikcode:zoom_change', updatePosition);
+    vv?.addEventListener('resize', updatePosition);
+    vv?.addEventListener('scroll', updatePosition);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('jeikcode:zoom_change', updatePosition);
+      vv?.removeEventListener('resize', updatePosition);
+      vv?.removeEventListener('scroll', updatePosition);
     };
   }, [showTokenDetails]);
 
@@ -2480,6 +2700,7 @@ export function Chat({
     startedAt?: number | null,
   ) {
     if (!targetSid) return;
+    modelPerfStore.setCompacting(targetSid, compacting);
     let phaseStartedAt: number | null = null;
     if (compacting) {
       // 同一 pass 的重复事件（activity / session_status / runtime 恢复）保留最早起点。
@@ -3252,6 +3473,9 @@ export function Chat({
   const providerRef = useRef<string | null>(provider);
   providerRef.current = provider;
   const providerPinnedRef = useRef(false);
+  const providerOwnerSessionIdRef = useRef<string | null>(sessionId ?? null);
+  const prevLayoutSessionIdRef = useRef<string | null>(sessionId ?? null);
+  const providerResetInLayoutRef = useRef(false);
   const NEW_SESSION_PROVIDER_KEY = '__new__';
   const providerCacheRef = useRef(new Map<string, string>());
   const NEW_SESSION_MODE_KEY = '__new__';
@@ -3506,6 +3730,8 @@ export function Chat({
   const [bubbleEditDraft, setBubbleEditDraft] = useState<BubbleEditDraft | null>(() => initialBubbleDraft);
   const isFirstMountRef = useRef(true);
   const nativeFileInputRef = useRef<HTMLInputElement>(null);
+  const attachFolderPickInFlightRef = useRef(false);
+  const [attachFolderPickerOpen, setAttachFolderPickerOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
@@ -3517,7 +3743,7 @@ export function Chat({
     danger?: boolean;
     confirmLabel?: string;
     cancelLabel?: string;
-    icon?: string;
+    icon?: ConfirmDialogIcon;
     onConfirm: () => Promise<void> | void;
   }>({
     open: false,
@@ -3539,7 +3765,7 @@ export function Chat({
   // The /skills command opens a pure skills browser (no commands). Set while that
   // browser is showing; cleared as soon as the user types (normal mixed filtering).
   const [slashSkillsOnly, setSlashSkillsOnly] = useState(false);
-  const [hashReferences, setHashReferences] = useState<{ label: string; project_hash: string; session_id?: string }[]>(() => loadComposerDraft(sessionId)?.references ?? []);
+  const [hashReferences, setHashReferences] = useState<{ label: string; project_hash: string; session_id?: string }[]>(() => loadComposerDraft(sessionId, composerDraftScope)?.references ?? []);
   const hashReferencesRef = useRef(hashReferences);
   hashReferencesRef.current = hashReferences;
   const [hashOpen, setHashOpen] = useState(false);
@@ -3660,7 +3886,7 @@ export function Chat({
         text: input,
         references: hashReferences,
         images: pendingImageData(pendingAttach),
-      });
+      }, composerDraftScope);
     }
   }, [input, pendingAttach, sessionId, hashReferences]);
   const slashRef = useRef<HTMLDivElement>(null);
@@ -4482,7 +4708,13 @@ export function Chat({
     // 而是工具每次执行同步提交的实时真值。
     if (effectiveProjectHash) {
       const todoEpochAtPull = todoLiveEpoch(loadId);
-      pullSession({ projectHash: effectiveProjectHash, sessionId: loadId, mode: 'snapshot', limit: HISTORY_PAGE }).then((detail) => {
+      pullSession({
+        projectHash: effectiveProjectHash,
+        sessionId: loadId,
+        mode: 'snapshot',
+        limit: HISTORY_PAGE,
+        signal: watchAbort.signal,
+      }).then((detail) => {
         if (
           activeIdRef.current === loadId &&
           sessionGenerationRef.current === loadGeneration &&
@@ -5637,6 +5869,10 @@ export function Chat({
   }
   // Cache of session messages, used to preserve in-progress streaming turns when switching sessions.
   const messageCacheRef = useRef<SessionStoreMap<Message>>(new SessionStoreMap<Message>());
+  useEffect(
+    () => registerPerfCacheStats('chat_message_cache', () => messageCacheRef.current.getStats()),
+    [],
+  );
   /** 每个会话已水合到的后端 revision；写缓存前用它做闸门，旧快照不得覆盖新快照。 */
   const cacheRevisionBySessionRef = useRef<Map<string, number>>(new Map());
   // Mirror of messages state to read the latest value without dependency tracking.
@@ -6196,25 +6432,70 @@ export function Chat({
   const artifactFenceLenRef = useRef(3);
   const artifactOpenBySessionRef = useRef<Map<string, number>>(new Map());
 
+  // 切会话前在绘制前同步重置模型选择，防止新建页先闪现上一个会话的模型。
+  useLayoutEffect(() => {
+    const prevLayoutId = prevLayoutSessionIdRef.current;
+    prevLayoutSessionIdRef.current = sessionId;
+    if (prevLayoutId === sessionId) return;
+    // `session_assigned` already bound `activeIdRef` to a brand-new turn; keep
+    // the model that turn was sent with instead of resetting to default.
+    if (sessionId !== null && activeIdRef.current === sessionId) {
+      providerOwnerSessionIdRef.current = sessionId;
+      return;
+    }
+    if (prevLayoutId && providerOwnerSessionIdRef.current === prevLayoutId && providerRef.current) {
+      providerCacheRef.current.set(prevLayoutId, providerRef.current);
+    }
+    providerOwnerSessionIdRef.current = sessionId;
+    providerResetInLayoutRef.current = true;
+    if (sessionId === null) {
+      providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+      setProvider(defaultProviderName());
+      providerPinnedRef.current = false;
+      return;
+    }
+    const cachedProvider = providerCacheRef.current.get(sessionId);
+    if (cachedProvider) {
+      setProvider(cachedProvider);
+      providerPinnedRef.current = true;
+      return;
+    }
+    const preferred = activeSession?.id === sessionId ? activeSession.preferred_model : null;
+    if (preferred) {
+      setProvider(preferred);
+      providerCacheRef.current.set(sessionId, preferred);
+      providerPinnedRef.current = true;
+      return;
+    }
+    setProvider(defaultProviderName());
+    providerPinnedRef.current = false;
+  }, [sessionId, projectHash, cwd]);
+
   // 切换/恢复会话时重置画布并加载历史。依赖 project_hash：刷新后 sessionId 先于
   // 元数据就绪，此时只显示提示；待 App 从会话列表回填 project_hash，本 effect 因
   // 依赖变化重跑，再真正拉取历史。
   useEffect(() => {
-    // 会话 id 变化（外部切换 / 新建按钮）才重置画布。本 Chat 自建会话首条消息完成后
+    const previousDraftScope = composerDraftScopeRef.current;
+    const newDraftScopeChanged = sessionId === null &&
+      getComposerDraftKey(null, previousDraftScope) !== getComposerDraftKey(null, composerDraftScope);
+    composerDraftScopeRef.current = composerDraftScope;
+    // 会话 id 变化或新建页项目变化才重置画布。本 Chat 自建会话首条消息完成后
     // sessionId 变成自己的 id（activeIdRef 已同步），不重置，以免清空刚看到的对话。
-    if (sessionId !== activeIdRef.current) {
+    if (sessionId !== activeIdRef.current || newDraftScopeChanged) {
       blockQueueDrainRef.current = true;
       const prevId = activeIdRef.current;
+      const providerResetInLayout = providerResetInLayoutRef.current;
+      providerResetInLayoutRef.current = false;
       if (!isFirstMountRef.current) {
         saveComposerDraft(prevId, {
           text: inputRef.current,
           references: hashReferencesRef.current,
           images: pendingImageData(pendingAttachRef.current),
-        });
+        }, previousDraftScope);
       } else {
         isFirstMountRef.current = false;
       }
-      if (prevId && provider) {
+      if (prevId && provider && providerOwnerSessionIdRef.current === prevId) {
         providerCacheRef.current.set(prevId, provider);
       }
       if (prevId && !globalModeRef.current) {
@@ -6349,10 +6630,24 @@ export function Chat({
       );
       compactingRef.current = nextCompacting;
       isCompactingRef.current = nextCompacting;
-      restoreProviderForSession(
-        sessionId,
-        activeSession?.id === sessionId ? activeSession.preferred_model : null,
-      );
+      // 进入新建空白会话时清掉临时草稿模型缓存，确保每次新建都从最新全局默认起步。
+      if (!providerResetInLayout) {
+        if (sessionId === null && prevId !== null) {
+          providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+        }
+        providerOwnerSessionIdRef.current = sessionId;
+        restoreProviderForSession(
+          sessionId,
+          activeSession?.id === sessionId ? activeSession.preferred_model : null,
+        );
+      } else if (
+        sessionId !== null &&
+        !providerPinnedRef.current &&
+        activeSession?.id === sessionId &&
+        activeSession.preferred_model
+      ) {
+        restoreProviderForSession(sessionId, activeSession.preferred_model);
+      }
       restoreSessionEffort(
         sessionId,
         activeSession?.id === sessionId
@@ -6373,8 +6668,8 @@ export function Chat({
         );
       }
 
-      // 恢复新会话的输入框草稿
-      const nextDraft = loadComposerDraft(sessionId);
+      // 恢复当前项目新会话的输入框草稿
+      const nextDraft = loadComposerDraft(sessionId, composerDraftScope);
       hashRequestRef.current++;
       setHashOpen(false);
       setHashProject(null);
@@ -6402,6 +6697,9 @@ export function Chat({
       } else {
         setPendingSteers([]);
       }
+      setPreparingTools(
+        sessionId ? (preparingToolsBySessionRef.current.get(sessionId) ?? []) : [],
+      );
       loadedForRef.current = null;
       const openFence = sessionId ? artifactOpenBySessionRef.current.get(sessionId) : undefined;
       artifactOpenRef.current = openFence != null;
@@ -6917,14 +7215,22 @@ export function Chat({
       }
     }
     const todoEpochAtLoad = todoLiveEpoch(loadId);
+    const loadAbort = typeof AbortController === 'function' ? new AbortController() : null;
     Promise.allSettled([
-      pullSession({ projectHash, sessionId: loadId, mode: 'snapshot', limit: HISTORY_PAGE }),
+      pullSession({
+        projectHash,
+        sessionId: loadId,
+        mode: 'snapshot',
+        limit: HISTORY_PAGE,
+        signal: loadAbort?.signal,
+      }),
       getActiveChatSessions(),
       getChatRuntime(loadId),
     ])
       .then(([sessionResult, activeResult, runtimeResult]) => {
         // Generation also covers A -> B -> A; id equality alone is insufficient.
         if (
+          loadAbort?.signal.aborted ||
           activeIdRef.current !== loadId ||
           sessionGenerationRef.current !== loadGeneration
         ) return;
@@ -7396,8 +7702,12 @@ export function Chat({
           startIdleWatch(projectHash, loadId, loadGeneration, { replayIfLive: true });
         }
       });
+    return () => {
+      loadAbort?.abort();
+    };
+    // 新建页切换项目时也必须重跑该 effect，先保存旧项目草稿，再加载目标项目草稿
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, activeSession?.project_hash]);
+  }, [sessionId, activeSession?.project_hash, projectHash, cwd]);
 
   // 侧栏/标题栏全局运行圈与聊天发送态一致化：当全局标记仍在转圈但本地发送框处于停驻态时，
   // 短暂防抖后向服务端 `/chat/runtime` 核验真伪，仍在跑则接入观察流与忙碌态，已空闲则熄灭幽灵转圈。
@@ -8023,12 +8333,16 @@ export function Chat({
       }
     };
     const pinned = typeof pinnedUserIndex === 'number';
-    for (const [rawIndex, msg] of msgs.entries()) {
+    for (const [rawIndex, rawMsg] of msgs.entries()) {
+      const msg = unwrapMcpHistoryMessage(rawMsg);
       const sourceIndex = pinned && rawIndex === 0
         ? pinnedUserIndex
         : sourceOffset + (pinned ? rawIndex - 1 : rawIndex);
       const displayOrigin = msg.internal_origin ?? msg.internalOrigin;
       const readOnly = resolveEditable(msg) === false ? true : undefined;
+      const readOnlyReason = readOnly
+        ? (displayOrigin === 'display_only' ? 'display_only' : 'archive')
+        : undefined;
       if (msg.role === 'user') {
         const internal = resolveInternal(msg);
         if (!internal && !msg.system_event) closeCompletedTurnTodos();
@@ -8075,6 +8389,7 @@ export function Chat({
           id: msg.id,
           clientInputId: msg.client_input_id,
           readOnly,
+          readOnlyReason,
           pendingInput: displayOrigin === 'pending_input' || undefined,
           ...(msg.system_event ? { systemEvent: msg.system_event } : {}),
           ...(msg.turn_root_message_id ? { turnRootMessageId: msg.turn_root_message_id } : {}),
@@ -8204,6 +8519,7 @@ export function Chat({
           turnId: msg.turn_id,
           id: msg.id,
           readOnly,
+          readOnlyReason,
           ...(msg.switch_to ? { switchTo: msg.switch_to } : {}),
           ...(msg.switch_effort ? { switchEffort: msg.switch_effort } : {}),
         });
@@ -8977,7 +9293,9 @@ export function Chat({
   const scheduleGitRefresh = (immediate = false) => {
     if (!isRightPanelVisible || rightPanelTab !== 'git') return;
     gitStore.scheduleRefresh(effectiveWorkingDir, { immediate });
-    setGitRefreshTrigger((n) => n + 1);
+    if (immediate) {
+      setGitRefreshTrigger((n) => n + 1);
+    }
   };
 
   // 终端活跃标签页数量与预览/差异标签页数量（角标与提问历史对齐）
@@ -10752,7 +11070,38 @@ export function Chat({
     }
   }
 
-  /** Switch the active provider and notify the backend immediately so default model persists and syncs. */
+  /** 切换模型/提供商时清空上一个模型的缓存命中估算基线，防止给新模型画出假缓存命中率。 */
+  const resetProviderCacheTelemetry = (targetSid: string | null) => {
+    const freshCache = createTokenCacheState();
+    tokenCacheRef.current = freshCache;
+    if (tokensRef.current) {
+      const cleared: TokenUsage = {
+        ...tokensRef.current,
+        cached: 0,
+        cached_estimated: false,
+      };
+      commitTokenUsage(cleared, freshCache, tokensAuthoritativeRef.current);
+      if (targetSid) {
+        const prevSnap = tokenUsageCacheRef.current.get(targetSid);
+        tokenUsageCacheRef.current.set(targetSid, {
+          tokens: { ...cleared },
+          cacheState: { ...freshCache },
+          authoritative: prevSnap?.authoritative ?? tokensAuthoritativeRef.current,
+          ...(prevSnap?.compacted ? { compacted: true } : {}),
+        });
+        const prevBase = tokenBaselineCacheRef.current.get(targetSid);
+        if (prevBase) {
+          tokenBaselineCacheRef.current.set(targetSid, {
+            ...prevBase,
+            tokens: { ...prevBase.tokens, cached: 0, cached_estimated: false },
+            cacheState: { ...freshCache },
+          });
+        }
+      }
+    }
+  };
+
+  /** Switch the active provider; on a new session keep it local until Send promotes global default. */
   function switchProvider(name: string) {
     providerPinnedRef.current = true;
     providerCacheRef.current.set(providerCacheKey(sessionId), name);
@@ -10762,8 +11111,29 @@ export function Chat({
       if (hash) updateSessionCacheMeta(hash, targetSid, { preferredModel: name });
     }
     const previous = provider;
+    const prevCacheState = { ...tokenCacheRef.current };
+    const prevTokens = tokensRef.current ? { ...tokensRef.current } : null;
+    const prevAuth = tokensAuthoritativeRef.current;
+    const prevSnap = targetSid ? tokenUsageCacheRef.current.get(targetSid) : undefined;
+    const prevBase = targetSid ? tokenBaselineCacheRef.current.get(targetSid) : undefined;
+    const switchedProvider = Boolean(name && name !== previous);
+    const restoreProviderTelemetry = () => {
+      if (!switchedProvider) return;
+      tokenCacheRef.current = prevCacheState;
+      if (prevTokens) commitTokenUsage(prevTokens, prevCacheState, prevAuth);
+      if (targetSid) {
+        if (prevSnap) tokenUsageCacheRef.current.set(targetSid, prevSnap);
+        if (prevBase) tokenBaselineCacheRef.current.set(targetSid, prevBase);
+      }
+    };
     setProvider(name);
-    void postLiveProvider(name, sessionId).then((res) => {
+    if (switchedProvider) resetProviderCacheTelemetry(targetSid);
+    if (!targetSid) {
+      // New-session landing page keeps model selection local until Send promotes
+      // it to the global default via `POST /chat`.
+      return;
+    }
+    void postLiveProvider(name, targetSid).then((res) => {
       if (res.ok) {
         if (res.queued) {
           showToast(t('cmd.model.queued'), 'info');
@@ -10778,6 +11148,7 @@ export function Chat({
         return;
       }
       setProvider(previous);
+      restoreProviderTelemetry();
       providerPinnedRef.current = false;
       if (previous) {
         providerCacheRef.current.set(providerCacheKey(sessionId), previous);
@@ -10787,6 +11158,7 @@ export function Chat({
       showToast(res.error ?? t('cmd.model.syncBusy'), 'error');
     }).catch((error) => {
       setProvider(previous);
+      restoreProviderTelemetry();
       providerPinnedRef.current = false;
       if (previous) {
         providerCacheRef.current.set(providerCacheKey(sessionId), previous);
@@ -11259,6 +11631,7 @@ export function Chat({
    * 彻底实现：后台任务完成后切回会话，最后一条正文与工具结果 0ms 纯内存即现，无需刷新，绝不丢失！
    */
   function applyEventToSessionCache(targetSid: string, event: SSEEvent) {
+    event = unwrapMcpDisplayEvent(event);
     if (event.type === 'steered') {
       foldSteeredInputs(
         event.inputs ?? [],
@@ -11583,7 +11956,19 @@ export function Chat({
     let next: Message[] = msgs;
 
     switch (event.type) {
+      case 'tool_batch':
+        clearPreparingTools(targetSid);
+        break;
+      case 'model_request_started':
+        clearPreparingTools(targetSid);
+        break;
+      case 'tool_call_streaming':
+        if ((event as { replay?: boolean }).replay !== true) {
+          upsertPreparingTool(targetSid, event);
+        }
+        break;
       case 'tool_start': {
+        removePreparingToolOnStart(targetSid, event.id, event.name);
         const argsStr = formatArgs(event.arguments);
         const subtasks = event.name === 'task' ? subtasksFromTaskArgs(argsStr) ?? undefined : undefined;
         next = reduceCanvasEvent(next, {
@@ -11680,6 +12065,7 @@ export function Chat({
           type: 'tool_result',
           id: event.id,
           name: event.name,
+          arguments: event.arguments,
           output: event.output,
           success: event.success,
           durationMs: event.duration_ms,
@@ -11721,6 +12107,7 @@ export function Chat({
       case 'done':
       case 'stopped':
       case 'error': {
+        clearPreparingTools(targetSid);
         if (event.type !== 'done' || isCancelledChatStopReason(event.stop_reason)) {
           restoreTokenBaseline(targetSid);
         } else {
@@ -11933,6 +12320,7 @@ export function Chat({
       insertBeforeMessageId?: string;
     },
   ) {
+    event = unwrapMcpDisplayEvent(event);
     const eventSessionId =
       opts?.targetSid ??
       ('session_id' in event ? event.session_id : undefined) ??
@@ -11956,9 +12344,33 @@ export function Chat({
     }
     noteRunningProofFrame(event, opts);
     switch (event.type) {
-      case 'runtime_info':
-        setProvider(event.provider);
+      case 'runtime_info': {
+        const rtSid = eventSessionId ?? activeIdRef.current ?? sessionId;
+        if (!event.provider) break;
+        if (rtSid) {
+          const rtKey = providerCacheKey(rtSid);
+          if (!replayFrame || !providerCacheRef.current.has(rtKey)) {
+            providerCacheRef.current.set(rtKey, event.provider);
+            if (activeIdRef.current === rtSid) {
+              setProvider(event.provider);
+              providerPinnedRef.current = true;
+            }
+          }
+        } else if (
+          !observerOnly &&
+          !replayFrame &&
+          (abortRef.current !== null || activeStreamRequestIdRef.current !== null)
+        ) {
+          // Only let an unaddressed `runtime_info` update the new-chat draft
+          // when this tab owns an active local `/chat` turn before
+          // `session_assigned` arrives; background/replay frames without a
+          // session id must never overwrite or pin `'__new__'`.
+          providerCacheRef.current.set(NEW_SESSION_PROVIDER_KEY, event.provider);
+          setProvider(event.provider);
+          providerPinnedRef.current = true;
+        }
         break;
+      }
       case 'session_assigned':
         // Bind a brand-new `/chat` conversation before model/provider work can
         // fail or the SSE transport can disappear. Mark the current canvas as
@@ -12244,6 +12656,10 @@ export function Chat({
       }
 
       case 'text': {
+        prunePreparingToolsForMessage(
+          eventSessionId ?? activeIdRef.current ?? sessionId,
+          event.message_id,
+        );
         appendToLastAssistant(
           event.content,
           { requireReplayDedup },
@@ -12275,6 +12691,10 @@ export function Chat({
       }
 
       case 'reasoning': {
+        prunePreparingToolsForMessage(
+          eventSessionId ?? activeIdRef.current ?? sessionId,
+          event.message_id,
+        );
         // Thinking / chain-of-thought stream — collapsible block in the UI.
         setMessages({
           type: 'reasoning',
@@ -12304,7 +12724,22 @@ export function Chat({
         break;
       }
 
+      case 'tool_batch':
+        clearPreparingTools(eventSessionId ?? activeIdRef.current ?? sessionId);
+        break;
+
+      case 'tool_call_streaming':
+        if (!replayFrame) {
+          upsertPreparingTool(eventSessionId ?? activeIdRef.current ?? sessionId, event);
+        }
+        break;
+
       case 'tool_start': {
+        removePreparingToolOnStart(
+          eventSessionId ?? activeIdRef.current ?? sessionId,
+          event.id,
+          event.name,
+        );
         const argsStr = formatArgs(event.arguments);
         if (!replayFrame && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
           const toolDelta = estimateTextTokens(argsStr);
@@ -12372,15 +12807,11 @@ export function Chat({
       case 'tool_output': {
         if (!event.id) break;
         const structuredReplay = (event as { replay?: boolean }).replay === true;
-        const legacyReplay = !structuredReplay
-          && (event as { replay?: boolean }).replay === undefined
-          && requireReplayDedup;
         setMessages({
           type: 'tool_output',
           id: event.id,
           chunk: event.chunk ?? '',
           replay: structuredReplay,
-          legacyReplay,
         });
         break;
       }
@@ -12442,6 +12873,7 @@ export function Chat({
       }
 
       case 'model_request_started': {
+        clearPreparingTools(eventSessionId ?? activeIdRef.current ?? sessionId);
         // 新一轮模型请求开始：只重置「当前小轮」的流式输出估算，避免上一轮流式桶
         // 与当前轮 authoritative completion 错位；本轮累积输出/计费保持不变。
         if (!replayFrame) {
@@ -12461,6 +12893,9 @@ export function Chat({
       }
 
       case 'model_switch': {
+        if (!replayFrame) {
+          resetProviderCacheTelemetry(eventSessionId ?? activeIdRef.current ?? sessionId ?? null);
+        }
         setMessages({
           type: 'model_switch',
           messageId: event.message_id,
@@ -12475,6 +12910,7 @@ export function Chat({
           type: 'tool_result',
           id: event.id,
           name: event.name,
+          arguments: event.arguments,
           output: event.output,
           success: event.success,
           durationMs: event.duration_ms,
@@ -12647,6 +13083,7 @@ export function Chat({
         // A terminal stamped for a displaced turn must never settle the turn
         // that replaced it. Legacy daemons send no id; their behaviour is kept.
         if (isTerminalFromOtherTurn(event, doneSid)) break;
+        clearPreparingTools(doneSid);
         const isProgrammaticDone = isStaleProgrammaticStopFrame(
           programmaticStopMarkRef.current,
           {
@@ -13111,6 +13548,7 @@ export function Chat({
       case 'stopped': {
         const stoppedSid = event.session_id ?? activeIdRef.current ?? sessionId;
         if (isTerminalFromOtherTurn(event, stoppedSid)) break;
+        clearPreparingTools(stoppedSid);
         const isProgrammaticStopped = consumesProgrammaticStopMark(
           programmaticStopMarkRef.current,
           stoppedSid,
@@ -13163,6 +13601,7 @@ export function Chat({
 
       case 'error':
         if (isTerminalFromOtherTurn(event, activeIdRef.current ?? sessionId)) break;
+        clearPreparingTools(activeIdRef.current ?? sessionId);
         closeOpenArtifactFence();
         // 压缩失败也走 Error：临时“正在压缩…”行同样要撤回；同时将遗留 active 通知收敛为 settled。
         retireCompactPendingNotice();
@@ -13945,6 +14384,16 @@ export function Chat({
 
       const ack = await postChatPrompt(body, controller.signal);
       const effectiveSid = ack.session_id || boundSessionId || turnOwnerSid;
+      if (!turnOwnerSid && effectiveSid) {
+        // 首条消息已受理：清掉落地页临时模型草稿，并把实际提交的模型绑定到新会话缓存。
+        providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+        if (targetProvider) {
+          providerCacheRef.current.set(effectiveSid, targetProvider);
+          if (activeIdRef.current == null || activeIdRef.current === effectiveSid) {
+            providerPinnedRef.current = true;
+          }
+        }
+      }
       if (!turnOwnerSid && effectiveSid && rawDraftRequestOverrides) {
         const seededParams = buildDraftSessionRequestParamsMap(
           rawDraftRequestOverrides,
@@ -14258,7 +14707,12 @@ export function Chat({
     const attach = pendingAttach;
     const sendSession = activeIdRef.current ?? sessionId;
     const images = pendingImageData(attach);
-    const files = attach.filter((item): item is PendingFile => item.kind === 'file');
+    const pathOrFileItems = attach.filter(
+      (item): item is PendingFile | PendingLocalPath => item.kind === 'file' || item.kind === 'path',
+    );
+    const uploadableCount = pathOrFileItems.filter(
+      (item) => item.kind === 'file' || (item.kind === 'path' && item.mode === 'stage'),
+    ).length;
     if (modeState.pendingMode) return;
     if (uploading) return;
     if (!text && attach.length === 0) return;
@@ -14269,14 +14723,12 @@ export function Chat({
       if (parsed && slashCommandMap.has(parsed.name)) {
         setInput('');
         setPendingAttach([]);
-        clearComposerDraft(activeIdRef.current || sessionId);
-        clearComposerDraft(null);
+        clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
         collapseComposer(textareaRef.current);
         setSlashOpen(false);
         setHistoryHint(null);
-        // 命令执行后仍然回到主输入框，保证连续输入不中断；
-        // 若命令本身打开了弹窗，弹窗的 focus 会在这之后接管。
-        focusComposerSoon();
+        // 命令执行后桌面端回到主输入框保持连打；移动端收起软键盘，避免先落再弹。
+        settleComposerFocusAfterSend(true);
         try {
           const result = await dispatchSlashCommand(text, slashCommandMap, slashHandlers);
           if (result.handled) recordAcceptedInput();
@@ -14298,7 +14750,7 @@ export function Chat({
     }
 
     let messageText = text;
-    if (files.length > 0) {
+    if (uploadableCount > 0) {
       if (!effectiveWorkingDir) {
         setAttachError(t('attach.noCwd'));
         return;
@@ -14307,22 +14759,87 @@ export function Chat({
       setInput('');
       setHashReferences([]);
       setPendingAttach([]);
-      clearComposerDraft(activeIdRef.current || sessionId);
-      clearComposerDraft(null);
+      clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
       collapseComposer(textareaRef.current);
-      // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
-      if (!busy && !isCompacting) focusComposerSoon();
+      // 桌面端立即发送（非排队）时把焦点还给输入框；移动端发送后稳稳收起软键盘。
+      settleComposerFocusAfterSend(!busy && !isCompacting);
       setUploading(true);
       try {
-        const paths = await uploadSessionFiles(
-          effectiveWorkingDir,
-          files.map((item) => item.file),
-          setUploadProgress,
-        );
-        messageText = formatUserMessageWithAttachments(text, paths);
+        const resolvedPaths: string[] = [];
+        let doneCount = 0;
+        for (const item of pathOrFileItems) {
+          if (item.kind === 'path' && item.mode === 'reference') {
+            resolvedPaths.push(item.path);
+            continue;
+          }
+          if (item.kind === 'file') {
+            const [uploadedPath] = await uploadSessionFiles(
+              effectiveWorkingDir,
+              [item.file],
+              (info) => setUploadProgress({
+                current: doneCount + 1,
+                total: uploadableCount,
+                fileName: info.fileName,
+                percent: info.percent,
+              }),
+            );
+            resolvedPaths.push(uploadedPath);
+            doneCount += 1;
+            continue;
+          }
+          setUploadProgress({
+            current: doneCount + 1,
+            total: uploadableCount,
+            fileName: item.name,
+            percent: 0,
+          });
+          try {
+            const stagedPath = await stageLocalSessionFile(effectiveWorkingDir, item.path);
+            resolvedPaths.push(stagedPath);
+          } catch (stageErr) {
+            // macOS TCC fallback: if the daemon lacks read permission for a Finder-dropped file,
+            // try reading via the allowlisted desktop IPC command and uploading over HTTP.
+            if ((stageErr as { code?: string })?.code === 'permission_denied') {
+              let fallbackFile: File | null = null;
+              try {
+                fallbackFile = await readDesktopDroppedFile(item.path);
+              } catch (ipcErr) {
+                const ipcCode = (ipcErr as { code?: string; limitMb?: string })?.code;
+                if (ipcCode === 'too_large') {
+                  throw new Error(t('attach.desktopReadTooLarge', {
+                    name: item.name,
+                    mb: (ipcErr as { limitMb?: string })?.limitMb || '64',
+                  }));
+                }
+                if (ipcCode === 'permission_denied') {
+                  throw new Error(t('attach.pathPermissionDenied', { name: item.name }));
+                }
+                throw ipcErr;
+              }
+              if (!fallbackFile) {
+                throw new Error(t('attach.pathPermissionDenied', { name: item.name }));
+              }
+              const [uploadedPath] = await uploadSessionFiles(
+                effectiveWorkingDir,
+                [fallbackFile],
+                (info) => setUploadProgress({
+                  current: doneCount + 1,
+                  total: uploadableCount,
+                  fileName: info.fileName,
+                  percent: info.percent,
+                }),
+              );
+              resolvedPaths.push(uploadedPath);
+            } else {
+              throw stageErr;
+            }
+          }
+          doneCount += 1;
+        }
+        messageText = formatUserMessageWithAttachments(text, resolvedPaths);
       } catch (error) {
         if ((activeIdRef.current ?? sessionId) !== sendSession) {
-          saveComposerDraft(sendSession, { text, references: referenceLabels, images });
+          saveComposerDraft(sendSession, { text, references: referenceLabels, images }, composerDraftScope);
           setUploading(false);
           setUploadProgress(null);
           return;
@@ -14342,20 +14859,25 @@ export function Chat({
       setUploading(false);
       setUploadProgress(null);
       if ((activeIdRef.current ?? sessionId) !== sendSession) {
-        saveComposerDraft(sendSession, { text: messageText, references: referenceLabels, images });
+        saveComposerDraft(sendSession, { text: messageText, references: referenceLabels, images }, composerDraftScope);
         return;
       }
     } else {
+      if (pathOrFileItems.length > 0) {
+        messageText = formatUserMessageWithAttachments(
+          text,
+          pathOrFileItems.map((item) => (item.kind === 'path' ? item.path : item.name)),
+        );
+      }
       // 清空输入框（无论立即发送还是排队）。有文件时已在上传开始时清过，避免覆盖用户新输入。
       setInput('');
       setPendingAttach([]);
-      clearComposerDraft(activeIdRef.current || sessionId);
-      clearComposerDraft(null);
+      clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
       collapseComposer(textareaRef.current);
-      // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
-      if (!busy && !isCompacting) focusComposerSoon();
+      // 桌面端立即发送（非排队）时把焦点还给输入框；移动端发送后稳稳收起软键盘。
+      settleComposerFocusAfterSend(!busy && !isCompacting);
     }
-    if (files.length === 0) setHashReferences([]);
+    if (uploadableCount === 0) setHashReferences([]);
     setHistoryHint(null);
 
     if (busy || isCompacting) {
@@ -14410,7 +14932,7 @@ export function Chat({
             text: messageText,
             references: referenceLabels,
             images,
-          });
+          }, composerDraftScope);
         }
         return;
       }
@@ -16167,16 +16689,32 @@ export function Chat({
   }
 
   /**
-   * 发送后把键盘焦点还给主输入框，保证可以连续输入。
+   * 桌面端发送后把键盘焦点还给主输入框，保证可以连续输入；
+   * 移动端主动跳过抢焦点，避免软键盘在失焦/切页后先落下去又被顶上来。
    * 弹窗/确认框已打开时不抢焦点；排队/转向卡片的聚焦逻辑完全不受影响。
    */
   function focusComposerSoon() {
+    if (isMobileComposer()) return;
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (!ta) return;
       if (document.querySelector('.modal-overlay, .confirm-modal-overlay')) return;
       ta.focus({ preventScroll: true });
     });
+  }
+
+  /**
+   * 发送后的输入框焦点收尾：移动端主动 blur 一次性稳稳收起软键盘，
+   * 桌面端按需把焦点还给主输入框。
+   */
+  function settleComposerFocusAfterSend(keepFocusOnDesktop: boolean) {
+    if (isMobileComposer()) {
+      setComposerFocused(false);
+      const ta = textareaRef.current;
+      if (ta && document.activeElement === ta) ta.blur();
+      return;
+    }
+    if (keepFocusOnDesktop) focusComposerSoon();
   }
 
   /**
@@ -16868,13 +17406,167 @@ export function Chat({
     setDragOver(false);
   }
 
+  function normalizeAttachPathKey(raw: string): string {
+    const clean = stripExtendedPathPrefix(raw).replace(/\\/g, '/').replace(/\/+$/, '');
+    return /^[A-Za-z]:\//.test(clean) ? clean.toLowerCase() : clean;
+  }
+
+  async function attachVerifiedFolder(rawPath: string) {
+    try {
+      const res = await checkFsPath(rawPath);
+      if (!res.ok) {
+        if (res.code === 'permission_denied') {
+          setAttachError(t('attach.pathPermissionDenied', { name: res.name || rawPath }));
+        } else if (res.code === 'not_found') {
+          setAttachError(t('attach.pathNotFound', { path: rawPath }));
+        } else {
+          setAttachError(t('attach.pathCheckFailed', { msg: res.message || rawPath }));
+        }
+        return;
+      }
+      const nextPath = res.path || stripExtendedPathPrefix(rawPath);
+      const nextKey = normalizeAttachPathKey(nextPath);
+      setAttachError(null);
+      setPendingAttach((prev) => {
+        if (prev.some((item) => item.kind === 'path' && normalizeAttachPathKey(item.path) === nextKey)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: randomUUID(),
+            kind: 'path' as const,
+            name: res.name || nextPath,
+            path: nextPath,
+            isDir: true,
+            mode: 'reference' as const,
+          },
+        ];
+      });
+    } catch (error) {
+      setAttachError(t('attach.pathCheckFailed', { msg: error instanceof Error ? error.message : String(error) }));
+    }
+  }
+
   function handleDrop(e: DragEvent) {
     e.preventDefault();
     e.stopPropagation();
     setDragOver(false);
-    const files = e.dataTransfer?.files;
-    if (files && files.length) void addLocalFiles(files);
+    const { files, skippedDirectories } = partitionDroppedDataTransfer(e.dataTransfer);
+    if (files.length) {
+      void addLocalFiles(files).then(() => {
+        if (skippedDirectories > 0) setAttachError(t('attach.dropFolderBrowserHint'));
+      });
+    } else if (skippedDirectories > 0) {
+      setAttachError(t('attach.dropFolderBrowserHint'));
+    }
   }
+
+  const addLocalFilesRef = useRef(addLocalFiles);
+  addLocalFilesRef.current = addLocalFiles;
+  const attachVerifiedFolderRef = useRef(attachVerifiedFolder);
+  attachVerifiedFolderRef.current = attachVerifiedFolder;
+  const attachTRef = useRef(t);
+  attachTRef.current = t;
+
+  useEffect(() => {
+    const onDesktopDrop = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        x?: number;
+        y?: number;
+        items?: Array<{
+          path: string;
+          name: string;
+          isDir: boolean;
+          size?: number;
+          permissionDenied?: boolean;
+        }>;
+      }>).detail;
+      const items = detail?.items;
+      if (!Array.isArray(items) || items.length === 0) return;
+      const isLocal = isLoopbackHost(window.location.hostname);
+      const hit =
+        typeof detail.x === 'number' && typeof detail.y === 'number'
+          ? document.elementFromPoint(detail.x, detail.y)
+          : null;
+      // Right-panel / editor drop preserves opening non-directory files in preview.
+      if (
+        isLocal
+        && hit?.closest('.right-panel, .preview-panel, .code-editor-tab, .file-explorer')
+        && items.every((it) => !it.isDir)
+      ) {
+        for (const it of items) {
+          window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', { detail: 'preview' }));
+          window.dispatchEvent(new CustomEvent('jeikcode:preview:open_file', { detail: { filePath: it.path } }));
+          window.dispatchEvent(new CustomEvent('jeikcode:open_file', { detail: { path: it.path } }));
+        }
+        return;
+      }
+
+      const tr = attachTRef.current;
+      void (async () => {
+        for (const it of items) {
+          if (it.isDir) {
+            if (!isLocal) {
+              setAttachError(tr('attach.remoteFolderDropUnsupported'));
+              continue;
+            }
+            await attachVerifiedFolderRef.current(it.path);
+            continue;
+          }
+          if (isImageFileName(it.name) || !isLocal || it.permissionDenied) {
+            try {
+              const file = await readDesktopDroppedFile(it.path);
+              if (file) {
+                await addLocalFilesRef.current([file]);
+              } else if (it.permissionDenied) {
+                setAttachError(tr('attach.pathPermissionDenied', { name: it.name }));
+              }
+            } catch (err) {
+              const code = (err as { code?: string; limitMb?: string })?.code;
+              if (code === 'permission_denied') {
+                setAttachError(tr('attach.pathPermissionDenied', { name: it.name }));
+              } else if (code === 'too_large') {
+                setAttachError(
+                  isImageFileName(it.name)
+                    ? tr('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
+                    : tr('attach.desktopReadTooLarge', {
+                        name: it.name,
+                        mb: (err as { limitMb?: string })?.limitMb || '64',
+                      }),
+                );
+              } else {
+                setAttachError(tr('attach.pathCheckFailed', { msg: err instanceof Error ? err.message : String(err) }));
+              }
+            }
+            continue;
+          }
+          const nextPath = stripExtendedPathPrefix(it.path);
+          const nextKey = normalizeAttachPathKey(nextPath);
+          setAttachError(null);
+          setPendingAttach((prev) => {
+            if (prev.some((entry) => entry.kind === 'path' && normalizeAttachPathKey(entry.path) === nextKey)) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                id: randomUUID(),
+                kind: 'path' as const,
+                name: it.name || 'upload.bin',
+                path: nextPath,
+                isDir: false,
+                mode: 'stage' as const,
+                size: it.size,
+              },
+            ];
+          });
+        }
+      })();
+    };
+    window.addEventListener('jeikcode:desktop:drop_paths', onDesktopDrop);
+    return () => window.removeEventListener('jeikcode:desktop:drop_paths', onDesktopDrop);
+  }, []);
 
   const lastIdx = messages.length - 1;
 
@@ -17211,9 +17903,91 @@ export function Chat({
   // 输入框只渲染一份，按落地/常规两处择一挂载（避免两个 textarea 抢同一 ref）。
   // 用函数返回新 VNode：两个分支切换时绝不能复用同一个 VNode 实例，
   // 否则 Preact 可能把旧 DOM 节点搬到新父节点，造成输入区透明/内容重叠。
+  const hasContextRing =
+    Boolean(tokens) ||
+    (contextLimit != null && Number.isFinite(contextLimit) && contextLimit > 0);
+  const showDualTurnControls =
+    (busy || isCompacting || recoveryPolicy.allowStop) &&
+    recoveryPolicy.allowSend &&
+    Boolean(input.trim() || pendingAttach.length > 0);
+  const compactSingleLineCapacity = estimateCompactSingleLineCapacity({
+    boxWidth:
+      composerBoxWidth ||
+      (typeof window !== 'undefined' ? Math.max(0, window.innerWidth - 18) : 0),
+    hasContextRing,
+    turnControlCount: showDualTurnControls ? 2 : 1,
+  });
+  const draftExceedsSingleLine = doesDraftExceedSingleLine(
+    input,
+    compactSingleLineCapacity,
+    textareaRef.current
+      ? (sample) => measureElementTextWidth(textareaRef.current!, sample)
+      : undefined,
+  );
+  const isMobileComposerCompact = shouldMobileComposerBeCompact({
+    usesSoftKeyboard: isTouchSoftKeyboardDevice(),
+    softKeyboardOpen,
+    composerFocused,
+    draftExceedsSingleLine,
+    hasAttachments: pendingAttach.length > 0,
+    uploading,
+    dragOver,
+    hasAttachError: Boolean(attachError),
+    hasInlineMenuOpen: slashOpen || atOpen || hashOpen || modeMenuOpen,
+  });
+
+  useLayoutEffect(() => {
+    const box = inputBoxRef.current;
+    if (!box) return;
+    const syncWidth = () => {
+      const next = box.clientWidth;
+      if (next > 0) {
+        setComposerBoxWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(syncWidth);
+      observer.observe(box);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', syncWidth);
+    return () => window.removeEventListener('resize', syncWidth);
+  }, [landing, activeMainTabId]);
+
+  // 移动端单行胶囊 ↔ 多行卡片切换时同步 textarea 滚动与高度，
+  // 避免短草稿缩回胶囊时偏移不可见或展开后停在旧高度。
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    if (isMobileComposerCompact) {
+      ta.scrollTop = 0;
+      ta.scrollLeft = 0;
+      return;
+    }
+    if (input) resizeComposer(ta);
+    else collapseComposer(ta);
+  }, [isMobileComposerCompact]);
+
   const renderInputBox = () => (
     <div
-      class={'input-box' + (dragOver ? ' drag-over' : '')}
+      ref={inputBoxRef}
+      class={'input-box' + (dragOver ? ' drag-over' : '') + (isMobileComposerCompact ? ' is-mobile-compact' : '')}
+      onFocusCapture={(e) => {
+        const target = e.target;
+        if (
+          target instanceof Element &&
+          target.closest('.btn-native-upload, .btn-stop, .btn-send, .composer-compact-tokens')
+        ) {
+          return;
+        }
+        setComposerFocused(true);
+      }}
+      onBlurCapture={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (next && e.currentTarget.contains(next)) return;
+        setComposerFocused(false);
+      }}
       onDragEnter={handleDragOver}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -17311,7 +18085,6 @@ export function Chat({
             ref={nativeFileInputRef}
             type="file"
             multiple
-            accept={ACCEPTED_IMAGE_INPUT_ACCEPT}
             style={{ display: 'none' }}
             onChange={(e) => {
               const input = e.target as HTMLInputElement;
@@ -17342,6 +18115,49 @@ export function Chat({
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
           </button>
+          <button
+            type="button"
+            class="btn-native-upload btn-attach-folder"
+            onClick={() => {
+              void pickDirectoryWithFallback({
+                isLoopback: isLoopbackHost(window.location.hostname),
+                inFlightRef: attachFolderPickInFlightRef,
+                onPicked: (picked) => void attachVerifiedFolder(picked),
+                onFallback: () => setAttachFolderPickerOpen(true),
+              });
+            }}
+            title={t('chat.attachFolder')}
+            aria-label={t('chat.attachFolder')}
+          >
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+            </svg>
+          </button>
+          {attachFolderPickerOpen && typeof document !== 'undefined' && createPortal(
+            <CwdPicker
+              current={effectiveWorkingDir || '~'}
+              title={t('attach.pickFolderTitle')}
+              subtitle={t('attach.pickFolderSubtitle')}
+              skipChangeDir
+              includeHidden
+              onPick={(picked) => {
+                setAttachFolderPickerOpen(false);
+                void attachVerifiedFolder(picked);
+              }}
+              onClose={() => setAttachFolderPickerOpen(false)}
+            />,
+            document.body,
+          )}
           <ModelSelector
             value={provider}
             onChange={(p) => switchProvider(p)}
@@ -17390,10 +18206,14 @@ export function Chat({
                   total,
                   limit: effectiveLimit,
                   pctOfLimit,
+                  rawPctOfLimit,
+                  overLimit,
                   pillLabel,
                   ring,
                   ringCenterLabel,
                 } = meter;
+                const displayPct = rawPctOfLimit ?? pctOfLimit ?? 0;
+                const displayedRingLabel = overLimit && cached <= 0 ? '!' : ringCenterLabel;
                 const stepPct = formatCacheHitRate(cached, prompt, isEstimated);
                 const ringCircumference = 2 * Math.PI * 9;
                 const ringUsedDash = ring.usedRatio != null ? ring.usedRatio * ringCircumference : 0;
@@ -17414,6 +18234,12 @@ export function Chat({
                   ? [
                       { key: 'system', color: '#6b7280', label: t('tokens.breakdownSystemPrompt'), value: contextBreakdown.systemPrompt },
                       { key: 'userPrompt', color: '#8b5cf6', label: t('tokens.breakdownUserPrompt'), value: contextBreakdown.userPrompt },
+                      ...(contextBreakdown.skillsPrompt > 0
+                        ? [{ key: 'skillsPrompt', color: '#ec4899', label: t('tokens.breakdownSkillsPrompt'), value: contextBreakdown.skillsPrompt }]
+                        : []),
+                      ...(contextBreakdown.mcpPrompt > 0
+                        ? [{ key: 'mcpPrompt', color: '#14b8a6', label: t('tokens.breakdownMcpPrompt'), value: contextBreakdown.mcpPrompt }]
+                        : []),
                       { key: 'toolDefs', color: '#0ea5e9', label: t('tokens.breakdownToolDefs'), value: contextBreakdown.toolDefs },
                       { key: 'userRequest', color: '#f59e0b', label: t('tokens.breakdownUserRequest'), value: contextBreakdown.userRequest },
                       { key: 'modelOutput', color: '#10a37f', label: t('tokens.breakdownModelOutput'), value: contextBreakdown.modelOutput },
@@ -17451,15 +18277,16 @@ export function Chat({
                     t('tokens.totalLimitTooltip', {
                       total: totalStr,
                       limit: limitStr ?? '',
-                      pct: pctOfLimit ?? 0,
+                      pct: displayPct,
                     }),
                   );
                 }
                 tooltipLines.push(`${t('tokens.billableTokens')}: ${billableStr}`);
 
                 return (
-                  <div class="composer-tokens-anchor">
+                  <div class={'composer-tokens-anchor' + (hasData ? '' : ' is-empty')}>
                     <button
+                      ref={tokenTriggerRef}
                       type="button"
                       class={'footer-tokens composer-compact-tokens' + (showTokenDetails ? ' is-active' : '')}
                       disabled={!hasData}
@@ -17472,7 +18299,14 @@ export function Chat({
                         setShowTokenDetails((v) => !v);
                       }}
                     >
-                      <span class={'context-ring' + (isEstimated && cached > 0 ? ' is-estimated' : '')} aria-hidden="true">
+                      <span
+                        class={
+                          'context-ring' +
+                          (overLimit ? ' is-over-limit' : '') +
+                          (isEstimated && cached > 0 ? ' is-estimated' : '')
+                        }
+                        aria-hidden="true"
+                      >
                         <svg class="context-ring-svg" viewBox="0 0 24 24" width="24" height="24">
                           <circle class="context-ring-track" cx="12" cy="12" r="9" />
                           {ring.usedRatio != null && ringUsedDash > 0 ? (
@@ -17494,19 +18328,20 @@ export function Chat({
                             />
                           ) : null}
                         </svg>
-                        <span class={'context-ring-center' + (ringCenterLabel.length >= 3 ? ' is-compact' : '')}>{ringCenterLabel}</span>
+                        <span class={'context-ring-center' + (displayedRingLabel.length >= 3 ? ' is-compact' : '')}>{displayedRingLabel}</span>
                       </span>
-                      <span class="token-pill token-total">
+                      <span class={'token-pill token-total' + (overLimit ? ' is-over-limit' : '')}>
                         <span>{pillLabel}</span>
                       </span>
                     </button>
 
-                    {showTokenDetails && hasData && (
+                    {showTokenDetails && hasData && typeof document !== 'undefined' && createPortal(
                       <div
                         class="token-details-popover"
                         ref={tokenPopoverRef}
                         role="dialog"
                         aria-label={t('tokens.popoverTitle')}
+                        style={tokenPopoverPos ?? { position: 'fixed', visibility: 'hidden' }}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div class="token-popover-header">
@@ -17551,7 +18386,7 @@ export function Chat({
                         </div>
 
                         {effectiveLimit && (
-                          <div class="token-popover-progress-box">
+                          <div class={'token-popover-progress-box' + (overLimit ? ' is-over-limit' : '')}>
                             <div class="token-popover-progress-labels">
                               <span class="token-popover-progress-title">
                                 {t('tokens.contextProgressTitle')}
@@ -17568,14 +18403,14 @@ export function Chat({
                                     ? `${Math.min(100, Math.max(2, pctOfLimit))}%`
                                     : '0%',
                                   backgroundColor:
-                                    (pctOfLimit ?? 0) > 85
+                                    overLimit || (pctOfLimit ?? 0) > 85
                                       ? '#ef4444'
                                       : (pctOfLimit ?? 0) > 65
                                       ? '#f59e0b'
                                       : 'var(--app-brand-accent, #10a37f)',
                                 }}
                               />
-                              <span class="token-popover-progress-pct">{pctOfLimit}%</span>
+                              <span class="token-popover-progress-pct">{displayPct}%</span>
                             </div>
                           </div>
                         )}
@@ -17675,7 +18510,8 @@ export function Chat({
                             <span>{t('tokens.compactAction')}</span>
                           </button>
                         )}
-                      </div>
+                      </div>,
+                      document.body,
                     )}
                   </div>
                 );
@@ -17688,6 +18524,7 @@ export function Chat({
             globalEnabled={globalModeEnabled}
             onToggleGlobal={toggleGlobalMode}
             onOpenModeSettings={onOpenModeSettings}
+            onOpenChange={setModeMenuOpen}
             onChange={(m) => switchMode(m)}
           />
           <div class="input-turn-controls">
@@ -17908,52 +18745,33 @@ export function Chat({
   });
 
   // 按轮次一次性缓存复制正文映射与最后助手位置索引（O(N) 一次扫描），避免流式分片或状态变化时重复全量拼接
+  const messageFullTextCacheRef = useRef(new WeakMap<Message, string>());
   const { turnLastTexts, turnAllTexts, lastInTurnSet, lastNonSystemIdx } = useMemo(() => {
     const lastTexts = new Map<number, string>();
     const allTexts = new Map<number, string>();
-
-    let start = -1;
-    let textParts: string[] = [];
-    let fallbackParts: string[] = [];
-    let lastToolName: string | null = null;
-    for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role === 'assistant') {
-        if (start < 0) start = i;
-        for (const p of messages[i].parts) {
-          if (p.kind === 'text' && p.text.trim()) {
-            textParts.push(p.text);
-          } else if (p.kind === 'tool' && p.tool?.name) {
-            lastToolName = p.tool.name;
-          }
-        }
-        const raw = messageFullText(messages[i]);
-        if (raw) fallbackParts.push(raw);
-      } else if (messages[i].role === 'user' && !messages[i].systemEvent) {
-        if (start >= 0) {
-          const targetList = textParts.length > 0 ? textParts : fallbackParts;
-          let lastText = targetList.length > 0 ? targetList[targetList.length - 1] : '';
-          if (targetList.length >= 2 && lastToolName && isTodoTool(lastToolName)) {
-            const post = targetList[targetList.length - 1];
-            const pre = targetList[targetList.length - 2];
-            const isAsymmetric =
-              pre.trim().length > post.trim().length &&
-              (pre.trim().length >= 150 || pre.trim().length >= post.trim().length * 2);
-            if (isAsymmetric) lastText = pre;
-          }
-          const allText = targetList.join('\n\n');
-          for (let j = start; j < i; j++) {
-            lastTexts.set(j, lastText);
-            allTexts.set(j, allText);
-          }
-          start = -1;
-          textParts = [];
-          fallbackParts = [];
-          lastToolName = null;
-        }
+    const fullTextCache = messageFullTextCacheRef.current;
+    const getCachedFullText = (m: Message): string => {
+      let cached = fullTextCache.get(m);
+      if (cached === undefined) {
+        cached = messageFullText(m);
+        fullTextCache.set(m, cached);
       }
-    }
-    if (start >= 0) {
-      const targetList = textParts.length > 0 ? textParts : fallbackParts;
+      return cached;
+    };
+
+    const flushTurn = (
+      from: number,
+      to: number,
+      textParts: string[],
+      turnMsgs: Message[],
+      lastToolName: string | null,
+    ) => {
+      // 只有整轮完全没有正文 text 时才回退到 messageFullText（且按不可变 Message 对象 WeakMap 缓存），
+      // 避免每个流式字符都对所有历史工具调用做双遍 JSON.parse/stringify 导致主线程卡死。
+      const targetList =
+        textParts.length > 0
+          ? textParts
+          : turnMsgs.map(getCachedFullText).filter(Boolean);
       let lastText = targetList.length > 0 ? targetList[targetList.length - 1] : '';
       if (targetList.length >= 2 && lastToolName && isTodoTool(lastToolName)) {
         const post = targetList[targetList.length - 1];
@@ -17964,10 +18782,39 @@ export function Chat({
         if (isAsymmetric) lastText = pre;
       }
       const allText = targetList.join('\n\n');
-      for (let j = start; j < messages.length; j++) {
+      for (let j = from; j < to; j++) {
         lastTexts.set(j, lastText);
         allTexts.set(j, allText);
       }
+    };
+
+    let start = -1;
+    let textParts: string[] = [];
+    let turnMsgs: Message[] = [];
+    let lastToolName: string | null = null;
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i].role === 'assistant') {
+        if (start < 0) start = i;
+        turnMsgs.push(messages[i]);
+        for (const p of messages[i].parts) {
+          if (p.kind === 'text' && p.text.trim()) {
+            textParts.push(p.text);
+          } else if (p.kind === 'tool' && p.tool?.name) {
+            lastToolName = p.tool.name;
+          }
+        }
+      } else if (messages[i].role === 'user' && !messages[i].systemEvent) {
+        if (start >= 0) {
+          flushTurn(start, i, textParts, turnMsgs, lastToolName);
+          start = -1;
+          textParts = [];
+          turnMsgs = [];
+          lastToolName = null;
+        }
+      }
+    }
+    if (start >= 0) {
+      flushTurn(start, messages.length, textParts, turnMsgs, lastToolName);
     }
 
     const { lastInTurnSet: lastInTurn, lastNonSystemIdx } = collectTurnAssistantEnds(messages);
@@ -18005,7 +18852,7 @@ export function Chat({
       <div class="chat-main-column">
         {/* Message timeline */}
         <div
-          class="messages-container"
+          class={'messages-container' + (busy ? ' is-busy' : '') + (searchOpen ? ' is-search-open' : '')}
           tabIndex={-1}
           ref={attachTimeline}
           style={activeMainTabId !== 'chat' ? { display: 'none' } : undefined}
@@ -18361,7 +19208,40 @@ export function Chat({
             lastVisibleRole,
             lastRole,
           });
-          if (!mode) return null;
+          const preparingNode =
+            busy && preparingTools.length > 0 ? (
+              <div class="tool-preparing-list" role="status" aria-live="polite">
+                {preparingTools.map((item) => (
+                  <div
+                    key={`prep-${item.messageId ?? 'live'}-${item.index}`}
+                    class="tool-preparing-row"
+                  >
+                    <span class="tool-preparing-dot" aria-hidden="true" />
+                    {item.name ? (
+                      <>
+                        <span class="tool-preparing-label">{t('chat.preparingTool')}</span>
+                        <span class="tool-preparing-name">{frontendToolAlias(item.name)}</span>
+                      </>
+                    ) : (
+                      <span class="tool-preparing-label">{t('chat.preparingToolGeneric')}</span>
+                    )}
+                    {item.hint && (
+                      <span class="tool-preparing-hint" title={item.hint}>
+                        {item.hint}
+                      </span>
+                    )}
+                    {(item.argChars > 1 || Boolean(item.hint)) && (
+                      <span class="tool-preparing-size">
+                        {t('chat.preparingToolChars', {
+                          count: formatPreparingChars(item.argChars),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null;
+          if (!mode) return preparingNode;
           const lastUserTs = rootTurnUserTs(messages, messages.length);
           const statusAnchor = busy
             ? resolveLiveElapsedAnchor({
@@ -18372,12 +19252,15 @@ export function Chat({
               })
             : undefined;
           return (
-            <StatusRow
-              mode={mode}
-              liveAnchorMs={statusAnchor}
-              livePausedAtMs={turnTimerPause.pausedSinceMs}
-              livePausedOffsetMs={turnTimerPause.accumulatedPausedMs}
-            />
+            <>
+              {preparingNode}
+              <StatusRow
+                mode={mode}
+                liveAnchorMs={statusAnchor}
+                livePausedAtMs={turnTimerPause.pausedSinceMs}
+                livePausedOffsetMs={turnTimerPause.accumulatedPausedMs}
+              />
+            </>
           );
         })()}
 
@@ -18562,7 +19445,7 @@ export function Chat({
       {/* Floating input */}
       {persistenceWarning && (
         <div class="persistence-warning" role="status">
-          <span aria-hidden="true">⚠</span>
+          <AlertTriangle size={14} strokeWidth={1.9} class="persistence-warning-icon" aria-hidden="true" />
           <span>{persistenceWarning}</span>
           <button
             type="button"
@@ -18576,7 +19459,7 @@ export function Chat({
       )}
       {historyHint && (
         <div class="persistence-warning history-hint-warning" role="status">
-          <span aria-hidden="true">⚠</span>
+          <AlertTriangle size={14} strokeWidth={1.9} class="persistence-warning-icon" aria-hidden="true" />
           <span>{historyHint}</span>
           <button
             type="button"

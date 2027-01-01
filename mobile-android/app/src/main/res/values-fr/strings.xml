@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">Se connecter à votre JeikCode WebUI</string>
+    <string name="label_server_url">Adresse du serveur ou domaine</string>
+    <string name="hint_server_url">192.168.1.10:13457 ou https://example.com</string>
+    <string name="label_token">Jeton d\'accès (facultatif)</string>
+    <string name="hint_token">Laissez vide si votre session est encore active</string>
+    <string name="label_alias">Nom affiché (facultatif)</string>
+    <string name="hint_alias">Poste de travail</string>
+    <string name="btn_connect">Se connecter</string>
+    <string name="btn_scan_qr">Scanner un code QR</string>
+    <string name="section_saved_hosts">Hôtes enregistrés</string>
+    <string name="empty_saved_hosts">Aucun hôte enregistré</string>
+    <string name="btn_delete">Supprimer</string>
+    <string name="error_invalid_url">Saisissez une adresse HTTP ou HTTPS valide</string>
+    <string name="error_qr_invalid">Contenu du code QR non pris en charge</string>
+    <string name="qr_prompt">Alignez le code QR JeikCode WebUI dans le cadre</string>
+    <string name="http_warning_title">Connexion HTTP non chiffrée</string>
+    <string name="http_warning_message">Cette adresse n\'est pas un réseau local privé. Le trafic et les jetons seront envoyés sans TLS. Continuer ?</string>
+    <string name="ssl_error_title">Échec de vérification du certificat</string>
+    <string name="ssl_error_message">Le certificat TLS du serveur n\'est pas approuvé. Connexion annulée pour protéger votre session.</string>
+    <string name="action_continue">Continuer</string>
+    <string name="action_cancel">Annuler</string>
+    <string name="action_ok">OK</string>
+    <string name="error_load_title">Connexion impossible</string>
+    <string name="error_auth_message">Votre session a expiré ou l\'accès a été refusé. Revenez vous reconnecter avec un jeton valide.</string>
+    <string name="btn_retry">Réessayer</string>
+    <string name="btn_switch_host">Changer d\'hôte</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">Recharger</string>
+    <string name="menu_switch_host">Changer d\'hôte</string>
+    <string name="menu_clear_session">Effacer la session et reconnecter</string>
+    <string name="menu_exit">Quitter</string>
+    <string name="btn_file_chooser_error">Impossible d\'ouvrir le sélecteur de fichiers</string>
+    <string name="toast_download_started">Téléchargement démarré</string>
+    <string name="toast_download_failed">Impossible de démarrer le téléchargement</string>
+    <string name="toast_qr_filled">Adresse chargée depuis le code QR</string>
+</resources>

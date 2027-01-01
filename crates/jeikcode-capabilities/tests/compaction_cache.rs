@@ -16,42 +16,47 @@ use jeikcode_kernel::stream::{StreamEvent, TokenUsage};
 use jeikcode_kernel::testkit::{EchoTool, RecordingProvider};
 use jeikcode_kernel::tool::{ToolCall, ToolRegistry};
 
-/// A ~560-char echo arg → the tool RESULT (`echo: {…}`) clears MIN_COLLAPSE_SIZE (500)
-/// and is therefore eligible to stub once it falls out of the active turn.
-fn big_arg(tag: &str) -> String {
-    format!("{{\"text\":\"{tag}-{}\"}}", "x".repeat(550))
+/// Helper with configurable prompt token count and echo payload length for tests
+/// that exercise realistic context window sizes.
+fn call_round_with(id: &str, tag: &str, pad_len: usize, prompt: u32) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::ToolCall(ToolCall {
+            id: id.into(),
+            name: "echo".into(),
+            arguments: format!("{{\"text\":\"{tag}-{}\"}}", "x".repeat(pad_len)),
+        }),
+        StreamEvent::Usage(TokenUsage {
+            prompt,
+            completion: 1,
+            cached: 0,
+        }),
+        StreamEvent::Done { truncated: false },
+    ]
+}
+
+/// Round 2 of a turn with configurable prompt token count.
+fn answer_round_with_prompt(text: &str, prompt: u32) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta(text.into()),
+        StreamEvent::Usage(TokenUsage {
+            prompt,
+            completion: 1,
+            cached: 0,
+        }),
+        StreamEvent::Done { truncated: false },
+    ]
 }
 
 /// Round 1 of a turn: call echo with a big arg, report a HIGH prompt count (900) so the
 /// recorded `meta.used_tokens` trips `should_compact` at the NEXT task boundary against the
 /// caller's WATERMARK budget (window − fixed watermark buffer) and threshold.
 fn call_round(id: &str, tag: &str) -> Vec<StreamEvent> {
-    vec![
-        StreamEvent::ToolCall(ToolCall {
-            id: id.into(),
-            name: "echo".into(),
-            arguments: big_arg(tag),
-        }),
-        StreamEvent::Usage(TokenUsage {
-            prompt: 900,
-            completion: 1,
-            cached: 0,
-        }),
-        StreamEvent::Done { truncated: false },
-    ]
+    call_round_with(id, tag, 550, 900)
 }
 
 /// Round 2 of a turn: the model answers and ends the turn (still high usage).
 fn answer_round(text: &str) -> Vec<StreamEvent> {
-    vec![
-        StreamEvent::TextDelta(text.into()),
-        StreamEvent::Usage(TokenUsage {
-            prompt: 950,
-            completion: 1,
-            cached: 0,
-        }),
-        StreamEvent::Done { truncated: false },
-    ]
+    answer_round_with_prompt(text, 950)
 }
 
 async fn drive(handle: &mut jeikcode_kernel::agent::AgentHandle, text: &str) -> Vec<AgentEvent> {
@@ -205,13 +210,19 @@ async fn stub_compaction_keeps_the_wire_prefix_cacheable() {
 /// the same one-line summary, so a DRAIN+summary is observable on the wire. (A separate
 /// RecordingProvider instance from the main agent provider.)
 fn summary_provider() -> Arc<RecordingProvider> {
+    let summary = "## 1. Original User Messages\n\
+        SUMMARY of turn one request and exact user goals preserved for continuation.\n\n\
+        ## 2. Work State & Decisions\n\
+        Completed echo call c1 and verified output; continuing with subsequent turns.\n\n\
+        ## 3. Notes & User Preferences\n\
+        (none)";
     Arc::new(RecordingProvider::new(vec![
         vec![
-            StreamEvent::TextDelta("SUMMARY".into()),
+            StreamEvent::TextDelta(summary.into()),
             StreamEvent::Done { truncated: false },
         ],
         vec![
-            StreamEvent::TextDelta("SUMMARY".into()),
+            StreamEvent::TextDelta(summary.into()),
             StreamEvent::Done { truncated: false },
         ],
     ]))
@@ -224,20 +235,20 @@ fn summary_provider() -> Arc<RecordingProvider> {
 /// results. This is the regression lock for "auto-compaction now works without /compact".
 #[tokio::test]
 async fn auto_compaction_escalates_to_summary_at_high_utilization() {
-    // usage prompt 950 vs the 1_000-token window's watermark budget (1_000 − 250 = 750) →
-    // util ≈ 1.27 ≥ 0.78 → escalate. 3 turns:
-    //   t2 boundary: only 1 completed turn → nothing older than active → noop (no summary).
-    //   t3 boundary: 2 completed turns → turn 1 drainable + high util → DRAIN+SUMMARY.
+    // Realistic 16_000-token window clears the summary budget feasibility gate while keeping
+    // the watermark budget at 12_000 (16_000 − 4_000) and fresh_min at 1_560. Each turn carries
+    // ~3_600 chars (~1_800 tokens across call + result) so turn 2 clears fresh_min and turn 1
+    // is drainable. Usage 10_500 gives util ≈ 0.875 ≥ 0.78 without tripping pre-send emergency.
     let provider = Arc::new(
         RecordingProvider::new(vec![
-            call_round("c1", "t1"),
-            answer_round("done1"),
-            call_round("c2", "t2"),
-            answer_round("done2"),
-            call_round("c3", "t3"),
-            answer_round("done3"),
+            call_round_with("c1", "t1", 3_600, 10_000),
+            answer_round_with_prompt("done1", 10_500),
+            call_round_with("c2", "t2", 3_600, 10_000),
+            answer_round_with_prompt("done2", 10_500),
+            call_round_with("c3", "t3", 3_600, 10_000),
+            answer_round_with_prompt("done3", 10_500),
         ])
-        .with_ctx_window(1000),
+        .with_ctx_window(16_000),
     );
     let calls = provider.calls();
 

@@ -10,13 +10,13 @@ const { open, register } = useProductLightbox()
 
 const shots = computed(() => [
   {
-    src: '/images/product/desktop-workspace.png',
+    src: '/images/product/desktop-workspace.png?v=2',
     alt: m.value.desktopShotTitle,
     title: m.value.desktopShotTitle,
     description: m.value.desktopShotDesc,
   },
   {
-    src: '/images/product/tui-session.png',
+    src: '/images/product/tui-session.png?v=2',
     alt: m.value.tuiShotTitle,
     title: m.value.tuiShotTitle,
     description: m.value.tuiShotDesc,

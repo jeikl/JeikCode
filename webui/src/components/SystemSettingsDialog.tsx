@@ -45,8 +45,9 @@ import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
 import { NetworkSettingsPane } from './NetworkSettingsPane';
 import { ProcessesSettingsPane } from './ProcessesSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
-import { SettingsNumberInput, SettingsToggleSwitch } from './SettingsControls';
+import { SettingsInfoTip, SettingsNumberInput, SettingsToggleSwitch } from './SettingsControls';
 import { ShortcutRecorder } from './ShortcutRecorder';
+import { StorageEngineCard } from './StorageEngineCard';
 import { TerminalCheckCard } from './TerminalCheckCard';
 
 interface SystemSettingsDialogProps {
@@ -55,6 +56,7 @@ interface SystemSettingsDialogProps {
   focusSection?: 'agent_mode';
   projects?: ProjectInfo[];
   currentCwd?: string;
+  onStorageChanged?: () => void;
 }
 
 type TabKey = SystemSettingsTabKey;
@@ -184,6 +186,7 @@ export function SystemSettingsDialog({
   focusSection,
   projects: propProjects,
   currentCwd = '',
+  onStorageChanged,
 }: SystemSettingsDialogProps) {
   const {
     t,
@@ -208,6 +211,7 @@ export function SystemSettingsDialog({
   );
   const [githubCoauthor, setGithubCoauthor] = useState(true);
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
+  const [showProviderInModelLabel, setShowProviderInModelLabel] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const savedAutostartRef = useRef(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
@@ -369,6 +373,7 @@ export function SystemSettingsDialog({
           if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
           if (typeof res.github_coauthor === 'boolean') setGithubCoauthor(res.github_coauthor);
           if (typeof res.runtime_model_switch === 'boolean') setRuntimeModelSwitch(res.runtime_model_switch);
+          if (typeof res.show_provider_in_model_label === 'boolean') setShowProviderInModelLabel(res.show_provider_in_model_label);
           if (typeof res.autostart === 'boolean') {
             savedAutostartRef.current = res.autostart;
             setAutostart(res.autostart);
@@ -478,6 +483,7 @@ export function SystemSettingsDialog({
           process_display_mode: processDisplayMode,
           github_coauthor: githubCoauthor,
           runtime_model_switch: runtimeModelSwitch,
+          show_provider_in_model_label: showProviderInModelLabel,
           autostart,
           hide_taskbar_icon: hideTaskbarIcon,
           toggle_shortcut: toggleShortcut,
@@ -532,6 +538,7 @@ export function SystemSettingsDialog({
               process_display_mode: processDisplayMode,
               github_coauthor: githubCoauthor,
               runtime_model_switch: runtimeModelSwitch,
+              show_provider_in_model_label: showProviderInModelLabel,
               autostart,
               hide_taskbar_icon: hideTaskbarIcon,
               toggle_shortcut: toggleShortcut,
@@ -576,6 +583,9 @@ export function SystemSettingsDialog({
       }
       if (typeof settings.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
+      }
+      if (typeof settings.show_provider_in_model_label === 'boolean') {
+        setShowProviderInModelLabel(settings.show_provider_in_model_label);
       }
       if (typeof settings.autostart === 'boolean') {
         savedAutostartRef.current = settings.autostart;
@@ -959,26 +969,31 @@ export function SystemSettingsDialog({
                     </div>
                   </div>
 
+                  {/* 聊天输入栏的模型标签 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.showProviderInModelLabelTitle')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <SettingsToggleSwitch
+                        ariaLabel={t('settings.showProviderInModelLabelTitle')}
+                        checked={showProviderInModelLabel}
+                        disabled={loading || saving}
+                        onChange={setShowProviderInModelLabel}
+                      />
+                    </div>
+                  </div>
+
                   {/* 6. 仅 GitHub 提交携带 JeikCode 共创 */}
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title-row">
                         <span class="ds-setting-title">{t('settings.githubCoauthorTitle')}</span>
-                        <span class="ds-info-tip">
-                          <button
-                            type="button"
-                            class="ds-info-tip-trigger"
-                            aria-label={t('settings.githubCoauthorNoteAria')}
-                            aria-describedby="github-coauthor-tip"
-                          >
-                            <Info size={13} strokeWidth={2} aria-hidden="true" />
-                          </button>
-                          <span id="github-coauthor-tip" class="ds-info-tip-popover" role="tooltip">
-                            {t('settings.githubCoauthorNote')}
-                          </span>
-                        </span>
+                        <SettingsInfoTip
+                          text={t('settings.githubCoauthorNote')}
+                          ariaLabel={t('settings.githubCoauthorNoteAria')}
+                        />
                       </span>
-                      <span class="ds-setting-desc">{t('settings.githubCoauthorDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <label class="ds-switch">
@@ -1022,7 +1037,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.headerFoldTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.headerFoldHint')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <label class="ds-switch">
@@ -1122,7 +1136,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.aiSessionNamingTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.aiSessionNamingDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <SettingsToggleSwitch
@@ -1137,7 +1150,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.githubLogoTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.githubLogoDesc')}</span>
                     </div>
                     <div class="ds-setting-control">
                       <SettingsToggleSwitch
@@ -1152,7 +1164,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.autoUpdateTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.autoUpdateDesc')}</span>
                     </div>
                     <div class="ds-setting-control cfg-control-pair">
                       {autoUpdateEnabled && (
@@ -1177,7 +1188,6 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row notification-auto-popup-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.notificationAutoPopupTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.notificationAutoPopupDesc')}</span>
                       {notificationAutoPopupError && (
                         <span class="ds-setting-desc ds-save-error">{notificationAutoPopupError}</span>
                       )}
@@ -1192,6 +1202,7 @@ export function SystemSettingsDialog({
                     </div>
                   </div>
                 </div>
+                <StorageEngineCard onStorageChanged={onStorageChanged} />
               </div>
             )}
 

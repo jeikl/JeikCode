@@ -69,7 +69,7 @@ async fn plan_mode_blocks_a_write_tool_through_full_assembly() {
     let mut blocked_content = None;
     while let Some(ev) = h.events.recv().await {
         match ev {
-            AgentEvent::ToolResult { result } => {
+            AgentEvent::ToolResult { result, .. } => {
                 blocked_content = Some((result.is_error, result.content));
             }
             AgentEvent::TurnComplete { .. } => break,

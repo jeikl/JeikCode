@@ -708,58 +708,6 @@ export function withoutDisplayTruncation(value: string): string {
     : value;
 }
 
-/** Coalesced `/chat/watch` replay sends the whole text-so-far as one delta.
- *  Return only the part that is not already on the assistant. */
-export function unpaintedReplaySuffix(existing: string, incoming: string): string {
-  if (!incoming) return '';
-  const existingBody = withoutDisplayTruncation(existing);
-  if (!existingBody) return incoming;
-  if (incoming.startsWith(existingBody)) {
-    return incoming.length === existingBody.length ? '' : incoming.slice(existingBody.length);
-  }
-  existing = existingBody;
-  if (!existing) return incoming;
-  if (existing === incoming || existing.endsWith(incoming) || existing.startsWith(incoming)) return '';
-  if (incoming.startsWith(existing)) return incoming.slice(existing.length);
-  const painted = collapseWs(existing);
-  const chunk = collapseWs(incoming);
-  if (!chunk) {
-    // 纯空白增量（段落/列表分隔的换行、Markdown 缩进）绝不能当成"已画过"丢弃：
-    // provider 常把 "\n\n" 作为独立 delta 发出，丢了它 live 渲染就会把行/列表
-    // 粘在一起（刷新读全文才恢复）。
-    // 去重只针对"画布末尾已有同类空白"：重放/重复帧不得叠空行，
-    // 但末尾是空格之类非换行空白时，新的换行依然必须画上去。
-    const tail = existing.match(/\s+$/)?.[0] ?? '';
-    if (tail.endsWith(incoming)) return '';
-    if (incoming.includes('\n') && tail.includes('\n')) return '';
-    return incoming;
-  }
-  if (painted === chunk || painted.endsWith(chunk) || painted.startsWith(chunk)) {
-    // 折叠比较会把"非空白内容已画过、但换行骨架不同"的重放也判成已画过：
-    // 画布若已经粘连（旧版本丢过换行），直接丢弃就永远无法自愈。
-    // 安全收尾：非空白内容确实已存在时，只补回缺失的前导空白（不重写正文、不重复文本）。
-    const skeleton = (value: string) => value.replace(/[^\S\n]+/g, '');
-    if (!incoming.includes('\n') || skeleton(existing).endsWith(skeleton(incoming))) return '';
-    const leadingWhitespace = incoming.match(/^\s+/)?.[0] ?? '';
-    return leadingWhitespace && !existing.endsWith(leadingWhitespace) ? leadingWhitespace : '';
-  }
-  if (chunk.startsWith(painted) && painted.length > 0) {
-    // 按「非空白字符」对齐走完 painted，再返回 incoming 真正剩下的部分。
-    // 旧实现直接拿 painted.length 去数 incoming 的非空白字符，而 painted 是
-    // 空白折叠后的串（仍包含空格）——空格越多就多吃几个字，重放尾巴被切成
-    // 半句话，正文里出现 jsonl 中并不存在的拼接片段。
-    const paintedNonSpace = painted.replace(/\s/g, '').length;
-    let cursor = 0;
-    let stripped = 0;
-    while (cursor < incoming.length && stripped < paintedNonSpace) {
-      if (!/\s/.test(incoming[cursor]!)) stripped += 1;
-      cursor += 1;
-    }
-    return incoming.slice(cursor);
-  }
-  return incoming;
-}
-
 /**
  * Id-based tail dedup for snapshot reconciliation.
  * Drop canvas-tail messages whose stable `id` already exists in the settled
@@ -876,10 +824,6 @@ export function shouldLockSendAsDetached(_input: {
   thisTabOwnsTurn: boolean;
 }): boolean {
   return false;
-}
-
-function collapseWs(value: string): string {
-  return value.replace(/\s+/g, '');
 }
 
 export function isWatchTurnActivationEvent(type: string): boolean {
@@ -1250,6 +1194,10 @@ export interface ComposerContextMeter {
   total: number;
   limit: number | null;
   pctOfLimit: number | null;
+  /** 未封顶的真实占比（如 725k/262k = 277），供 tooltip 与详情百分比准确呈现超窗幅值。 */
+  rawPctOfLimit: number | null;
+  /** 当前上下文占用是否已超出模型窗口上限。 */
+  overLimit: boolean;
   pillLabel: string;
   ringCenterLabel: string;
   ring: ContextRingModel;
@@ -1287,9 +1235,13 @@ export function buildComposerContextMeter(
     : null;
   const hasUsage = Boolean(tokens);
   const hasData = hasUsage || limit !== null;
-  const pctOfLimit = limit !== null
-    ? Math.min(100, Math.round((total / limit) * 100))
+  const rawPctOfLimit = limit !== null
+    ? Math.round((total / limit) * 100)
     : null;
+  const pctOfLimit = rawPctOfLimit !== null
+    ? Math.min(100, rawPctOfLimit)
+    : null;
+  const overLimit = limit !== null && total > limit;
   const ring = contextRingModel({
     total,
     limit,
@@ -1320,6 +1272,8 @@ export function buildComposerContextMeter(
     total,
     limit,
     pctOfLimit,
+    rawPctOfLimit,
+    overLimit,
     pillLabel,
     ringCenterLabel,
     ring,

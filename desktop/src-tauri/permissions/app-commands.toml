@@ -11,5 +11,6 @@ commands.allow = [
   "terminal_install_cli",
   "terminal_uninstall_cli",
   "start_desktop_shell_update",
-  "install_desktop_shell_update"
+  "install_desktop_shell_update",
+  "desktop_read_dropped_file"
 ]

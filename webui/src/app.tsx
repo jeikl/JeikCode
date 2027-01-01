@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { lazy, Suspense } from 'preact/compat';
 import type { ComponentChildren } from 'preact';
+import { Menu } from 'lucide-react';
 import { Chat } from './components/Chat';
 import { Sidebar } from './components/Sidebar';
 import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
@@ -20,6 +21,8 @@ import { onGlobalEvent, startGlobalEventStream } from './lib/globalEvents';
 import { notificationLocaleForLang } from './lib/notifications';
 import { clearCompletedBadgeIds, isUserDrivenScroll, nextCompletedBadgeIds } from './lib/completedBadge';
 import { RemoteAccessControl } from './components/RemoteAccessControl';
+import { AuthExpiredDialog } from './components/AuthExpiredDialog';
+import { isAuthExpired, onAuthExpiredChange } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { ToastHost, showToast } from './components/Toast';
 import { ConfirmModalHost } from './components/ConfirmDialog';
@@ -37,6 +40,7 @@ import type { PendingChatSearchJump } from './lib/canvasSearch';
 // 设置类弹窗体积小且高频直达，静态导入可彻底消除首次冷启动点击左下角齿轮时的 Suspense 骨架切换闪动。
 import { ThemeDialog, LanguageDialog, ModelConfigDialog } from './components/SettingsDialogs';
 import { SystemSettingsDialog } from './components/SystemSettingsDialog';
+import { LegacyMigrationModal } from './components/LegacyMigrationModal';
 const OnboardingWizard = lazy(() => import('./components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard })));
 const UpdateDialog = lazy(() => import('./components/UpdateDialog').then((m) => ({ default: m.UpdateDialog })));
 const ConfigSyncModal = lazy(() => import('./components/ConfigSyncModal').then((m) => ({ default: m.ConfigSyncModal })));
@@ -93,6 +97,8 @@ import {
   checkUpdate,
   checkNotifications,
   getNotificationState,
+  getStorageStatus,
+  type StorageStatusSnapshot,
   markNotificationRead,
   claimNotificationAutoPopup,
   fetchUpgradeDiffs,
@@ -105,6 +111,7 @@ import {
 } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
 import { setStreamEpoch } from './lib/streamCursor';
+import { initPerfMonitorFromHealth } from './lib/perfMonitor';
 import { sessionMessagesToMarkdownLines } from './lib/historyMessages';
 import { onSoftRefresh } from './lib/appRefresh';
 import { hasCoreUpdate, hasEffectiveUpdate } from './lib/updateRouting';
@@ -528,10 +535,15 @@ export function App() {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const onboardingHandledRef = useRef(false);
   const [configDiffs, setConfigDiffs] = useState<ConfigDiffItem[] | null>(null);
+  const [configDiffsVersion, setConfigDiffsVersion] = useState<string>('');
   // 通知中心：公告未读状态 / 弹窗开关 / 自动弹出一次性 claim 去重
   const [notificationState, setNotificationState] = useState<NotificationStateResponse | null>(null);
   const [notificationDialogOpen, setNotificationDialogOpen] = useState(false);
   const notificationAutoClaimedRef = useRef<Set<string>>(new Set());
+  // Stage 5D: legacy-to-SQLite migration prompt state (delayed 3.5s, suppressed behind update dialog).
+  const [storageStatus, setStorageStatus] = useState<StorageStatusSnapshot | null>(null);
+  const [showMigrationModal, setShowMigrationModal] = useState(false);
+  const migrationProbedRef = useRef(false);
   const openOnboardingIfNeededAfterDiffSync = useCallback(() => {
     if (onboardingDone() || onboardingHandledRef.current) return;
     getModels()
@@ -607,7 +619,10 @@ export function App() {
       if (skipIfHidden && typeof document !== 'undefined' && document.hidden) return;
       getHealth()
         .then((info) => {
-          if (!cancelled) setStreamEpoch(info.instance_id ?? null);
+          if (!cancelled) {
+            setStreamEpoch(info.instance_id ?? null);
+            initPerfMonitorFromHealth(info.perf_trace_enabled === true);
+          }
         })
         .catch(() => {
           /* health 不可用：保持上一个已知纪元；从未拿到过则游标一律视为无效 */
@@ -615,7 +630,10 @@ export function App() {
     };
     getBootstrap()
       .then((boot) => {
-        if (!cancelled) setStreamEpoch(boot.health?.instance_id ?? null);
+        if (!cancelled) {
+          setStreamEpoch(boot.health?.instance_id ?? null);
+          initPerfMonitorFromHealth(boot.health?.perf_trace_enabled === true);
+        }
       })
       .catch(() => syncEpoch(false));
     // 只在回前台 / 网络恢复这类边沿校准纪元；不设置周期轮询。
@@ -634,23 +652,32 @@ export function App() {
 
   useEffect(() => {
     if (!headerMenuRef.current) return;
+    let rafId: number | null = null;
+    const applyWidth = (w: number) => {
+      setHeaderWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+    };
     const updateWidth = () => {
       if (headerMenuRef.current) {
-        setHeaderWidth(headerMenuRef.current.clientWidth);
+        applyWidth(headerMenuRef.current.clientWidth);
       }
     };
     updateWidth();
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver((entries) => {
-        for (const entry of entries) {
-          setHeaderWidth(entry.contentRect.width);
-        }
+        const nextWidth = entries[entries.length - 1]?.contentRect.width;
+        if (nextWidth == null) return;
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          applyWidth(nextWidth);
+        });
       });
       ro.observe(headerMenuRef.current);
     }
     window.addEventListener('resize', updateWidth);
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', updateWidth);
     };
@@ -1154,6 +1181,7 @@ export function App() {
           if (cancelled) return;
           const hasUpgradeModal = Boolean(res.should_prompt && res.diffs.length > 0);
           if (hasUpgradeModal) {
+            setConfigDiffsVersion(res.current_version || '');
             setConfigDiffs(res.diffs);
           }
           if (res.bootstrapped || (!hasUpgradeModal && !onboardingDone())) {
@@ -1327,7 +1355,7 @@ export function App() {
     if (!latest.unread || !latest.body_ready) return;
     if (notificationDialogOpen) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (showUpdateDialog || showOnboarding || (configDiffs && configDiffs.length > 0)) return;
+    if (showUpdateDialog || showOnboarding || showMigrationModal || (configDiffs && configDiffs.length > 0)) return;
     if (settingsSection || headerDialog) return;
     if (notificationAutoClaimedRef.current.has(latest.id)) return;
     const timer = window.setTimeout(() => {
@@ -1350,10 +1378,46 @@ export function App() {
     notificationDialogOpen,
     showUpdateDialog,
     showOnboarding,
+    showMigrationModal,
     configDiffs,
     settingsSection,
     headerDialog,
     acknowledgeNotification,
+  ]);
+
+  useEffect(() => {
+    if (migrationProbedRef.current) return;
+    if (showUpdateDialog || showOnboarding || notificationDialogOpen) return;
+    if (configDiffs && configDiffs.length > 0) return;
+    if (settingsSection || headerDialog) return;
+    const timer = window.setTimeout(() => {
+      if (migrationProbedRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      migrationProbedRef.current = true;
+      getStorageStatus()
+        .then((snap) => {
+          setStorageStatus(snap);
+          if (
+            snap.runtime_ready &&
+            snap.mode === 'legacy' &&
+            !snap.dismissed &&
+            (snap.has_legacy_files || snap.legacy_session_count > 0)
+          ) {
+            setShowMigrationModal(true);
+          }
+        })
+        .catch(() => {
+          /* older daemon without Stage 5C routes */
+        });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [
+    showUpdateDialog,
+    showOnboarding,
+    notificationDialogOpen,
+    configDiffs,
+    settingsSection,
+    headerDialog,
   ]);
 
   // 把当前 session id（取前 8 位）同步进 URL，刷新后可恢复。
@@ -1706,6 +1770,18 @@ export function App() {
         ? rememberedNavSession.project_hash
         : undefined;
 
+  const [authLocked, setAuthLocked] = useState(isAuthExpired);
+  useEffect(() => {
+    const unsubscribe = onAuthExpiredChange(setAuthLocked);
+    if (isAuthExpired()) setAuthLocked(true);
+    return unsubscribe;
+  }, []);
+
+  // 认证失效后彻底卸载主工作区并直接内联渲染全屏令牌解锁页，避免解耦兄弟节点 Portal 异常造成空屏。
+  if (authLocked) {
+    return <AuthExpiredDialog forceOpen />;
+  }
+
   return (
     <div class="app">
       {/* ===== Full-height sidebar (通栏)：品牌 + 收起按钮在其顶部 ===== */}
@@ -1774,7 +1850,7 @@ export function App() {
             aria-label={t('header.menu')}
             title={t('header.sessionList')}
           >
-            ☰
+            <Menu size={16} strokeWidth={1.8} aria-hidden="true" />
           </button>
 
           {/* 移动端顶部：左上角会话与Diff标签下拉收纳框 */}
@@ -2357,6 +2433,7 @@ export function App() {
             liveRunning={Boolean(sessionId && liveRunningIds.has(sessionId))}
             onSessionId={handleSessionAssigned}
             cwd={cwd}
+            projectHash={projectHash}
             projects={sidebarProjectsList}
             onSelectSession={handleSelectSession}
             onPermission={setPending}
@@ -2432,6 +2509,7 @@ export function App() {
           initialTab="models"
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2440,6 +2518,7 @@ export function App() {
           initialTab="context"
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2447,6 +2526,7 @@ export function App() {
         <SystemSettingsDialog
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2456,6 +2536,7 @@ export function App() {
           focusSection="agent_mode"
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2488,6 +2569,18 @@ export function App() {
           />
         </LazyBoundary>
       )}
+      {showMigrationModal && storageStatus && !showUpdateDialog && (
+        <LegacyMigrationModal
+          mode="auto"
+          initialStatus={storageStatus}
+          onClose={() => setShowMigrationModal(false)}
+          onCompleted={(next) => {
+            setStorageStatus(next);
+            setShowMigrationModal(false);
+            setSessionListVersion((v) => v + 1);
+          }}
+        />
+      )}
       {notificationDialogOpen && (
         <AnnouncementDialog
           latest={notificationState?.latest ?? null}
@@ -2510,6 +2603,7 @@ export function App() {
         <LazyBoundary>
           <ConfigSyncModal
             diffs={configDiffs}
+            currentVersion={configDiffsVersion}
             onDone={(count) => {
               setConfigDiffs(null);
               // 选中大于 0 个文件才弹出成功提示；若选中 0 个文件点击确定直接静默完成，不跳提示

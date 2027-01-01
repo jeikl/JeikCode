@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">الاتصال بواجهة JeikCode WebUI الخاصة بك</string>
+    <string name="label_server_url">عنوان الخادم أو النطاق</string>
+    <string name="hint_server_url">192.168.1.10:13457 أو https://example.com</string>
+    <string name="label_token">رمز الوصول (اختياري)</string>
+    <string name="hint_token">اتركه فارغاً إذا كانت الجلسة لا تزال نشطة</string>
+    <string name="label_alias">الاسم المعروض (اختياري)</string>
+    <string name="hint_alias">محطة العمل</string>
+    <string name="btn_connect">اتصال</string>
+    <string name="btn_scan_qr">مسح رمز QR</string>
+    <string name="section_saved_hosts">المضيفات المحفوظة</string>
+    <string name="empty_saved_hosts">لا توجد مضيفات محفوظة بعد</string>
+    <string name="btn_delete">حذف</string>
+    <string name="error_invalid_url">أدخل عنوان HTTP أو HTTPS صالحاً</string>
+    <string name="error_qr_invalid">محتوى رمز QR غير مدعوم</string>
+    <string name="qr_prompt">ضع رمز QR الخاص بـ JeikCode WebUI داخل الإطار</string>
+    <string name="http_warning_title">اتصال HTTP غير مشفر</string>
+    <string name="http_warning_message">هذا العنوان ليس ضمن شبكة محلية خاصة. ستُرسل البيانات والرموز بدون تشفير TLS. هل تريد المتابعة؟</string>
+    <string name="ssl_error_title">فشل التحقق من الشهادة</string>
+    <string name="ssl_error_message">شهادة TLS للخادم غير موثوقة. تم إلغاء الاتصال لحماية جلستك.</string>
+    <string name="action_continue">متابعة</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_ok">حسناً</string>
+    <string name="error_load_title">تعذر الاتصال</string>
+    <string name="error_auth_message">انتهت صلاحية الجلسة أو تم رفض الوصول. عد وأعد الاتصال برمز صالح.</string>
+    <string name="btn_retry">إعادة المحاولة</string>
+    <string name="btn_switch_host">تبديل المضيف</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">إعادة التحميل</string>
+    <string name="menu_switch_host">تبديل المضيف</string>
+    <string name="menu_clear_session">مسح الجلسة وإعادة الاتصال</string>
+    <string name="menu_exit">إنهاء التطبيق</string>
+    <string name="btn_file_chooser_error">تعذر فتح منتقي الملفات</string>
+    <string name="toast_download_started">بدأ التنزيل</string>
+    <string name="toast_download_failed">تعذر بدء التنزيل</string>
+    <string name="toast_qr_filled">تم تحميل العنوان من رمز QR</string>
+</resources>

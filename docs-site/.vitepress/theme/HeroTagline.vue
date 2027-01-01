@@ -10,17 +10,17 @@ interface TaglineToken {
 }
 
 const SPEC_KEYWORDS = [
-  '仅有 512MB 内存的路由器',
-  '僅有 512MB 記憶體的路由器',
-  'router with just 512MB of RAM',
-  '512MB のメモリしか搭載していないルーター',
-  '512MB 메모리의 라우터',
-  'router chỉ có 512MB RAM',
-  'роутере с 512MB ОЗУ',
-  'routeur doté de seulement 512MB de RAM',
-  'router con solo 512MB de RAM',
-  'Router mit nur 512MB RAM',
-  'جهاز راوتر بذاكرة 512MB فقط',
+  '仅有 256MB 内存的路由器',
+  '僅有 256MB 記憶體的路由器',
+  'router with just 256MB of RAM',
+  '256MB のメモリしか搭載していないルーター',
+  '256MB 메모리의 라우터',
+  'router chỉ có 256MB RAM',
+  'роутере с 256MB ОЗУ',
+  'routeur doté de seulement 256MB de RAM',
+  'router con solo 256MB de RAM',
+  'Router mit nur 256MB RAM',
+  'جهاز راوتر بذاكرة 256MB فقط',
 ]
 
 const CORE_KEYWORDS = [

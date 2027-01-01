@@ -50,6 +50,23 @@ pub fn normalize_dir_path(p: &Path) -> String {
 }
 
 impl DirIndex {
+    /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
+    pub fn memory_stats_json(&self) -> serde_json::Value {
+        let dirs_key_bytes: u64 = self.dirs.keys().map(|k| k.capacity() as u64).sum();
+        let children_bytes: u64 = self
+            .children
+            .iter()
+            .map(|(k, v)| {
+                k.capacity() as u64 + v.iter().map(|c| c.capacity() as u64 + 24).sum::<u64>()
+            })
+            .sum();
+        serde_json::json!({
+            "dirs_count": self.dirs.len(),
+            "children_dirs": self.children.len(),
+            "approx_bytes": dirs_key_bytes.saturating_add(children_bytes),
+        })
+    }
+
     /// Build the aggregate index from the workspace graph.
     pub fn build(graph: &CodeGraph) -> Self {
         let mut dirs: HashMap<String, DirEntry> = HashMap::new();
@@ -156,7 +173,7 @@ mod tests {
                 name: name.into(),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: PathBuf::from(file),
+                file: std::sync::Arc::from(Path::new(file)),
                 start_line: 1,
                 end_line: 5,
                 signature: None,

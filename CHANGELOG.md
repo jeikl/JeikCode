@@ -21,6 +21,292 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.6 (2027-01-01)
+
+- **[MCP & Skills] Immediate Live Updates & Home-Directory Scope Accuracy**:
+  - Applied MCP and Skills toggles, edits, trust approvals, and reloads to active kept-alive sessions starting on the very next turn (including switching between zero and multiple enabled servers), without restarting unaffected healthy MCP connections.
+  - Preserved MCP server instructions and Skills catalogs reliably after live reloads or provider rebuilds, and fixed global Skills toggles so all active projects refresh consistently.
+  - Detected workspaces that share the global `~/.jeikcode/mcp.json` file (such as opening `~/`), preventing global settings from being mirrored as project overrides and hiding the redundant project toggle in the sidebar menu to match Skills.
+
+- **[WebUI & Auth] Fixed 401 Blank Screen**:
+  - Fixed a race condition where opening WebUI without valid credentials on `127.0.0.1` or other low-latency origins could leave a blank screen with no token prompt; the full-screen token unlock dialog now renders immediately across desktop, remote WebUI, and mobile PWA shortcuts while preserving external-change lock messages.
+
+- **[Providers & Stability] Raw Error Reporting & Fewer Unnecessary Rebuilds**:
+  - Reported concise raw upstream errors (including capped key-redacted response bodies, redirect targets, and DNS resolution details where relevant) for model fetching and chat stream failures without speculative troubleshooting hints, prevented `401` error bodies from being misclassified as blocked redirects, and unified plain-mode error prefixes with localized formatting.
+  - Avoided unnecessary provider rebuilds when unrelated global settings change and skipped redundant `config.toml` rewrites when first-turn defaults are unchanged.
+
+- **[CLI & TUI] AgentRAMBench Headless & Interactive Compatibility**:
+  - Added `-r` / `--resume <ID|latest>` and `-i` / `--initial-prompt <PROMPT>` options with help text localized across all 11 languages.
+  - Added automatic in-memory provider synthesis from `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, or `GOOGLE_GEMINI_BASE_URL` environment variables when unconfigured, plus `JEIKCODE_OFFLINE` to skip remote catalog fetches and update polling.
+  - Disabled interactive `request_user_input` prompts in headless and scheduled runs, added clean `SIGTERM` / `SIGINT` shutdown with bounded flush, printed the session ID on stderr with `-v`, and returned a non-zero exit code when hitting rate limits.
+
+---
+
+- **[MCP 与 Skills] 运行中即时生效与家目录作用域修复**：
+  - MCP 与 Skills 的开关、修改、信任与重载现已在保活会话的下一轮对话即时生效（含从 0 到多个、多个到 0 的切换），且不重启未受影响的健康 MCP 连接。
+  - 确保热重载或重建运行时后，MCP 服务说明与 Skills 目录不再丢失，并修复全局 Skills 开关仅刷新单项目的问题。
+  - 当工作目录与全局 `~/.jeikcode/mcp.json` 指向同一文件（例如在 `~/` 目录下）时，不再把全局禁用误镜像为项目级覆盖，并在侧栏右键菜单中统一隐藏多余的「项目」项以对齐 Skills。
+
+- **[WebUI 与鉴权] 修复 401 白屏问题**：
+  - 修复在 `127.0.0.1` 或其他低延迟地址无凭据访问时可能直接黑屏、不弹出令牌输入框的竞态问题；桌面端、异地 WebUI 与手机 PWA 快捷方式现均会立即展示全屏令牌解锁页，并保留桌面端外部修改锁定提示。
+
+- **[提供商与稳定性] 纯净上游报错与减少无效重建**：
+  - 模型拉取与聊天流式报错统一展示简洁的上游原文（含限长脱敏错误体、重定向目标及域名 DNS 解析结果），去掉猜测性排查提示；避免 `401` 响应体被误判为重定向拦截，并将纯文本模式错误前缀对齐本地化文案。
+  - 修改无关全局配置时不再误触发运行时重建，首轮默认模型参数未变化时跳过冗余的 `config.toml` 写盘。
+
+- **[CLI 与 TUI] AgentRAMBench 无头与交互兼容**：
+  - 新增 `-r` / `--resume <ID|latest>` 与 `-i` / `--initial-prompt <PROMPT>` 参数，并补齐全部 11 种语言的帮助文案。
+  - 支持在未配置提供商时从 `ANTHROPIC_BASE_URL`、`OPENAI_BASE_URL` 或 `GOOGLE_GEMINI_BASE_URL` 环境变量自动合成临时提供商，并新增 `JEIKCODE_OFFLINE` 离线模式跳过远程模型目录拉取与更新检查。
+  - 在无头与定时任务模式下禁用 `request_user_input` 交互提问，完善 `SIGTERM` / `SIGINT` 优雅退出刷盘，`-v` 模式下在 stderr 输出会话 ID，以及触发限流时返回非零退出码。
+
+## v7.8.0-beta.5 (2026-12-31)
+
+- **[MCP & Skills] Search-and-Call Architecture, Scope Semantics & Memory Optimization**:
+  - Replaced mounting all third-party MCP tools directly with on-demand `mcp_search` and `mcp_call` wrappers, guided by catalog usage instructions, bilingual thesaurus retrieval, and compaction summary preservation.
+  - Switched MCP and Skills enable/disable resolution to project-over-global precedence, defaulted user-level `~/.jeikcode/mcp.json` entries to `global` scope, and enabled incremental MCP reloads so toggling or editing one server no longer tears down healthy connections or resets schema caches.
+  - Unified lazy connections, 20-second minimum cold-start wait, idle server reclamation, and offline workspace catalog reconciliation when forking or moving sessions across workspaces.
+  - Fixed `session`-scoped MCP servers getting stuck in a `connecting` state and eliminated transient status flashes when switching workspaces or loading global servers by synchronously hydrating cached statuses.
+
+- **[Edit Tool] Higher First-Try Accuracy & Clearer Diagnostics**:
+  - Added caret-centered context windows on miss errors, partial hunk application for batch edits while preserving intentional duplicate hunks, consistent 0-based `edits[N]` indices in skipped hunk reports, and stricter overlap/boundary handling to reduce wasted model round-trips.
+
+- **[WebUI & Desktop] IDE Vector Icons, Batch Navigation, Folder Attachments & Mobile Input**:
+  - Added search, multi-select, select-all, invert-selection, right-click batch actions, `SKILL.md` side-by-side preview, and newest-first sorting to the sidebar MCP & Skills menus.
+  - Streamlined MCP, Skills, Schedule, Webhook, Process, System, and Context Compaction settings forms with aligned compact controls, seconds-based MCP timeout display, inline config path headers, save-time delete confirmations, and separated Skills / MCP context breakdown rows.
+  - Replaced native emojis and letter toolbar buttons across WebUI with IDE-style vector SVG icons, added folder reference attachments with macOS permission pre-checks and desktop drag-and-drop target routing, improved mobile composer collapsing from live soft-keyboard state, and refined maskable PWA icon padding.
+
+- **[Session Storage & Performance] Lazy SQLite Shards & Telemetry Pruning**:
+  - Opened session SQLite shards lazily on demand and served full catalog listings strictly from `catalog.db`, eliminating cold shard wakeups on startup while evicting idle shards to reduce background memory and thread usage.
+  - Bounded `eval_round_deltas` retention in `telemetry.db` to 2 days / 64 MiB and fixed `PRAGMA incremental_vacuum` row draining so freed freelist pages are actually reclaimed to disk.
+
+---
+
+- **[MCP 与 Skills] 按需检索调用架构、作用域语义修正与内存优化**：
+  - 将全量直挂第三方 MCP 工具重构为按需挂载 `mcp_search` 与 `mcp_call` 包装器，结合目录引导、双语词表检索与上下文压缩摘要保留，大幅降低上下文占用。
+  - 将 MCP 与 Skills 启停合并逻辑修正为项目级优先于全局级，用户级 `~/.jeikcode/mcp.json` 默认归属 `global` 作用域，并改为增量热重载，单服务变更不再断开健康连接或清空缓存。
+  - 统一懒连接、20 秒最小冷启动等待、空闲服务自动回收，以及跨工作区分叉/迁移会话时的零进程离线目录合成。
+  - 修复 `session` 作用域 MCP 服务永久卡在连接中以及切换工作区或加载全局服务时状态灯假闪黄的问题，改为同步水合已缓存状态。
+
+- **[文件编辑] 提升首次命中率与诊断清晰度**：
+  - 未命中报错新增带 `^` 指示符的居中上下文窗口，支持批量编辑部分成功应用并保留合法重复修改块，统一 `skipped hunks` 的 0-based `edits[N]` 下标与边界重叠处理，显著减少模型无效往返与错误率。
+
+- **[WebUI 与桌面端] IDE 矢量图标、批量导航、文件夹附件与移动端体验**：
+  - 侧栏 MCP 与 Skills 下拉新增搜索框、多选/全选/反选、右键批量操作、`SKILL.md` 右侧预览及最新优先排序。
+  - 全面精简并统一 MCP、Skills、定时任务、Webhook、进程、系统与上下文压缩等设置面板布局，MCP 超时改以秒展示，配置文件路径上移至顶栏，保存时增加删除二次确认，并在上下文统计中独立拆分 Skills 与 MCP 占用行。
+  - 全站图标重构为 IDE 风格矢量 SVG，新增文件夹引用附件与 macOS 权限预检、桌面端拖放落点分流与权限回退、移动端基于实时软键盘状态的输入框自动收起，以及 PWA 图标安全区留白修复。
+
+- **[会话存储与性能] SQLite 分片懒加载与遥测磁盘回收**：
+  - 会话 SQLite 分片改为按需懒打开并在空闲后自动驱逐释放，同时会话目录列表改为严格只读 `catalog.db`，彻底避免启动阶段唤醒冷分片，降低后台常驻内存与线程数。
+  - 将 `telemetry.db` 中 `eval_round_deltas` 默认保留收敛至 2 天 / 64 MiB 上限，并修复 `PRAGMA incremental_vacuum` 结果行未消费导致空闲页未真正归还磁盘的问题。
+
+## v7.8.0-beta.4 (2026-12-30)
+
+- **[Autostart] Reliable Windows Task Scheduler Fallback & Honest Error Retention**:
+  - Added an automatic PowerShell `ScheduledTasks` fallback (`Get-ScheduledTask` / `Register-ScheduledTask` / `Unregister-ScheduledTask`) when `schtasks.exe` exits with `-1` (`0xffffffff`) or silent failures on Windows builds such as 26H1 Build 28000, preventing false startup autostart errors and ensuring elevated tasks can still be disabled cleanly.
+  - Only cleared `autostart_error` when the autostart toggle actually changes across Windows, macOS, and Linux so saving unrelated settings with `Ctrl+S` no longer hides unresolved autostart failures.
+
+- **[Desktop Installers] Restored Linux and macOS Desktop Builds**:
+  - Fixed a non-Windows desktop compilation error that prevented Linux (`.deb`, `.AppImage`) and macOS (`.dmg`, `.app.tar.gz`) desktop installers from shipping in `v7.8.0-beta.3`.
+
+- **[Release Pipeline] Reliable Multi-Stage Publishing**:
+  - Prevented secondary platform publish jobs (`darwin-arm64`, `darwin-x64`, `windows-arm64`) from cancelling each other when updating the same GitHub Release concurrently.
+
+---
+
+- **[开机自启] Windows 计划任务自动回退与错误状态准确保留**：
+  - 当 `schtasks.exe` 在 Windows 26H1 Build 28000 等系统上静默返回 `-1`（`0xffffffff`）或无输出失败时，自动回退至 PowerShell `ScheduledTasks` 模块（`Get-ScheduledTask` / `Register-ScheduledTask` / `Unregister-ScheduledTask`），消除更新重启后的误报红字并保证高权限任务可正常查询与删除。
+  - 统一在 Windows、macOS、Linux 上改为仅当开机自启开关**实际变更**时才清除 `autostart_error`，避免按 `Ctrl+S` 保存其他设置时静默抹掉未解决的自启失败提示。
+
+- **[桌面端安装包] 恢复 Linux 与 macOS 桌面包构建**：
+  - 修复非 Windows 平台桌面端编译错误，补齐 `v7.8.0-beta.3` 中缺失的 Linux（`.deb`、`.AppImage`）与 macOS（`.dmg`、`.app.tar.gz`）桌面安装包。
+
+- **[发布流水线] 提升分段补发稳定性**：
+  - 修复多个补发任务（`darwin-arm64`、`darwin-x64`、`windows-arm64`）同时更新同一个 GitHub Release 时互相取消的问题。
+
+## v7.8.0-beta.3 (2026-12-30)
+
+- **[Desktop & Self-Update] Reliable Cross-Platform Hot and Full Updates**:
+  - Defaulted the desktop update dialog to the fast hot-update core whenever available instead of switching to full desktop installer mode automatically.
+  - Fixed Windows full desktop updates failing to close and relaunch cleanly by starting the installer independently and exiting the desktop shell gracefully, and fixed tray restarts so `--minimized` instances no longer exit on single-instance checks (including PR #142 and PR #144).
+  - Hardened macOS `.app.tar.gz` and Linux AppImage full updates with detached replacement, bounded exit waiting, cleanup on failure, and clean AppImage restart environments; kept `.dmg`, `.deb`, and read-only locations open for manual installation instead of closing the app prematurely.
+  - Preserved pending desktop shell installers across core hot-updates while cleaning up stale or invalid entries, added manual open/reveal recovery actions on launch errors, and hardened Unix/Windows in-place hot-update replacement and restart fallback behavior.
+
+- **[WebUI & PWA] Light-Mode Contrast, Standalone PWA, Drafts & Provider Badges**:
+  - Deepened light-mode text and semantic accent colors across WebUI to meet WCAG AA readability on light surfaces.
+  - Added standalone PWA installation support (manifest, standard/maskable/Apple Touch icons, passthrough service worker, and proper cache headers), dynamic `theme-color` status bar synchronization matching manual theme overrides, and landscape/drawer safe-area insets.
+  - Added an optional right-side provider badge toggle for the composer model selector across all 11 locales without repeating the provider prefix in the model name (PR #141).
+  - Persisted composer drafts independently per project so switching workspaces keeps unsent messages intact (PR #143).
+
+- **[Mobile] Lightweight Android WebView Shell**:
+  - Added a standalone Kotlin + System WebView Android shell (`mobile-android/`) with QR code scanning, saved host management, strict TLS verification, unencrypted public HTTP warnings, file upload/download support, brand icons, all 11 WebUI locales, and a GitHub Actions APK build pipeline.
+
+- **[API Compatibility & Docs] Endpoint Normalization & Refreshed Documentation Site**:
+  - Automatically appended `/v1` for host-root OpenAI-compatible endpoints and returned JSON 404 responses for unmatched non-GET API routes.
+  - Refreshed `docs-site` product screenshots, theme layout, and aligned copy across all 11 locales (`20MB` cold start without MCP, `256MB` router support, and `99%+` cache hit rate).
+
+---
+
+- **[桌面端与自动更新] 全平台热更新与全量更新可靠性升级**：
+  - 打开桌面端更新弹窗时，只要支持快速热更新内核则默认优先选中热更新，不再自动切换到全量桌面端更新。
+  - 修复 Windows 全量更新未正确退出并自动重启的问题（改为独立拉起安装器并优雅退出桌面壳），并修复托盘/原生更新在 `--minimized` 模式下重启撞单实例检查直接退出的问题（PR #142、PR #144）。
+  - 加固 macOS `.app.tar.gz` 与 Linux AppImage 全量更新的分离替换、有界等待、失败清理及 AppImage 重启环境隔离；对于 `.dmg`、`.deb` 及只读安装目录仅外部打开供手动安装并保持应用继续运行。
+  - 仅热更新内核后保留仍待安装的桌面壳更新包，自动清理失效或旧格式缓存记录；启动失败时提供打开安装包/定位目录恢复入口，并加固 Unix/Windows 原地热更新替换与重启回退逻辑。
+
+- **[WebUI 与 PWA] 亮色模式对比度、独立 PWA、分项目草稿与提供商徽标**：
+  - 加深亮色模式下过亮过饱和的文本与语义色，提升浅色背景下的可读性并满足 WCAG AA 对比度。
+  - 新增标准独立全屏 PWA 支持（Manifest、普通/maskable/Apple Touch 图标、纯透传 Service Worker 及正确响应头与缓存头），支持随手动亮/暗主题动态同步状态栏 `theme-color`，并补齐横屏左右及侧栏抽屉安全区。
+  - 为输入框模型选择器新增可选的右侧提供商徽标开关（同步全部 11 种语言），不在模型名中重复显示提供商前缀（PR #141）。
+  - 按项目独立持久化输入框草稿，切换工作区不再丢失未发送内容（PR #143）。
+
+- **[移动端] 轻量级安卓 WebView 壳与打包流水线**：
+  - 新增独立的 Kotlin + System WebView 安卓壳工程（`mobile-android/`），支持扫码连接、已保存主机管理、严格 TLS 校验、非内网明文 HTTP 风险提醒、文件上传下载、品牌图标、11 种语言及 GitHub Actions 自动构建 APK 流水线。
+
+- **[接口兼容与文档站] 端点自动补全与文档站内容更新**：
+  - 对仅填写根域名的 OpenAI 兼容端点自动补全 `/v1`，并对未匹配的 non-GET API 请求返回 JSON 404。
+  - 更新 `docs-site` 产品截图与布局，并同步全部 11 种语言的文案（无任何 MCP 挂载时最低 `20MB` 冷启动、`256MB` 路由器支持与 `99%` 以上缓存命中率）。
+
+## v7.8.0-beta.2 (2026-12-29)
+
+- **[Tool Results & Compatible APIs] Accurate Metadata for Blocked and Unstarted Calls**:
+  - Preserved the original tool name and arguments when a tool call is blocked or rejected before execution across WebUI, TUI, CLI (verbose and ACP), and OpenAI Chat, OpenAI Responses, and Anthropic Messages endpoints instead of falling back to a generic `tool` placeholder.
+  - Fixed Anthropic Messages streaming silently dropping single blocked tool-result errors when no tool-use block had opened yet, and kept non-streaming call traces aligned.
+
+- **[Session Resume, History & Read-Only Labels] Cleaner Recovery and Accurate Status Badges**:
+  - Prevented stale interrupted user prompts from automatically replaying and duplicating when opening or sending a new message to an existing session via WebUI, live attach, compatible APIs, or session switching.
+  - Preserved original message IDs during legitimate resume replays and context-bearing submissions so recovered prompts never duplicate or orphan earlier messages.
+  - Kept turn numbering monotonic after deleting, editing, or truncating messages so later turns no longer wrap around and collide with the display log.
+  - Distinguished non-compacted display-only read-only rows from genuine pre-compaction history across all 11 WebUI locales (`Display only · read-only` instead of falsely showing `Pre-compaction history read-only`).
+  - Fixed TUI scrollback rows being dropped when command output arrived while an inline slash-completion menu was still open, while keeping modal menu scroll protection intact.
+
+- **[Memory & Storage] Lower Linux, OpenWrt, and macOS Footprint & Isolated Migration**:
+  - Optimized memory reclamation and footprint across Linux, OpenWrt, and macOS (native idle heap release on macOS and Linux glibc, keeping Linux musl on its system allocator after A/B benchmarking, lowering SQLite cache budgets with idle shrinking for `telemetry.db`, tightening idle WAL checkpoints to `4 MiB`, disabling `256 MiB` SQLite memory-mapping on devices with `<= 4 GiB` RAM, and raising the 8-shard threshold from `3 GiB` to `4 GiB` so ~3.75 GiB routers use 4 shards on new or re-migrated stores).
+  - Isolated legacy-to-SQLite migration into a one-shot helper process with memory-aware worker and compression limits so migration memory is fully returned to the OS upon completion, and eliminated redundant reads, writes, and full-transcript cloning during paginated and lazy-upgrade session loads.
+  - On a real 37-session Linux server workload, cold-start memory dropped to `~5.6 MB` private / `~31.8 MB` total RSS, and post-burst idle memory dropped from `~148–157 MB` private / `~208 MB` total RSS down to `~58.3 MB` private / `~91.0 MB` total RSS (`~98.5 MB` peak total RSS).
+
+- **[CI] Beta Linux x64 Test Build**:
+  - Added a beta-branch workflow to automatically build and upload a static `linux-x64` CLI artifact for faster pre-release verification.
+
+---
+
+- **[工具结果与兼容 API] 拦截与未启动调用保留真实元数据**：
+  - 工具在执行前被拦截、拒绝或直接返回错误时，在 WebUI、TUI、CLI（含 verbose 与 ACP）以及 OpenAI Chat、OpenAI Responses、Anthropic Messages 三个兼容端点统一保留真实工具名与参数，不再回退为占位的 `tool` 标签。
+  - 修复 Anthropic Messages 流式响应在单次拦截且未打开工具块时静默丢弃报错结果的问题，并同步补齐非流式调用追踪。
+
+- **[会话恢复、历史与只读标识] 消除重复重放并修正只读提示**：
+  - 通过 WebUI、实时附着、兼容 API 或切换会话接入已有会话并发送新消息时，不再自动重放此前中断的旧提问，避免与新回合冲突或产生重复消息。
+  - 正常恢复重放与带上下文提交均保留原始消息 ID，防止恢复时生成重复记录并将原消息变成孤儿行。
+  - 删除、编辑或截断消息后保持回合编号单调递增，避免后续回合号回绕并与展示账本错位撞车。
+  - 在全部 11 种 WebUI 语言中区分未压缩的「仅展示 只读」行与真实的「压缩前历史 只读」，避免从未压缩的会话误报为压缩历史。
+  - 修复 TUI 非模态斜杠补全菜单仍打开时输出命令结果导致被顶出的 scrollback 正文行丢失的问题，同时保留模态菜单的防空白保护。
+
+- **[内存与存储] 优化 OpenWrt、Linux 与 macOS 内存管理并隔离迁移峰值**：
+  - 优化 Linux、OpenWrt 与 macOS 的闲时内存回收与占用（为 macOS 与 Linux glibc 接入系统原生闲时堆归还，Linux musl 经 A/B 实测后保留系统分配器，为 `telemetry.db` 限制缓存并接入闲时收缩，闲时 WAL 回收阈值降至 `4 MiB`，在 `<= 4 GiB` 内存设备上关闭 `256 MiB` SQLite 内存映射，并将 8 分片门槛从 `3 GiB` 提高至 `4 GiB`，使约 3.75 GiB 路由设备在新建或重迁移库时落到 4 分片）。
+  - 将旧版会话向 SQLite 迁移隔离为一次性子进程执行并按可用内存收紧并发与归档缓存上限，迁移结束退出即由操作系统全额回收内存；同时消除分页会话读取与历史版本懒升级时的重复读写和全量克隆开销。
+  - 在 37 个真实会话的 Linux 服务器复测中，冷启动降至约 `5.6 MB` 私有 / `31.8 MB` 总内存；高并发读取突发后闲置内存从旧版约 `148–157 MB` 私有 / `208 MB` 总内存降至约 `58.3 MB` 私有 / `91.0 MB` 总内存（全程峰值总内存约 `98.5 MB`）。
+
+- **[CI] 新增 beta 分支 Linux x64 构建**：
+  - 新增 `beta` 推送自动构建并上传静态 `linux-x64` 测试包的流水线，便于发版前真机验证。
+
+## v7.8.0-beta.1 (2026-12-29)
+
+- **[TUI Providers & Models] Multi-Endpoint Provider Management & Unified `/models`**:
+  - Redesigned `/provider` into a two-tab layout (`Providers | Models`) supporting multi-endpoint editing, editable provider names with automatic reference migration, smart name prefill with `-n` deduplication, dynamic `Base URL` / `Base URL1..n` numbering, horizontal `Left`/`Right` sub-field navigation (`URL`, `custom`, `protocol`), vertical `Up`/`Down` protocol cycling (`Enter`/`Tab` advances to the next row), `Ctrl+N` to add endpoints, and `Ctrl+D` to delete endpoints without conflicting with terminal zoom shortcuts.
+  - Fixed protocol-switching URL behavior: switches the entire configured or preset endpoint URL when available (e.g., OpenCode Go Gemini `/google/v1beta`), falls back to local `/v1` ↔ `/v1beta` patching with lossless revert only when unconfigured, and leaves custom full URLs untouched.
+  - Replaced `/modelsadd` (and aliases) with `/models` reusing `/model`'s compact search box, clean two-column display (model ID on the left, provider name on the right), and WebUI-parity dynamic activity sorting; added a `+ Add new model` row, `Enter` to edit, `Ctrl+A` to add (defaulting to the current session model's provider and endpoint), and `Ctrl+D` deletion with confirmation modal.
+  - Enabled protocol/URL switching via `Left`/`Right` even for single-endpoint accounts in `/models` without writing redundant endpoint entries when staying on defaults, expanded `/model` search to match model ID, provider name, provider type/catalog name, and protocol, and synced TUI model usage with WebUI activity ordering.
+
+- **[TUI Polish, Fixes & CI] Cleaner Forms, Blank-Gap Fix & macOS Release CI**:
+  - Removed redundant placeholder modality rows, duplicate protocol names in the endpoint picker, repeated auto-recommended/checkbox labels, and redundant key-hint text; merged upstream model count into the candidate header line, allowed `Up`/`Down` to exit the candidate list at its boundaries, updated `Enter` prompts to `Enter search`, and synchronized all 11 locales.
+  - Fixed intermittent blank vertical gaps above the welcome/transcript content after resizing or returning from modal pickers.
+  - Updated macOS release packaging to cross-compile `darwin-x64` on `macos-latest` with a shared deployment target.
+
+---
+
+- **[TUI 提供商与模型] 多端点管理与统一 `/models` 命令**：
+  - 将 `/provider` 重构为双标签页（`提供商 | 模型`），支持多端点编辑、修改提供商名称并自动迁移关联引用、名称自动预填与 `-n` 去重、`Base URL` / `Base URL1..n` 动态编号、行内 `Left`/`Right` 切换（`URL` / `自定义` / `协议`）、协议框内 `Up`/`Down` 切换协议（`Enter`/`Tab` 跳到下一行），使用 `Ctrl+N` 新增端点、`Ctrl+D` 删除端点（避开终端缩放快捷键冲突）。
+  - 修复协议切换时的地址处理：若已配置或目录预设声明了对应协议端点则整条替换 URL（如 OpenCode Go 切到 Gemini 使用 `/google/v1beta`）；未配置且无预设时做局部 `/v1` ↔ `/v1beta` 修补并支持无损还原；勾选自定义完整 URL 时跳过全部改写。
+  - 移除 `/modelsadd` 及别名，统一为 `/models` 模型管理命令，复用 `/model` 的紧凑搜索框、干净两列展示（左侧模型 ID、右侧提供商名）与对齐 WebUI 的动态活跃度排序；加入 `+ 添加新模型` 行，支持 `Enter` 编辑、`Ctrl+A` 添加（默认预选当前会话模型的提供商与端点）及 `Ctrl+D` 弹窗确认删除。
+  - 单端点账号在 `/models` 中也可通过 `Left`/`Right` 切换协议并联动地址（保持默认值时不写入多余端点）；`/model` 搜索覆盖模型 ID、提供商名、提供商类型/目录显示名及协议，并将 TUI 使用记录与 WebUI 活跃度排序同步。
+
+- **[TUI 体验、修复与 CI] 界面精简、留白修复与 macOS 构建调整**：
+  - 隐藏视频/音频/多媒体占位行，去掉端点选择器重复协议名、多余的勾选与自动推荐提示及重复快捷键说明；将上游模型数量合并到列表标题行，支持在推荐列表首尾用 `Up`/`Down` 跳出，提示文案改为 `Enter 搜索` 并同步全部 11 种语言。
+  - 修复缩放窗口或从弹窗返回聊天页时正文上方偶发大块空白的问题。
+  - 调整 macOS 发布流水线，在 `macos-latest` 上使用统一 deployment target 交叉编译 `darwin-x64`。
+
+## v7.8.0-beta.0 (2026-12-29)
+
+- **[Storage Architecture] Full SQLite Migration, Dynamic Sharding & 12x Faster Cutover**:
+  - Migrated session persistence from loose JSON files to a sharded SQLite architecture (`catalog.db` + dynamically sized shards of `1 | 4 | 8`, or up to `16` via `JEIKCODE_SQLITE_SHARDS`), paired with a global content-addressed media pool (`data/blobs/`), unified `telemetry.db`, and automatic cleanup of legacy clutter.
+  - Indexed full session history and structured runtime notices (`compaction`, `retry`, `error`, `warning`, `truncation`, `rate_limit`, `timeout`) plus tool arguments and outputs in FTS5 with accurate sequence ordering, lossless one-click rollback export, and `.tar.zst` archive backup.
+  - Rebuilt the migration experience with an instant non-blocking popup, background session scanning, linear streaming progress across all phases, dynamic shard-count display, and quit-warning confirmation across window close and tray exit paths while allowing safe background migration when minimized to tray.
+  - Accelerated legacy-to-SQLite migration with single-pass display parsing, batched transactions, deferred FTS5 index rebuilds, parallel multi-shard workers, and multi-threaded `zstdmt` archiving overlapping verification (cut a real 1,092-session / 2.28 GB migration from ~13 minutes to ~1 minute).
+
+- **[Memory & Low-RAM Optimization] ~25 MB Cold Start & Full-Stack Footprint Reduction**:
+  - Switched the default Windows global allocator to native Windows `System` (`HeapAlloc`), tuned Tokio worker counts, and enabled memory-adaptive SQLite shard sizing and POSIX `mmap` thresholds for smoother operation on low-RAM devices.
+  - Moved the `models.dev` catalog into SQLite for on-demand lookups instead of full in-memory loads, flattened code-intelligence graph structures, compacted symbol storage, and added idle eviction/sleep tiers across model metadata, graph indexes, display caches, and SQLite page caches.
+  - Optimized WebUI memory and responsiveness with chunked IndexedDB persistence, a metadata store replacing full eviction scans, bounded caches, deferred code-highlight spans, and throttled background refreshes, bringing memory down to ~25 MB on cold start, ~16–50 MB while idle, and ~170 MB during active conversations.
+
+- **[Compaction & Precompaction] Tool-Free Fallback, Budget Gating & Model Downshift**:
+  - Switched compaction summary requests to `ToolChoice::Auto` with automatic fallback to tool-free plain transcripts on deterministic HTTP 400 / schema errors or repeated tool calls, and fixed classification of SSE-wrapped 400 errors so precompaction no longer gets stuck failing.
+  - Added smarter turn-boundary chunking, a minimum summary window-budget gate, single-shot HTTP 413 payload-stripped retries, cross-model downshift compaction when switching to smaller windows, scoped reasoning-effort fallback, and optional cache TTL configuration.
+
+- **[Models & Providers] Redesigned Multi-Endpoint UI & 337 Built-in Providers**:
+  - Redesigned the model and provider configuration workflow around a decoupled Provider / Protocol / Account / Endpoint model supporting credential reuse, cloning, multimodal capability flags, searchable provider dropdowns, and `None` display for disabled reasoning effort.
+  - Bundled a shared catalog of **337 built-in providers** with one-click setup, smart ordering (current selection, newly added, frequency, and recency), cached model-selector seeding to stop remount flicker, and persistent first-turn model settings.
+
+- **[Tools, Code Intelligence & PTY] Graph Accuracy, Safer Edits & Smoother PTY**:
+  - Fixed dirty code-graph cache syncing, scoped cross-stack flow edges properly, blocked weak-term false-positive matches, deduplicated file capsule symbols, fixed test-path scoring, improved CJK thesaurus matching and config-file recall, stripped noisy emojis from `code_explore` output, and resolved `rayon` deadlocks.
+  - Enhanced `edit` and shell tools by isolating concurrent edit calls, improving mismatch line hints, spilling oversized shell scripts to temporary files, and capping task-list previews.
+  - Throttled PTY update bursts, dropped empty or stale notices, preferred non-interactive CLI defaults, and fixed session lease deadlocks after queued model switches and shutdown.
+
+- **[System Prompts] Balanced Thoroughness Without Over-Engineering**:
+  - Added two concise rules to `System Rules.md` covering entry-point/state/concurrency/retry consistency checks (without adding defensive fallbacks outside the contract) and a final-pass verification matching branches, event payloads, status codes, and error labels to their real trigger conditions.
+
+- **[Streaming, Canvas, Desktop & WebUI] Issue #137 Fixes & Interaction Polish**:
+  - Resolved issue `#137` by removing legacy pre-7.5 content-based streaming deduplication heuristics across backend, WebUI, and canvas rendering paths in favor of unified `(message_id, part_id, part_rev)` identity/revision tracking, fixing dropped repeated text, punctuation, newlines, and backend-driven canvas rendering glitches.
+  - Normalized portal dropdown zoom, `visualViewport`, mobile layout, and context-details popover positioning; eliminated turn-end chat scroll flashes; added streaming tool-call preparation progress, internal scrolling on task-log command headers, clearer code-exploration status labels, and coalesced Git refreshes without forcing graph reloads; simplified the system tray hover tooltip to `JeikCode`.
+
+- **[Remote Access, Auth & Compat API] Hardened Access Control & Protocol Alignment**:
+  - Added CIDR listen rules, token TTL, atomic token rotation, busy-aware restarts, IPv6 loopback links, and NIC checks; exempted the trusted desktop shell from token TTL while locking automatically on external token changes; added opt-in multi-instance desktop launch.
+  - Aligned OpenAI Chat, Responses, and Anthropic compatible API usage accounting, terminal error reporting, streaming tool-call deduplication, and runtime event streams, and permanently unmounted `request_user_input` for API-created sessions.
+
+---
+
+- **[存储架构] 全面重构至分片 SQLite、动态分片与 12 倍迁移提速**：
+  - 将会话存储由分散 JSON 文件重构为分片 SQLite 架构（`catalog.db` + 按配置与内存自动选择 `1 | 4 | 8` 分片，可通过 `JEIKCODE_SQLITE_SHARDS` 指定最高 `16` 分片），配套全局内容寻址媒体池（`data/blobs/`）、统一 `telemetry.db` 与旧版残留自动清理。
+  - 将全部历史会话与结构化事件（`compaction`、`retry`、`error`、`warning`、`truncation`、`rate_limit`、`timeout`）、工具参数与输出完整接入 FTS5 索引并修正增量排序，支持 `.tar.zst` 归档备份与无损一键回滚。
+  - 重构迁移弹窗体验：启动秒开提示、后台异步统计、全阶段线性流式进度、动态分片数显示；迁移期间拦截点 `X`（`ask` 与直接退出模式）及托盘右键退出并弹出风险提醒，最小化到托盘仍可在后台安全继续。
+  - 全面优化迁移算法（单遍解析、批量事务、延迟 FTS5 重建、多分片并发流水线及 `zstdmt` 多线程归档与校验并行），实测 1,092 个会话 / 2.28 GB 快照由约 13 分钟缩短至约 1 分钟。
+
+- **[内存与低配兼容] 冷启动约 25 MB，全链路大幅瘦身**：
+  - Windows 默认分配器切换为原生 `System`（`HeapAlloc`），收紧 Tokio 工作线程上限，并按内存自动调整 SQLite 分片数与 POSIX `mmap` 策略，显著提升低内存设备兼容性。
+  - 将 `models.dev` 目录迁入 SQLite 实现按需查询与闲置驱逐，扁平化代码图谱结构、精简符号节点，并为模型元数据、图谱索引、显示缓存和 SQLite 页缓存引入分级闲置回收与休眠机制。
+  - 前端落地分块 IndexedDB 持久化、独立元数据索引、缓存上限与延迟代码高亮，使内存降至冷启动约 25 MB、闲时约 16–50 MB、热对话约 170 MB。
+
+- **[压缩与预压缩] 忽略强制工具约束、预算门禁与跨模型降档**：
+  - 将压缩摘要请求改为 `ToolChoice::Auto`，在遇到确定性 400 / schema 错误或连续调用工具时自动退档至无工具纯文本转录，并修复 SSE 包裹的 400 错误分类，彻底解决预压缩卡死与反复失败问题。
+  - 新增按回合边界分块、摘要窗口最小预算门禁、413 剥离载荷单次重试、切小窗口模型时借用原大模型完成降档压缩、思考档位回退收敛及可选缓存 TTL 配置。
+
+- **[模型与提供商] 全面重构配置界面，内置 337 家提供商**：
+  - 基于解耦的 Provider / Protocol / Account / Endpoint 模型重构模型与提供商配置界面，支持凭据复用、克隆、多模态能力标记、可搜索下拉框，并将关闭思考档位统一显示为 `None`。
+  - 内置 **337 家提供商**公共目录与一键配置，支持按选中项、新增、使用频次与最近使用时间智能排序，缓存预热模型选择器消除挂载闪烁，并稳定首轮模型设置生效。
+
+- **[工具、图谱与 PTY] 图谱精度修复、编辑增强与 PTY 稳定化**：
+  - 修复图谱脏缓存同步与跨栈调用边串库问题，拦截弱词假阳性命中，去重文件胶囊符号，修正测试路径扣分，完善中文词林与配置文件召回，移除 `code_explore` 输出中的噪声 emoji，并修复 `rayon` 死锁。
+  - 增强 `edit` 与 shell 工具：隔离并发编辑调用、优化未命中行号提示、超长脚本自动落盘执行，并限制任务列表预览长度。
+  - 节流 PTY 更新突发、丢弃空或过期通知、优先选用非交互 CLI 默认参数，并修复排队切模型与关停后的会话租约死锁。
+
+- **[系统提示词] 编程更全面但不过度防御**：
+  - 在 `System Rules.md` 新增两条精简规则：沿真实入口核查读写、共享状态、并发/多实例及重试一致性（同时避免为契约外假想输入堆叠防御代码），以及结束前逐条核对分支、事件载荷、状态码与错误标签的最终校验规则。
+
+- **[流式渲染、画板、桌面端与界面交互] 修复 Issue #137 及多项体验打磨**：
+  - 修复 `#137`，彻底移除后端、WebUI 与画板路径中旧版基于内容的流式去重启发式逻辑，统一切换至 `(message_id, part_id, part_rev)` 身份与版本契约，解决重复字符、标点、换行丢失及后端导致的画板渲染异常。
+  - 统一门户下拉框缩放、`visualViewport`、移动端布局与上下文详情弹窗定位；修复回合结束聊天面板上闪回弹；新增流式工具准备进度、任务日志头部命令行内部滚动、代码探索状态区分及无强制重载的 Git 刷新合并；系统托盘悬浮文案精简为 `JeikCode`。
+
+- **[远程访问、鉴权与兼容接口] 安全增强与协议对齐**：
+  - 新增 CIDR 监听规则、Token TTL、原子轮换、忙碌感知重启、IPv6 回环链接与网卡检测；桌面壳免除自身 Token TTL 过期，并在外部修改 Token 时自动锁定；支持通过环境变量按需多开桌面端。
+  - 对齐 OpenAI Chat、Responses 与 Anthropic 兼容接口的用量统计、终态错误、流式工具去重与运行期事件流，并为 API 创建的会话永久卸载 `request_user_input`。
+
 ## v7.7.0 (2026-12-23)
 
 **v7.7.0 consolidates the full v7.7.0-beta.0 through v7.7.0-beta.1 cycle on top of v7.6.0 (204 commits). It delivers kernel-level background task scheduling and persistent PTY two-way handoff, reliable shared pre-compaction with ~60%–70% lower context usage, a full TUI visual and streaming overhaul, unified TUI/WebUI session synchronization over WebSocket, new Tools & Timeouts and Network & Security settings modules, a rebuilt Model Configuration panel, explicit sensitive-directory gating with nested `.gitignore` support, and the 11-locale Announcements Center with the v7.7.0 upgrade notice.**

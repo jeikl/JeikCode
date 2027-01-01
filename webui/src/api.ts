@@ -8,6 +8,7 @@ import {
   saveFallbackUpdateSource,
 } from './lib/updateMirrors.ts';
 import { stripExtendedPathPrefix } from './lib/displayPath.ts';
+import { base64ToFile } from './lib/attachments.ts';
 import {
   UserInputRetiredError,
   type PermissionDecisionResult,
@@ -17,6 +18,11 @@ import type { ServerChatRuntime } from './lib/serverRuntime.ts';
 import type { SessionViewDelta, SessionViewSnapshot } from './lib/sessionViewStore.ts';
 import { observeServerTime } from './lib/serverClock.ts';
 import { normalizeSessionTodoSnapshot } from './lib/todoWire.ts';
+import {
+  commitDesktopTokenTrust,
+  getDesktopTrustedToken,
+  isDesktopShell,
+} from './lib/desktopTrust.ts';
 import {
   canUseStreamMux,
   isMuxFallbackActive,
@@ -39,15 +45,89 @@ export { canUseStreamMux, isMuxFallbackActive, type TaskLogPushFrame };
 // fetches still authenticate.
 /** Shared storage key for the webui access token (api + RemoteAccessControl). */
 export const WEBUI_TOKEN_STORAGE_KEY = 'jeikcode_webui_token';
+export const WEBUI_TOKEN_ISSUED_AT_KEY = 'jeikcode_webui_token_issued_at';
+export const WEBUI_TOKEN_TTL_SECS_KEY = 'jeikcode_webui_token_ttl_secs';
+const DEFAULT_CLIENT_WEBUI_TOKEN_TTL_SECS = 7 * 24 * 60 * 60;
+
+// 仅在「不缓存」(ttl === 0) 时保存在当前标签页内存中，刷新即清空。
+let inMemoryWebuiToken = '';
+
+function getClientWebuiTokenTtlSecs(): number {
+  try {
+    const raw = localStorage.getItem(WEBUI_TOKEN_TTL_SECS_KEY);
+    if (raw != null && raw !== '') {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+    }
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_CLIENT_WEBUI_TOKEN_TTL_SECS;
+}
+
+function clearPersistedWebuiToken() {
+  try {
+    sessionStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
+  } catch {
+    /* ignore */
+  }
+  try {
+    localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function setClientWebuiTokenTtlSecs(secs: number): void {
+  const normalized = Number.isFinite(secs) ? Math.max(0, Math.round(secs)) : DEFAULT_CLIENT_WEBUI_TOKEN_TTL_SECS;
+  const active =
+    inMemoryWebuiToken ||
+    (() => {
+      try {
+        return localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) || sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+  try {
+    localStorage.setItem(WEBUI_TOKEN_TTL_SECS_KEY, String(normalized));
+  } catch {
+    /* ignore */
+  }
+  if (normalized === 0) {
+    // 切换为「不缓存」时保留当前标签页内存凭据，避免操作中途被踢出；刷新后等同无痕重输。
+    if (active) inMemoryWebuiToken = active;
+    clearPersistedWebuiToken();
+  } else if (active) {
+    persistWebuiToken(active);
+  }
+}
+
+export function adoptActiveWebuiToken(token: string): void {
+  const clean = token.trim();
+  if (!clean) return;
+  persistWebuiToken(clean);
+  clearAuthExpired();
+}
 
 function persistWebuiToken(value: string) {
+  inMemoryWebuiToken = value;
+  if (getClientWebuiTokenTtlSecs() === 0) {
+    clearPersistedWebuiToken();
+    return;
+  }
+  const issuedAt = String(Date.now());
   try {
     sessionStorage.setItem(WEBUI_TOKEN_STORAGE_KEY, value);
+    sessionStorage.setItem(WEBUI_TOKEN_ISSUED_AT_KEY, issuedAt);
   } catch {
     /* private mode / quota */
   }
   try {
     localStorage.setItem(WEBUI_TOKEN_STORAGE_KEY, value);
+    localStorage.setItem(WEBUI_TOKEN_ISSUED_AT_KEY, issuedAt);
   } catch {
     /* private mode / quota */
   }
@@ -59,17 +139,46 @@ function persistWebuiToken(value: string) {
  * sessionStorage，旧标签页会永远回放刷新前就该淘汰的旧 token（刷新也无效）。
  */
 function storedWebuiToken(): string {
+  const ttlSecs = getClientWebuiTokenTtlSecs();
+  if (ttlSecs === 0) {
+    return inMemoryWebuiToken;
+  }
+  let token = '';
+  let issuedRaw = '';
   try {
-    const shared = localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY);
-    if (shared) return shared;
+    token = localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '';
+    issuedRaw = localStorage.getItem(WEBUI_TOKEN_ISSUED_AT_KEY) ?? '';
   } catch {
     /* ignore */
   }
-  try {
-    return sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
+  if (!token) {
+    try {
+      token = sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '';
+      issuedRaw = sessionStorage.getItem(WEBUI_TOKEN_ISSUED_AT_KEY) ?? '';
+    } catch {
+      /* ignore */
+    }
   }
+  if (!token) return inMemoryWebuiToken;
+  const issuedAt = Number(issuedRaw);
+  if (Number.isFinite(issuedAt) && issuedAt > 0) {
+    if (Date.now() - issuedAt >= ttlSecs * 1000) {
+      // 超过保留周期：清空本地凭据，等效无痕重新打开要求重输 Token。
+      inMemoryWebuiToken = '';
+      clearPersistedWebuiToken();
+      return '';
+    }
+  } else {
+    // 兼容旧版本已保存但尚未记录签发时间的缓存：从本次读取开始计时。
+    const now = String(Date.now());
+    try {
+      localStorage.setItem(WEBUI_TOKEN_ISSUED_AT_KEY, now);
+    } catch {
+      /* ignore */
+    }
+  }
+  inMemoryWebuiToken = token;
+  return token;
 }
 
 function tokenFromUrl(): string {
@@ -140,9 +249,13 @@ function setTokenInAddressBar(token: string) {
 function forgetWebuiToken(value: string) {
   const token = value.trim();
   if (!token) return;
+  if (inMemoryWebuiToken === token) {
+    inMemoryWebuiToken = '';
+  }
   try {
     if (sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) === token) {
       sessionStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
     }
   } catch {
     /* ignore */
@@ -150,6 +263,7 @@ function forgetWebuiToken(value: string) {
   try {
     if (localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) === token) {
       localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+      localStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
     }
   } catch {
     /* ignore */
@@ -191,13 +305,20 @@ function authHeaders(): Record<string, string> {
 }
 
 export type AuthExpiredListener = (expired: boolean) => void;
+export type AuthLockReason = 'expired' | 'external_change' | null;
 
 let authExpired = false;
+let authLockReason: AuthLockReason = null;
 const authExpiredListeners = new Set<AuthExpiredListener>();
 
 /** 当前页面已知的全部凭据均被服务端拒绝——必须让用户提供新令牌。 */
 export function isAuthExpired(): boolean {
   return authExpired;
+}
+
+/** 返回当前全屏锁定的原因（供桌面端区分外部修改锁定与普通失效）。 */
+export function getAuthLockReason(): AuthLockReason {
+  return authLockReason;
 }
 
 /** 订阅认证失效状态变化；返回取消订阅函数。 */
@@ -208,25 +329,32 @@ export function onAuthExpiredChange(listener: AuthExpiredListener): () => void {
   };
 }
 
-function setAuthExpired(next: boolean) {
+function setAuthExpired(next: boolean, reason: AuthLockReason = null) {
+  if (!next) {
+    authLockReason = null;
+  } else if (reason) {
+    authLockReason = reason;
+  } else if (!authLockReason) {
+    authLockReason = 'expired';
+  }
   if (authExpired === next) return;
   authExpired = next;
   for (const listener of [...authExpiredListeners]) {
     try {
       listener(next);
-    } catch {
-      /* isolate subscriber failures */
+    } catch (err) {
+      console.error('[Auth] authExpired listener failed:', err);
     }
   }
 }
 
 function clearAuthExpired() {
-  setAuthExpired(false);
+  setAuthExpired(false, null);
 }
 
 /** 测试/重连用的复位入口：清除“凭据已全部失效”的锁存状态。 */
 export function resetAuthExpired(): void {
-  setAuthExpired(false);
+  setAuthExpired(false, null);
 }
 
 // 另一个标签页完成 token 轮换后，localStorage 的 storage 事件会在本标签页触发。
@@ -251,8 +379,8 @@ function confirmWebuiToken(value: string) {
   const token = value.trim();
   if (!token) return;
   persistWebuiToken(token);
-  // 存储不可用（桌面 WebView / 隐私模式）时保留地址栏 token，否则后续请求会 401。
-  if (storedWebuiToken() === token) stripTokenFromAddressBar();
+  // 「不缓存」模式已在内存持有凭据，同样剥离 URL 上的 ?token=，刷新即清空。
+  if (storedWebuiToken() === token || inMemoryWebuiToken === token) stripTokenFromAddressBar();
   clearAuthExpired();
 }
 
@@ -273,16 +401,7 @@ function tokenCandidates(rejected: string): string[] {
     out.push(token);
   };
   push(tokenFromUrl());
-  try {
-    push(localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '');
-  } catch {
-    /* ignore */
-  }
-  try {
-    push(sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '');
-  } catch {
-    /* ignore */
-  }
+  push(storedWebuiToken());
   push(tokenFromDocumentCookie());
   return out;
 }
@@ -332,6 +451,36 @@ let recoveringUnauthorized = false;
  * 标签页可能已经轮换成功）→ 最后用 HttpOnly cookie 重试一次。全部失败才
  * 锁存“认证失效”，交由 UI 让用户粘贴新访问链接/token。
  */
+async function tryDesktopShellRecovery(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  rejectedToken: string,
+  unauthorized: Response,
+): Promise<{ handled: true; response: Response } | { handled: false; reason: AuthLockReason }> {
+  if (!isDesktopShell()) return { handled: false, reason: null };
+  const status = await getDesktopTrustedToken();
+  if (!status) return { handled: false, reason: null };
+  if (status.locked) {
+    return {
+      handled: false,
+      reason: status.reason === 'external_change' ? 'external_change' : 'expired',
+    };
+  }
+  const desktopToken = status.token?.trim() || '';
+  if (!desktopToken || desktopToken === rejectedToken) {
+    return { handled: false, reason: null };
+  }
+  const retry = await sendWithToken(input, init, desktopToken);
+  if (retry.ok) {
+    confirmWebuiToken(desktopToken);
+    return { handled: true, response: retry };
+  }
+  if (retry.status !== 401) {
+    return { handled: true, response: retry };
+  }
+  return { handled: false, reason: 'expired' };
+}
+
 async function recoverUnauthorized(
   input: RequestInfo | URL,
   init: RequestInit,
@@ -358,7 +507,9 @@ async function recoverUnauthorized(
     // 在中间件里优先于 Cookie，把它遮蔽掉；去掉 Bearer 才能让新 Cookie 生效。
     // 原本就没带 Bearer 说明 Cookie 已经被试过，无需重复请求。
     if (!rejectedToken) {
-      setAuthExpired(true);
+      const desktop = await tryDesktopShellRecovery(input, init, rejectedToken, unauthorized);
+      if (desktop.handled) return desktop.response;
+      setAuthExpired(true, desktop.reason);
       return unauthorized;
     }
     const cookieRetry = await sendWithToken(input, init, null);
@@ -368,7 +519,9 @@ async function recoverUnauthorized(
     }
     if (cookieRetry.status !== 401) return cookieRetry;
 
-    setAuthExpired(true);
+    const desktop = await tryDesktopShellRecovery(input, init, rejectedToken, unauthorized);
+    if (desktop.handled) return desktop.response;
+    setAuthExpired(true, desktop.reason);
     return unauthorized;
   } finally {
     recoveringUnauthorized = false;
@@ -392,19 +545,14 @@ export async function applyWebuiToken(raw: string): Promise<void> {
   if (resp.status === 401 || resp.status === 403) throw new Error('invalid token');
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
+  // 桌面壳验证通过后同步持久化信任哈希，解除重启锁定并恢复免 TTL 自动续期。
+  if (isDesktopShell()) {
+    await commitDesktopTokenTrust(token);
+  }
   // 清掉所有被拒绝的旧值，再写入已验证的新 token（两端存储都覆盖）。
-  try {
-    sessionStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
-  } catch {
-    /* ignore */
-  }
-  try {
-    localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
-  } catch {
-    /* ignore */
-  }
+  clearPersistedWebuiToken();
   persistWebuiToken(token);
-  if (storedWebuiToken() === token) {
+  if (storedWebuiToken() === token || inMemoryWebuiToken === token) {
     stripTokenFromAddressBar();
   } else {
     // 存储被禁用（隐私模式 / 受限 WebView）：把已验证的 token 留在地址栏，
@@ -466,6 +614,9 @@ function getCacheTtlMs(input: RequestInfo | URL): number {
 const CONFIG_MUTATION_PREFIXES = [
   '/providers',
   '/provider-accounts',
+  '/provider-catalog',
+  '/provider-setup',
+  '/provider-endpoints',
   '/config',
   '/api/config',
   '/chat/provider',
@@ -486,12 +637,25 @@ export function invalidateCapabilitiesCache(): void {
 }
 
 export function invalidateApiGetCache(mutatedPath?: string): void {
+  const isChatSubMutation =
+    Boolean(mutatedPath) &&
+    (mutatedPath === '/chat' ||
+      mutatedPath!.startsWith('/chat/')) &&
+    mutatedPath !== '/chat/stop';
   for (const key of [...getCache.keys()]) {
-    if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
+    if (isChatSubMutation) {
+      // Routine chat/queue/steer mutations must not blow away the project session
+      // list TTL or ETag cache on every turn event.
+      if (key.includes('/chat')) {
+        getCache.delete(key);
+      }
+    } else if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
       getCache.delete(key);
     }
   }
-  projectSessionsEtagCache.clear();
+  if (!isChatSubMutation) {
+    projectSessionsEtagCache.clear();
+  }
   if (
     mutatedPath &&
     CONFIG_MUTATION_PREFIXES.some(
@@ -692,6 +856,7 @@ export interface HealthInfo {
   service: string;
   binary_hash?: string;
   instance_id?: string;
+  perf_trace_enabled?: boolean;
 }
 
 /** Public GET /health — version matches the running binary (CARGO_PKG_VERSION). */
@@ -832,6 +997,18 @@ export type SSEEvent =
   | { type: 'tool_start'; id: string; name: string; arguments: unknown; message_id?: string }
   | { type: 'tool_output'; id?: string; chunk: string }
   | { type: 'tool_progress'; id: string; progress: string }
+  /** Tool batch started (all complete calls in this assistant round are about to execute). */
+  | { type: 'tool_batch'; calls: Array<{ id: string; name: string }> }
+  /** Display-only throttled progress while a model streams tool-call arguments. Never persisted. */
+  | {
+      type: 'tool_call_streaming';
+      index: number;
+      id?: string;
+      name?: string;
+      arg_chars: number;
+      hint?: string;
+      message_id?: string;
+    }
   /** 工具执行已返回（权威结果帧仍按发射顺序排队）。客户端用它先把行状态落定，
    *  避免同一并发批次里耗时长工具未完成时，短工具陪着一起“运行中”。 */
   | { type: 'tool_finished'; id: string; success: boolean; output?: string }
@@ -864,6 +1041,7 @@ export type SSEEvent =
       type: 'tool_result';
       id: string;
       name: string;
+      arguments?: string;
       output: string;
       success: boolean;
       duration_ms: number;
@@ -879,6 +1057,8 @@ export type SSEEvent =
       prompt: number;
       system_prompt: number;
       user_prompt: number;
+      skills_prompt?: number;
+      mcp_prompt?: number;
       tool_defs: number;
       user_request: number;
       model_output: number;
@@ -987,6 +1167,10 @@ export interface ModelInfo {
   reasoning_model?: boolean | null;
   /** Model-level thinking history policy. */
   reasoning_history?: 'include' | 'exclude' | null;
+  supports_vision?: boolean | null;
+  supports_video?: boolean | null;
+  supports_audio?: boolean | null;
+  supports_rich_media?: boolean | null;
   context_window?: number;
   /** Configured thinking budget in tokens, if any. */
   thinking_budget?: number | null;
@@ -996,6 +1180,8 @@ export interface ModelInfo {
   last_used_at?: number | null;
   /** Added/created timestamp (ms epoch), if recorded. */
   created_at?: number | null;
+  /** Cumulative usage count, if recorded. */
+  use_count?: number | null;
 }
 
 export interface SessionRequestParams {
@@ -2195,6 +2381,8 @@ export interface SessionTokenUsage {
     prompt: number;
     system_prompt: number;
     user_prompt: number;
+    skills_prompt?: number;
+    mcp_prompt?: number;
     tool_defs: number;
     user_request: number;
     model_output: number;
@@ -2540,12 +2728,105 @@ export async function forkSession(
 
 export interface AccountInfo {
   id: string;
+  provider?: string;
   type: string;
+  protocol?: string;
+  default_endpoint?: string;
   base_url?: string;
   has_api_key: boolean;
   skip_tls_verify?: boolean;
   last_used_at?: number | null;
   created_at?: number | null;
+  use_count?: number | null;
+}
+
+export interface EndpointInfo {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string | null;
+  full_url?: boolean;
+}
+
+export interface ProviderDefaultEndpoint {
+  protocol: string;
+  base_url: string;
+}
+
+export interface ProviderDescriptor {
+  id: string;
+  display_name: string;
+  default_protocol: string;
+  default_base_url?: string | null;
+  default_endpoints?: ProviderDefaultEndpoint[];
+  default_anthropic_auth_mode?: string | null;
+  auth_kind: string;
+  api_key_env?: string | null;
+  model_source: string;
+}
+
+export interface ProtocolDescriptor {
+  id: string;
+  display_name: string;
+  provider_type: string;
+}
+
+export interface ProviderCatalog {
+  providers: ProviderDescriptor[];
+  protocols: ProtocolDescriptor[];
+}
+
+export interface ProviderSetupAccount {
+  id: string;
+  provider?: string;
+  protocol?: string;
+  api_key?: string;
+  base_url?: string;
+  skip_tls_verify?: boolean;
+}
+
+export interface ProviderSetupEndpoint {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string;
+  full_url?: boolean;
+}
+
+export interface ProviderSetupModel {
+  name: string;
+  model: string;
+  endpoint?: string;
+  account?: string;
+  display_name?: string;
+  context_window?: number;
+  max_tokens?: number;
+  reasoning_effort?: string;
+  reasoning_history?: string;
+  reasoning_levels?: string[];
+  reasoning_model?: boolean;
+  supports_vision?: boolean;
+  supports_video?: boolean;
+  supports_audio?: boolean;
+  supports_rich_media?: boolean;
+  thinking_enabled?: boolean;
+  thinking_budget?: number;
+}
+
+export interface ProviderSetupRequest {
+  account: ProviderSetupAccount;
+  endpoints?: ProviderSetupEndpoint[];
+  models?: ProviderSetupModel[];
+  set_default?: boolean;
+}
+
+export interface ProviderSetupResult {
+  account_id: string;
+  endpoint_ids: string[];
+  model_ids: string[];
+  default_model?: string;
 }
 
 export interface ProviderInfo {
@@ -2554,6 +2835,9 @@ export interface ProviderInfo {
   type: string;
   model: string;
   account?: string;
+  provider_id?: string;
+  endpoint?: string;
+  context_window_override?: number | null;
   base_url?: string;
   has_api_key: boolean;
   requires_login?: boolean;
@@ -2569,9 +2853,17 @@ export interface ProviderInfo {
   reasoning_levels?: string[] | null;
   skip_tls_verify?: boolean;
   supports_vision?: boolean | null;
+  clear_supports_vision?: boolean;
+  supports_video?: boolean | null;
+  clear_supports_video?: boolean;
+  supports_audio?: boolean | null;
+  clear_supports_audio?: boolean;
+  supports_rich_media?: boolean | null;
+  clear_supports_rich_media?: boolean;
   reasoning_model?: boolean | null;
   last_used_at?: number | null;
   created_at?: number | null;
+  use_count?: number | null;
 }
 
 export interface ConfigInfo {
@@ -2580,6 +2872,7 @@ export interface ConfigInfo {
   default_workdir?: string;
   providers: ProviderInfo[];
   accounts?: AccountInfo[];
+  endpoints?: EndpointInfo[];
   /** "en", "vi-VN", or "zh-CN". Missing on older servers. */
   language?: string;
   /** Whether to display the GitHub repository logo in the UI. Defaults to true. */
@@ -2702,6 +2995,14 @@ export interface RemoteAccessStatus {
   next_port?: number | null;
   /** Saved host that differs from the socket listening now. */
   next_host?: string | null;
+  /** Detected local unicast IPv4 CIDR entries (excluding broadcast). */
+  detected_ipv4?: string[] | null;
+  /** Detected local unicast IPv6 CIDR entries (`/64` subnet and `/128` host). */
+  detected_ipv6?: string[] | null;
+  /** Number of chat sessions currently executing a turn. */
+  active_session_count?: number;
+  /** True when an idle-triggered restart is queued and waiting for tasks to finish. */
+  pending_restart?: boolean;
   /** `desktop` | `systemd` | `procd` | `launchd` | `windows-logon` | `foreground` */
   launch_mode?: string;
   /** Temporary WebUI window (TUI `/webui`): settings are preview-only and cannot be saved. */
@@ -2743,6 +3044,10 @@ export async function postRemoteAccess(
     apply_launch?: boolean;
     /** Immediately restart the daemon process to apply new host/port. */
     restart?: boolean;
+    /** Queue a restart once active chat tasks drop to zero. */
+    restart_when_idle?: boolean;
+    /** Cancel any queued idle restart. */
+    cancel_pending_restart?: boolean;
   },
   signal?: AbortSignal,
 ): Promise<RemoteAccessStatus> {
@@ -2787,6 +3092,7 @@ export interface DesktopSettings {
   header_fold_enabled?: boolean;
   github_coauthor?: boolean;
   runtime_model_switch?: boolean;
+  show_provider_in_model_label?: boolean;
   autostart?: boolean;
   autostart_error?: string;
   hide_taskbar_icon?: boolean;
@@ -2811,6 +3117,7 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       header_fold_enabled: false,
       github_coauthor: true,
       runtime_model_switch: false,
+      show_provider_in_model_label: false,
       autostart: false,
       hide_taskbar_icon: false,
       hide_taskbar_icon_supported: true,
@@ -3010,6 +3317,8 @@ export interface NetworkPolicyConfig {
 export interface NetworkSecurityConfig {
   web_fetch: NetworkPolicyConfig;
   upstream_models: NetworkPolicyConfig;
+  /** WebUI 浏览器登录态 / Token 缓存有效期（秒；0 表示不缓存，默认 604800 = 7 天）。 */
+  webui_token_ttl_secs?: number;
 }
 
 export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
@@ -3017,7 +3326,11 @@ export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
   if (!resp.ok) {
     throw new Error(`failed to load network security policy: ${resp.status}`);
   }
-  return resp.json();
+  const data: NetworkSecurityConfig = await resp.json();
+  if (typeof data.webui_token_ttl_secs === 'number') {
+    setClientWebuiTokenTtlSecs(data.webui_token_ttl_secs);
+  }
+  return data;
 }
 
 export async function postNetworkSecurity(
@@ -3033,7 +3346,11 @@ export async function postNetworkSecurity(
     throw new Error(text || `failed to save network security policy: ${resp.status}`);
   }
   invalidateConfigCache();
-  return resp.json();
+  const data: NetworkSecurityConfig = await resp.json();
+  if (typeof data.webui_token_ttl_secs === 'number') {
+    setClientWebuiTokenTtlSecs(data.webui_token_ttl_secs);
+  }
+  return data;
 }
 
 // --- Extended System Config Modules (Processes/Tools, Network, Notifications/Logs, General) ---
@@ -3056,6 +3373,7 @@ export interface RuntimeSettingsConfig {
     fs_gate_secs: number;
   };
   mcp_session_idle_ttl_secs: number;
+  mcp_initial_connect_wait_secs: number;
   coding: {
     connect_timeout_secs: number;
     open_timeout_secs: number;
@@ -3097,6 +3415,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
     fs_gate_secs: 36,
   },
   mcp_session_idle_ttl_secs: 600,
+  mcp_initial_connect_wait_secs: 20,
   coding: {
     connect_timeout_secs: 10,
     open_timeout_secs: 240,
@@ -3595,7 +3914,9 @@ export interface CapabilityItem {
   description: string;
   global_disabled: boolean;
   project_disabled: boolean;
-  /** The state the runtime applies (disabled at EITHER scope). */
+  /** Explicit project override (`true` disabled, `false` enabled, `null` inherits global). */
+  project_override?: boolean | null;
+  /** The state the runtime applies (project override wins over global). */
   effective_disabled: boolean;
   /** MCP only: connection status (connected / connecting / error / disconnected). */
   status?: string;
@@ -3605,6 +3926,14 @@ export interface CapabilityItem {
   error?: string;
   /** Skills only: the folder that owns the skill (for "reveal in explorer"). */
   dir?: string;
+  /** Skills only: absolute path to SKILL.md (for opening in right-side PreviewPanel). */
+  skill_file?: string;
+  /** Owning configuration scope (`global`, `workspace`, or `plugin`). */
+  source_scope?: 'global' | 'workspace' | 'plugin';
+  /** False for read-only installed plugin skills. */
+  editable?: boolean;
+  /** Added/updated epoch-ms timestamp used for newest-first sorting. */
+  updated_at?: number;
   /** Skills only: the project-scope state file IS the global one (home project).
    *  Both toggles would edit one file, so the project toggle is hidden. */
   project_scope_shared?: boolean;
@@ -3670,6 +3999,8 @@ export interface McpServerConfigEntry {
   maxConcurrentCalls?: number;
   scope?: 'project' | 'session' | 'global';
   timeout_ms?: number;
+  description?: string;
+  addedAt?: number;
   extra?: Record<string, unknown>;
 }
 
@@ -3742,7 +4073,9 @@ export interface SkillFileInfo {
   content: string;
   global_disabled: boolean;
   project_disabled: boolean;
+  project_override?: boolean | null;
   effective_disabled: boolean;
+  updated_at?: number;
 }
 
 export interface SkillsConfigResponse {
@@ -3754,6 +4087,7 @@ export interface SkillsConfigResponse {
   exists: boolean;
   raw_json: string;
   disabled: string[];
+  enabled?: string[];
   skills: SkillFileInfo[];
 }
 
@@ -3783,7 +4117,7 @@ export async function getSkillsConfig(
 
 export async function saveSkillsConfig(
   scope: SettingsConfigScope,
-  payload: { raw_json?: string; disabled?: string[] },
+  payload: { raw_json?: string; disabled?: string[]; enabled?: string[] },
   workingDir?: string,
 ): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
   const resp = await apiFetch('/api/skills/config', {
@@ -3816,6 +4150,26 @@ export async function saveSkillMarkdown(
   if (!resp.ok) throw new Error(data?.error || `save skill file failed: ${resp.status}`);
   invalidateCapabilitiesCache();
   return data;
+}
+
+export async function deleteMcpServer(
+  name: string,
+  opts?: { global?: boolean; workingDir?: string },
+): Promise<{ ok: boolean; error?: string; removed?: boolean }> {
+  const params = new URLSearchParams();
+  if (typeof opts?.global === 'boolean') params.set('global', String(opts.global));
+  if (opts?.workingDir) params.set('project_dir', stripExtendedPathPrefix(opts.workingDir));
+  const qs = params.toString();
+  const resp = await apiFetch(`/api/mcp/${encodeURIComponent(name)}${qs ? `?${qs}` : ''}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    throw new Error(data?.error || `delete mcp server failed: ${resp.status}`);
+  }
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true, removed: true };
 }
 
 export async function deleteSkillFile(
@@ -3975,12 +4329,16 @@ export interface CreateProviderBody {
   type: string; // chat-completions | responses | anthropic | gemini (plus legacy aliases)
   model: string;
   account?: string;
+  endpoint?: string;
   allow_duplicate?: boolean;
   api_key?: string;
   base_url?: string;
   context_window?: number;
   max_tokens?: number | null;
   supports_vision?: boolean;
+  supports_video?: boolean;
+  supports_audio?: boolean;
+  supports_rich_media?: boolean;
   reasoning_model?: boolean;
   reasoning_effort?: string | null;
   reasoning_levels?: string[] | null;
@@ -4001,6 +4359,87 @@ export async function createProvider(body: CreateProviderBody): Promise<Provider
   return r.json();
 }
 
+export async function getProviderCatalog(): Promise<ProviderCatalog> {
+  const r = await apiFetch('/provider-catalog', { headers: authHeaders() });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+export async function setupProvider(body: ProviderSetupRequest): Promise<ProviderSetupResult> {
+  const r = await apiFetch('/provider-setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+export async function getProviderEndpoints(): Promise<EndpointInfo[]> {
+  const r = await apiFetch('/provider-endpoints', { headers: authHeaders() });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  const data = await r.json();
+  return Array.isArray(data?.endpoints) ? data.endpoints as EndpointInfo[] : [];
+}
+
+export async function createProviderEndpoint(body: ProviderSetupEndpoint & { set_default?: boolean }): Promise<{ id: string }> {
+  const r = await apiFetch('/provider-endpoints', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+export async function updateProviderEndpoint(id: string, body: ProviderSetupEndpoint & { set_default?: boolean }): Promise<void> {
+  const r = await apiFetch(`/provider-endpoints/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+}
+
+export async function deleteProviderEndpoint(id: string): Promise<void> {
+  const r = await apiFetch(`/provider-endpoints/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+}
+
+/** POST /providers/:name/clone —— 服务端 1:1 复制模型配置（保留隐藏字段，自动追加 `-2` 等后缀）。 */
+export async function cloneProvider(name: string): Promise<ProviderInfo> {
+  const r = await apiFetch(`/providers/${encodeURIComponent(name)}/clone`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
 export async function deleteProvider(name: string): Promise<void> {
   const r = await apiFetch(`/providers/${encodeURIComponent(name)}`, { method: 'DELETE', headers: authHeaders() });
   if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error((e as any).error || `HTTP ${r.status}`); }
@@ -4012,12 +4451,21 @@ export interface UpdateProviderBody {
   type?: string;
   model?: string;
   account?: string;
+  endpoint?: string | null;
+  clear_context_window?: boolean;
   api_key?: string;
   base_url?: string;
   context_window?: number;
   max_tokens?: number | null;
   clear_max_tokens?: boolean;
   supports_vision?: boolean | null;
+  clear_supports_vision?: boolean;
+  supports_video?: boolean | null;
+  clear_supports_video?: boolean;
+  supports_audio?: boolean | null;
+  clear_supports_audio?: boolean;
+  supports_rich_media?: boolean | null;
+  clear_supports_rich_media?: boolean;
   reasoning_model?: boolean | null;
   reasoning_effort?: string | null;
   reasoning_levels?: string[] | null;
@@ -4042,6 +4490,9 @@ export interface CreateOrUpdateAccountBody {
   id?: string;
   deduplicate?: boolean;
   type?: string;
+  provider?: string;
+  protocol?: string;
+  default_endpoint?: string;
   base_url?: string;
   api_key?: string;
   clear_api_key?: boolean;
@@ -4079,6 +4530,19 @@ export async function createOrUpdateAccount(
   return r.json();
 }
 
+/** POST /provider-accounts/:id/clone —— 服务端 1:1 复制提供商账号、端点与模型（不暴露 API Key）。 */
+export async function cloneAccount(id: string): Promise<AccountInfo> {
+  const r = await apiFetch(`/provider-accounts/${encodeURIComponent(id)}/clone`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
 export async function deleteAccount(id: string): Promise<void> {
   const r = await apiFetch(`/provider-accounts/${encodeURIComponent(id)}`, {
     method: 'DELETE',
@@ -4105,17 +4569,26 @@ export interface UpstreamModel {
   output_modalities?: string[];
   reasoning_levels?: string[];
   reasoning_model?: boolean;
+  supported_endpoints?: string[];
+  /** Whether this endpoint is the recommended route for the model. */
+  recommended_endpoint?: boolean;
 }
 
 export interface ModelCapabilities {
   context_window: number | null;
   max_output_tokens: number | null;
   supports_vision: boolean | null;
+  supports_video: boolean | null;
+  supports_audio: boolean | null;
+  supports_rich_media: boolean | null;
   reasoning_model: boolean | null;
   reasoning_levels: string[] | null;
   context_window_source: CapabilitySource;
   max_output_tokens_source: CapabilitySource;
   supports_vision_source: CapabilitySource;
+  supports_video_source: CapabilitySource;
+  supports_audio_source: CapabilitySource;
+  supports_rich_media_source: CapabilitySource;
   reasoning_model_source: CapabilitySource;
   reasoning_levels_source: CapabilitySource;
 }
@@ -4127,6 +4600,7 @@ export async function fetchUpstreamModels(body: {
   api_key?: string;
   /** 已有提供商账号：表单密钥为空时由服务端继承账号密钥。 */
   account?: string;
+  endpoint?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
 }): Promise<UpstreamModel[]> {
@@ -4151,6 +4625,7 @@ export async function fetchModelCapabilities(body: {
   protocol?: string;
   base_url?: string;
   account?: string;
+  endpoint?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
   model: string;
@@ -4180,6 +4655,7 @@ export async function probeUpstreamModel(body: {
   api_key?: string;
   /** 已有提供商账号：服务端继承其 key / base_url / 协议。 */
   account?: string;
+  endpoint?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
   model: string;
@@ -4393,6 +4869,91 @@ function uploadOneFile(
     body.append('files', file, file.name || 'upload.bin');
     xhr.send(body);
   });
+}
+
+export interface FsCheckPathResult {
+  ok: boolean;
+  path: string;
+  name: string;
+  is_dir: boolean;
+  size: number;
+  code?: 'permission_denied' | 'not_found' | 'io_error';
+  message?: string;
+}
+
+/** POST /fs/check_path — verify host readability (including macOS TCC directory enumeration). */
+export async function checkFsPath(path: string): Promise<FsCheckPathResult> {
+  const resp = await apiFetch('/fs/check_path', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ path: stripExtendedPathPrefix(path) }),
+  });
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => ({})) as { error?: string };
+    throw new Error(body.error || `HTTP ${resp.status}`);
+  }
+  return resp.json();
+}
+
+/** POST /fs/stage_local — copy a local host file into `{cwd}/.jeikcode_store` without browser re-upload. */
+export async function stageLocalSessionFile(workingDir: string, sourcePath: string): Promise<string> {
+  const resp = await apiFetch('/fs/stage_local', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      working_dir: stripExtendedPathPrefix(workingDir),
+      paths: [stripExtendedPathPrefix(sourcePath)],
+    }),
+  });
+  const body = await resp.json().catch(() => ({})) as { paths?: unknown; error?: string; code?: string };
+  if (!resp.ok) {
+    const err = new Error(body.error || `stage failed: ${resp.status}`) as Error & { code?: string; status?: number };
+    err.status = resp.status;
+    if (typeof body.code === 'string') err.code = body.code;
+    throw err;
+  }
+  if (Array.isArray(body.paths) && typeof body.paths[0] === 'string') {
+    return body.paths[0];
+  }
+  throw new Error('stage returned an invalid payload');
+}
+
+interface DesktopDroppedFilePayload {
+  name: string;
+  mime: string;
+  base64: string;
+  size: number;
+}
+
+/**
+ * Read a file recently dropped into the Tauri desktop window via the allowlisted
+ * `desktop_read_dropped_file` IPC command. Returns null outside Tauri runtime.
+ */
+export async function readDesktopDroppedFile(path: string): Promise<File | null> {
+  const w = typeof window !== 'undefined'
+    ? (window as unknown as {
+        __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
+        __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+      })
+    : undefined;
+  const invoke = w?.__TAURI__?.core?.invoke ?? w?.__TAURI_INTERNALS__?.invoke;
+  if (!invoke) return null;
+  try {
+    const payload = await invoke<DesktopDroppedFilePayload>('desktop_read_dropped_file', { path });
+    return base64ToFile(payload.base64, payload.name, payload.mime);
+  } catch (raw) {
+    const msg = raw instanceof Error ? raw.message : String(raw);
+    const err = new Error(msg) as Error & { code?: string; limitMb?: string };
+    const sep = msg.indexOf(':');
+    if (sep > 0) {
+      const code = msg.slice(0, sep).trim();
+      err.code = code;
+      if (code === 'too_large') {
+        err.limitMb = msg.slice(sep + 1).trim();
+      }
+    }
+    throw err;
+  }
 }
 
 // --- Change working directory ---
@@ -5051,10 +5612,11 @@ export interface GitReposResponse {
   repos: GitRepoInfo[];
 }
 
-export async function fetchGitRepos(cwd?: string): Promise<GitReposResponse> {
+export async function fetchGitRepos(cwd?: string, signal?: AbortSignal): Promise<GitReposResponse> {
   const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
   const resp = await apiFetch(`/git/repos${query}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5099,10 +5661,11 @@ export interface GitCheckoutResponse {
   message: string;
 }
 
-export async function fetchGitBranches(cwd?: string): Promise<GitBranchesResponse> {
+export async function fetchGitBranches(cwd?: string, signal?: AbortSignal): Promise<GitBranchesResponse> {
   const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
   const resp = await apiFetch(`/git/branches${query}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5115,6 +5678,7 @@ export async function fetchGitGraph(options?: {
   cwd?: string;
   branch?: string;
   limit?: number;
+  signal?: AbortSignal;
 }): Promise<GitGraphResponse> {
   const params = new URLSearchParams();
   if (options?.cwd) params.set('cwd', options.cwd);
@@ -5123,6 +5687,7 @@ export async function fetchGitGraph(options?: {
   const query = params.toString() ? `?${params.toString()}` : '';
   const resp = await apiFetch(`/git/graph${query}`, {
     headers: authHeaders(),
+    signal: options?.signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5208,10 +5773,11 @@ export interface GitStatusResponse {
   untracked: GitStatusItem[];
 }
 
-export async function fetchGitStatus(cwd?: string): Promise<GitStatusResponse> {
+export async function fetchGitStatus(cwd?: string, signal?: AbortSignal): Promise<GitStatusResponse> {
   const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
   const resp = await apiFetch(`/git/status${query}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5311,11 +5877,13 @@ export async function gitPull(options?: { branch?: string; remote?: string; cwd?
   return resp.json();
 }
 
-export async function gitFetch(options?: { remote?: string; prune?: boolean; cwd?: string }): Promise<{ success: boolean; message: string; has_remote?: boolean }> {
+export async function gitFetch(options?: { remote?: string; prune?: boolean; cwd?: string; signal?: AbortSignal }): Promise<{ success: boolean; message: string; has_remote?: boolean }> {
+  const { signal, ...body } = options || {};
   const resp = await apiFetch('/git/fetch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(options || {}),
+    body: JSON.stringify(body),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5417,12 +5985,16 @@ export interface UpdateStatus {
   error?: string | null;
   /** Stable backend failure code; the dialog localizes `update.error.<code>`. */
   error_code?: string | null;
+  /** 已完成校验的桌面安装包绝对路径 */
+  installer_path?: string | null;
 }
 
 export interface ConfigDiffItem {
   relative_path: string;
   description: string;
   target_path: string;
+  source_kind?: 'builtin_asset' | 'merged_with_local' | 'local_obsolete';
+  source_path?: string;
   kind: 'new' | 'modified' | 'obsolete';
   selected: boolean;
   unified_diff?: string;
@@ -5662,6 +6234,112 @@ export async function setNotificationAutoPopup(
     body: JSON.stringify({ enabled }),
   });
   return readApiJson<{ auto_popup_enabled: boolean }>(resp);
+}
+
+// --- Stage 5: Content-addressed blobs & SQLite session storage migration ---
+
+export function blobUrl(sha256: string): string {
+  return `/api/blobs/${encodeURIComponent(sha256)}`;
+}
+
+export interface StorageMigrationProgress {
+  phase: string;
+  percent: number;
+  percent_exact?: number;
+  current?: number;
+  total?: number;
+  message: string;
+  error?: string | null;
+  busy: boolean;
+  reset_client_cache: boolean;
+}
+
+export interface StorageStatusSnapshot {
+  mode: 'legacy' | 'sqlite';
+  runtime_ready: boolean;
+  shard_count: number;
+  legacy_session_count: number;
+  legacy_total_bytes: number;
+  scanning?: boolean;
+  scan_done?: boolean;
+  has_legacy_files?: boolean;
+  estimated_seconds_min: number;
+  estimated_seconds_max: number;
+  dismissed: boolean;
+  archive_file: string | null;
+  archive_bytes: number;
+  migrated_at_ms: number | null;
+  progress: StorageMigrationProgress;
+}
+
+export class StorageApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'StorageApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function throwStorageError(resp: Response, fallback: string): Promise<never> {
+  let msg = `${fallback}: ${resp.status}`;
+  let code: string | undefined;
+  try {
+    const body = (await resp.json()) as { error?: string; code?: string };
+    if (body?.error) msg = body.error;
+    if (body?.code) code = body.code;
+  } catch {
+    /* ignore non-JSON body */
+  }
+  throw new StorageApiError(msg, resp.status, code);
+}
+
+export async function getStorageStatus(): Promise<StorageStatusSnapshot> {
+  const resp = await apiFetch('/api/system/storage-status', { headers: authHeaders() });
+  if (!resp.ok) return throwStorageError(resp, 'storage status failed');
+  return resp.json() as Promise<StorageStatusSnapshot>;
+}
+
+export async function startStorageMigration(): Promise<{ started: boolean }> {
+  const resp = await apiFetch('/api/system/storage-migrate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'storage migration failed');
+  return resp.json() as Promise<{ started: boolean }>;
+}
+
+export async function startStorageRollback(): Promise<{
+  rolledBack: boolean;
+  resetClientCache: boolean;
+}> {
+  const resp = await apiFetch('/api/system/storage-rollback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'storage rollback failed');
+  return resp.json() as Promise<{ rolledBack: boolean; resetClientCache: boolean }>;
+}
+
+export async function dismissStorageMigration(): Promise<{ dismissed: boolean }> {
+  const resp = await apiFetch('/api/system/storage-dismiss', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'dismiss storage migration failed');
+  return resp.json() as Promise<{ dismissed: boolean }>;
+}
+
+export async function cleanStorageArchives(): Promise<{ freedBytes: number }> {
+  const resp = await apiFetch('/api/system/storage-archive-clean', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'clean storage archives failed');
+  return resp.json() as Promise<{ freedBytes: number }>;
 }
 
 export async function checkNotifications(locale?: string): Promise<NotificationStateResponse> {

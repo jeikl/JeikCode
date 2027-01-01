@@ -12,6 +12,20 @@ export function capabilityPendingKey(kind: CapKind, id: string, scope: CapScope)
 }
 
 /**
+ * Effective project-scope toggle state under local-over-global precedence:
+ * an explicit project override (`true` / `false`) wins; otherwise project
+ * inherits `global_disabled`.
+ */
+export function effectiveProjectDisabled(
+  item: Pick<CapabilityItem, 'global_disabled' | 'project_disabled' | 'project_override'>,
+): boolean {
+  if (item.project_override === true || item.project_override === false) {
+    return item.project_override;
+  }
+  return item.project_disabled ? true : item.global_disabled;
+}
+
+/**
  * Overlay in-flight toggle intents on a server snapshot.
  *
  * A menu-open `/capabilities` fetch can resolve AFTER the user clicked a toggle.
@@ -28,16 +42,21 @@ export function withPendingCapabilityOverrides(
 
   let changed = false;
   const next = items.map((item) => {
+    const baseProjectOverride = item.project_override ?? (item.project_disabled ? true : null);
     let globalDisabled = item.global_disabled;
-    let projectDisabled = item.project_disabled;
+    let projectOverride: boolean | null = baseProjectOverride;
     for (const intent of intents) {
       if (intent.kind !== item.kind || intent.id !== item.id) continue;
       if (intent.scope === 'global') globalDisabled = intent.disabled;
-      else projectDisabled = intent.disabled;
+      else projectOverride = intent.disabled;
     }
+    const projectDisabled = projectOverride === true;
+    const effectiveDisabled = projectOverride ?? globalDisabled;
     if (
       globalDisabled === item.global_disabled &&
-      projectDisabled === item.project_disabled
+      projectDisabled === item.project_disabled &&
+      projectOverride === (item.project_override ?? null) &&
+      effectiveDisabled === item.effective_disabled
     ) {
       return item;
     }
@@ -46,7 +65,8 @@ export function withPendingCapabilityOverrides(
       ...item,
       global_disabled: globalDisabled,
       project_disabled: projectDisabled,
-      effective_disabled: globalDisabled || projectDisabled,
+      project_override: projectOverride,
+      effective_disabled: effectiveDisabled,
     };
   });
   return changed ? next : items;

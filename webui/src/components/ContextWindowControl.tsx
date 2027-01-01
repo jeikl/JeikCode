@@ -21,13 +21,14 @@ export function fmtContextWindow(v: number): string {
   return String(v);
 }
 
-function contextOptions(t: (key: any) => string) {
+function contextOptions(t: (key: any) => string, allowAuto = false, value: number | '' = '') {
   return [
+    ...(allowAuto ? [{ value: 'auto', label: t('settings.contextWindowAuto') }] : []),
     ...CONTEXT_WINDOW_PRESETS.map((preset) => ({
       value: String(preset),
       label: `${fmtContextWindow(preset)} (${preset.toLocaleString()})`,
     })),
-    { value: 'custom', label: t('settings.customTokens') },
+    { value: 'custom', label: t('settings.customTokens'), selectedLabel: !allowAuto && value === '' ? t('settings.notSet') : undefined },
   ];
 }
 
@@ -42,12 +43,18 @@ export function ContextWindowControl({
   compact = false,
   disabled = false,
   onCommit,
+  allowAuto = false,
+  portal = false,
+  searchable = false,
 }: {
   value: number | '';
   onChange: (value: number | '') => void;
   compact?: boolean;
   disabled?: boolean;
   onCommit?: (value: number) => void | Promise<boolean>;
+  allowAuto?: boolean;
+  portal?: boolean;
+  searchable?: boolean;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -58,9 +65,11 @@ export function ContextWindowControl({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const customInputRef = useRef<HTMLInputElement>(null);
   const commitInFlightRef = useRef(false);
-  const selected = value === '' || !CONTEXT_WINDOW_PRESETS.includes(Number(value))
-    ? 'custom'
-    : String(value);
+  const selected = allowAuto && value === ''
+    ? 'auto'
+    : value === '' || !CONTEXT_WINDOW_PRESETS.includes(Number(value))
+      ? 'custom'
+      : String(value);
 
   useEffect(() => setDraft(value), [value]);
 
@@ -260,11 +269,17 @@ export function ContextWindowControl({
     <div class="context-window-control">
       <div class="context-window-select">
         <Select
+          portal={portal}
+          searchable={searchable}
+          ariaLabel={t('settings.contextWindow')}
           value={selected}
           disabled={disabled || saving}
-          options={contextOptions(t)}
+          options={contextOptions(t, allowAuto, value)}
           onChange={(next) => {
-            if (next === 'custom') {
+            if (next === 'auto') {
+              setCustomOpen(false);
+              onChange('');
+            } else if (next === 'custom') {
               setCustomOpen(true);
             } else {
               setCustomOpen(false);

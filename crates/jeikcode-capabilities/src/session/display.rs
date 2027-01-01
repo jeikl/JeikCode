@@ -486,32 +486,49 @@ pub struct DisplayIndexRow {
     pub content: String,
 }
 
-fn index_rows_for_records(records: &[DisplayRecord]) -> Vec<DisplayIndexRow> {
-    let mut offset = 0u64;
-    records
+fn dehydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
+    #[cfg(feature = "codeintel")]
+    if !record.images.is_empty() {
+        let needs = record
+            .images
+            .iter()
+            .any(|img| !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:"));
+        let has_blob = record
+            .images
+            .iter()
+            .any(|img| img.data.starts_with("blob:"));
+        if needs || has_blob {
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
+                if needs {
+                    blobs.dehydrate_display_images(&mut record.images);
+                }
+                if !record.session_id.is_empty() {
+                    blobs.record_image_refs_from_display(
+                        "session",
+                        &record.session_id,
+                        &record.images,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "codeintel"))]
+    let _ = (root, record);
+}
+
+fn hydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
+    #[cfg(feature = "codeintel")]
+    if record
+        .images
         .iter()
-        .map(|record| {
-            let line_len = serde_json::to_vec(record)
-                .map(|line| line.len())
-                .unwrap_or(0) as u64;
-            let row = DisplayIndexRow {
-                seq: record.seq,
-                offset,
-                role: record.role.clone(),
-                turn_id: record.turn_id,
-                id: record.id.clone(),
-                synthetic: record.synthetic,
-                has_system_event: record.system_event.is_some(),
-                content: if record.role.eq_ignore_ascii_case("user") {
-                    record.content.clone()
-                } else {
-                    String::new()
-                },
-            };
-            offset = offset.saturating_add(line_len).saturating_add(1);
-            row
-        })
-        .collect()
+        .any(|img| img.data.starts_with("blob:"))
+    {
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
+            blobs.hydrate_display_images(&mut record.images);
+        }
+    }
+    #[cfg(not(feature = "codeintel"))]
+    let _ = (root, record);
 }
 
 fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
@@ -519,6 +536,8 @@ fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
     let mut rows = Vec::new();
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
+            // 仍须累加换行符本身占用的 1 字节，避免空行之后全部字节偏移永久漂移。
+            offset = offset.saturating_add(1);
             continue;
         }
         let Ok(record) = serde_json::from_slice::<DisplayRecord>(line) else {
@@ -1134,6 +1153,7 @@ impl LifecycleHooks for DisplayHook {
         &self,
         _report: &CompactReport,
         notice: &SystemNotice,
+        _metrics: Option<&jeikcode_kernel::message::CompactionMetrics>,
         ctx: Option<&TurnCtx>,
     ) {
         let turn_id = ctx.map(|c| c.turn_id).unwrap_or(0);
@@ -1141,6 +1161,7 @@ impl LifecycleHooks for DisplayHook {
         let mgr = Arc::clone(&self.mgr);
         let session_id = self.session_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
             if let Err(error) = mgr.upsert_display_notice_record(&session_id, record) {
                 tracing::warn!(
                     target: "jeikcode_capabilities::session::display",
@@ -1150,6 +1171,15 @@ impl LifecycleHooks for DisplayHook {
                     "post_compaction display notice failed"
                 );
                 eprintln!("[DisplayHook] post_compaction notice failed: {error}");
+            } else {
+                tracing::info!(
+                    target: "jeikcode_capabilities::session::display",
+                    session_id = %session_id,
+                    turn_id,
+                    lifecycle = "post_compaction_notice_done",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "post_compaction display notice settled"
+                );
             }
         })
         .await;
@@ -1281,6 +1311,19 @@ impl SessionManager {
         self.path_for(id, "display.idx.jsonl")
     }
 
+    fn remove_display_index(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "display_index");
+            }
+            return;
+        }
+        if let Ok(path) = self.display_index_path(id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn write_display_index(&self, id: &str, rows: &[DisplayIndexRow]) -> SessionResult<()> {
         let path = self.display_index_path(id)?;
         let mut bytes = Vec::with_capacity(rows.len() * 128);
@@ -1294,8 +1337,44 @@ impl SessionManager {
         self.write_bytes_atomic(&path, &bytes, "display index", MAX_DISPLAY_BYTES)
     }
 
-    fn read_display_index(&self, id: &str) -> SessionResult<Option<Vec<DisplayIndexRow>>> {
-        let Some(meta) = read_display_meta_file(&self.display_meta_path(id)?)? else {
+    pub fn read_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(self.root())
+        {
+            let store =
+                super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(|e| {
+                    super::manager::SessionStoreError::Io {
+                        path: data_dir.clone(),
+                        source: e,
+                    }
+                })?;
+            let Some(bytes) = store.load_session_doc(id, "display_meta").map_err(|e| {
+                super::manager::SessionStoreError::Io {
+                    path: data_dir,
+                    source: e,
+                }
+            })?
+            else {
+                return Ok(None);
+            };
+            super::manager::ensure_size("display meta", bytes.len(), MAX_DISPLAY_META_BYTES)?;
+            let meta = serde_json::from_slice::<DisplayMeta>(&bytes).map_err(|error| {
+                SessionStoreError::Corrupt {
+                    kind: "display meta",
+                    message: error.to_string(),
+                }
+            })?;
+            return Ok(Some(meta));
+        }
+        read_display_meta_file(&self.display_meta_path(id)?)
+    }
+
+    pub fn read_display_index(
+        &self,
+        id: &str,
+    ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayIndexRow>)>> {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(None);
         };
         if !meta.complete || meta.v != DISPLAY_VERSION {
@@ -1321,15 +1400,15 @@ impl SessionManager {
         if rows.last().map(|row| row.seq).unwrap_or(0) != meta.last_seq {
             return Ok(None);
         }
-        let mut offset = 0u64;
+        let mut prev_offset: Option<u64> = None;
         if rows.iter().any(|row| {
-            let valid = row.offset >= offset;
-            offset = row.offset;
+            let valid = prev_offset.map_or(true, |prev| row.offset > prev);
+            prev_offset = Some(row.offset);
             !valid
         }) {
             return Ok(None);
         }
-        Ok(Some(rows))
+        Ok(Some((meta, rows)))
     }
 
     /// Return the meta + a complete offset index, lazily upgrading v4 if needed and
@@ -1338,18 +1417,81 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayIndexRow>)>> {
-        if let Some(rows) = self.read_display_index(id)? {
-            let meta = match self.read_display(id)? {
-                Some((meta, _)) => meta,
-                None => return Ok(None),
-            };
+        if let Some((meta, rows)) = self.read_display_index(id)? {
             return Ok(Some((meta, rows)));
         }
         let _ = self.with_display_lock(id, || self.ensure_v5_display_unlocked(id));
-        let Some((meta, records)) = self.read_display(id)? else {
+        if let Some((meta, rows)) = self.read_display_index(id)? {
+            return Ok(Some((meta, rows)));
+        }
+        let Some(meta) = self.read_complete_display_meta(id)? else {
             return Ok(None);
         };
-        let rows = index_rows_for_records(&records);
+        // Compute byte offsets against the raw dehydrated `display_log` bytes (never hydrated
+        // inline base64) while enforcing the exact validation contract of `parse_display_records_bytes`.
+        let path = self.display_path(id)?;
+        let raw_bytes = match self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
+        {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut rows = if raw_bytes.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity((raw_bytes.len() / 1024).clamp(16, 4096))
+        };
+        let mut last_seq = 0u64;
+        let mut offset = 0u64;
+        let mut lines = raw_bytes.split(|byte| *byte == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let is_last = lines.peek().is_none();
+            if !line.is_empty() {
+                if rows.len() >= MAX_DISPLAY_LINES {
+                    return Err(SessionStoreError::TooLarge {
+                        kind: "display lines",
+                        limit: MAX_DISPLAY_LINES,
+                        actual: rows.len() + 1,
+                    });
+                }
+                match serde_json::from_slice::<DisplayRecord>(line) {
+                    Ok(record) if matches!(record.v, 2 | 3 | 4 | DISPLAY_VERSION) => {
+                        if matches!(record.v, 4 | DISPLAY_VERSION) {
+                            if record.seq == 0 || record.seq <= last_seq {
+                                return Ok(None);
+                            }
+                            last_seq = record.seq;
+                        }
+                        rows.push(DisplayIndexRow {
+                            seq: record.seq,
+                            offset,
+                            role: record.role.clone(),
+                            turn_id: record.turn_id,
+                            id: record.id.clone(),
+                            synthetic: record.synthetic,
+                            has_system_event: record.system_event.is_some(),
+                            content: if record.role.eq_ignore_ascii_case("user") {
+                                record.content
+                            } else {
+                                String::new()
+                            },
+                        });
+                    }
+                    Ok(_) => return Ok(None),
+                    Err(_) if is_last => break,
+                    Err(error) => {
+                        return Err(SessionStoreError::Corrupt {
+                            kind: "display record",
+                            message: error.to_string(),
+                        });
+                    }
+                }
+            }
+            offset = offset.saturating_add(line.len() as u64).saturating_add(1);
+        }
+        if matches!(meta.v, 4 | DISPLAY_VERSION) && meta.last_seq != last_seq {
+            return Ok(None);
+        }
         if self.write_display_index(id, &rows).is_err() {
             return Ok(None);
         }
@@ -1394,14 +1536,13 @@ impl SessionManager {
     /// 懒升级：将完整落盘的 v4 日志原地归一化升级为 v5（不丢失历史消息与图片），
     /// 并把未带锚点的旧通知挂到所属 turn 末尾。
     fn ensure_v5_display_unlocked(&self, id: &str) -> SessionResult<()> {
-        let meta_path = self.display_meta_path(id)?;
-        let Some(meta) = read_display_meta_file(&meta_path)? else {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(());
         };
         if !meta.complete || !matches!(meta.v, 2 | 3 | 4) {
             return Ok(());
         }
-        let Some((_, mut records)) = self.read_display(id)? else {
+        let Some((_, mut records)) = self.read_display_raw(id)? else {
             return Ok(());
         };
         let completed_turns = if meta.completed_turns.is_empty() && meta.v < 4 {
@@ -1434,6 +1575,7 @@ impl SessionManager {
             } else {
                 None
             },
+            None,
         )
     }
 
@@ -1451,8 +1593,7 @@ impl SessionManager {
         }
         self.with_display_lock(id, || {
             self.ensure_v5_display_unlocked(id)?;
-            let meta_path = self.display_meta_path(id)?;
-            let mut meta = match read_display_meta_file(&meta_path)? {
+            let mut meta = match self.read_display_meta(id)? {
                 Some(meta) => meta,
                 None => {
                     if turn_id != 1 {
@@ -1499,6 +1640,7 @@ impl SessionManager {
                     let mut rec = (*record).clone();
                     rec.v = DISPLAY_VERSION;
                     rec.seq = next_seq;
+                    dehydrate_record_images(self.root(), &mut rec);
                     serde_json::to_writer(&mut log_bytes, &rec).map_err(|error| {
                         SessionStoreError::Corrupt {
                             kind: "display record",
@@ -1520,9 +1662,7 @@ impl SessionManager {
                 self.append_jsonl_line_at(id, &path, "display transcript", &log_bytes)?;
             }
             self.write_display_meta_bytes(id, &meta_bytes)?;
-            if let Ok(path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.remove_display_index(id);
             Ok(true)
         })
     }
@@ -1538,8 +1678,7 @@ impl SessionManager {
             return Ok(());
         }
         self.ensure_v5_display_unlocked(id)?;
-        let meta_path = self.display_meta_path(id)?;
-        let mut meta = match read_display_meta_file(&meta_path)? {
+        let mut meta = match self.read_display_meta(id)? {
             Some(meta) => meta,
             None => {
                 if turn_id != 1 {
@@ -1622,6 +1761,7 @@ impl SessionManager {
                 let mut record = (*record).clone();
                 record.v = DISPLAY_VERSION;
                 record.seq = next_seq;
+                dehydrate_record_images(self.root(), &mut record);
                 serde_json::to_writer(&mut log_bytes, &record).map_err(|error| {
                     SessionStoreError::Corrupt {
                         kind: "display record",
@@ -1673,9 +1813,7 @@ impl SessionManager {
         // The append changed last_seq; the old index is stale. The next tail read
         // rebuilds it once from the (now complete) log.
         if !append_records.is_empty() {
-            if let Ok(path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.remove_display_index(id);
         }
         Ok(())
     }
@@ -1693,6 +1831,25 @@ impl SessionManager {
 
     /// 检查会话是否已在主元数据或原生转录中落盘过历史轮次，避免丢失 `.display.meta.json` 时误新建半截 `complete: true` 账本吃掉早期轮次。
     fn has_prior_persisted_turns(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(meta) = self.read_meta(id) {
+                if meta.turn_count > 0 || !meta.turn_stats.is_empty() {
+                    return true;
+                }
+            }
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                if store
+                    .stat_session_doc(id, "transcript")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(len, _)| len > 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         if let Ok(meta_path) = self.meta_path(id) {
             if let Ok(bytes) = std::fs::read(&meta_path) {
                 if let Ok(meta) = serde_json::from_slice::<super::SessionMeta>(&bytes) {
@@ -1724,8 +1881,7 @@ impl SessionManager {
     ) -> SessionResult<Option<DisplayRecord>> {
         self.with_display_lock(id, || {
             self.ensure_v5_display_unlocked(id)?;
-            let meta_path = self.display_meta_path(id)?;
-            let mut meta = match read_display_meta_file(&meta_path)? {
+            let mut meta = match self.read_display_meta(id)? {
                 Some(meta) => meta,
                 None => {
                     if self.has_prior_persisted_turns(id) {
@@ -1747,7 +1903,7 @@ impl SessionManager {
             }
             let next_seq = meta.last_seq.saturating_add(1);
             let next_turn_id = meta.last_turn_id.saturating_add(1);
-            let record = DisplayRecord {
+            let mut record = DisplayRecord {
                 v: DISPLAY_VERSION,
                 session_id: id.to_string(),
                 turn_id: next_turn_id,
@@ -1760,6 +1916,7 @@ impl SessionManager {
                 created_at,
                 ..DisplayRecord::default()
             };
+            dehydrate_record_images(self.root(), &mut record);
             let mut bytes = Vec::with_capacity(512);
             serde_json::to_writer(&mut bytes, &record).map_err(|error| {
                 SessionStoreError::Corrupt {
@@ -1785,15 +1942,55 @@ impl SessionManager {
             let path = self.display_path(id)?;
             self.append_jsonl_line_at(id, &path, "display transcript", &bytes)?;
             self.write_display_meta_bytes(id, &meta_bytes)?;
-            if let Ok(idx_path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(idx_path);
-            }
+            self.remove_display_index(id);
             Ok(Some(record))
         })
     }
 
     fn read_last_non_diagnostic_anchor_id(&self, id: &str) -> Option<String> {
         use std::io::{Read, Seek, SeekFrom};
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            let (len, _) = store.stat_session_doc(id, "display_log").ok()??;
+            if len == 0 {
+                return None;
+            }
+            // 与旧文件分支一致，按 64 KiB → 512 KiB → 4 MiB → 全量逐步扩大尾部窗口，
+            // 避免每回合仅为读取最后一条锚点而全量解码整个 display_log。
+            let mut window: u64 = 64 * 1024;
+            loop {
+                let start = len.saturating_sub(window);
+                let buf = store
+                    .load_session_doc_from_offset(id, "display_log", start)
+                    .ok()??;
+                let decoded = String::from_utf8_lossy(&buf);
+                let mut lines: Vec<&str> = decoded.lines().collect();
+                if start > 0 && !lines.is_empty() {
+                    lines.remove(0);
+                }
+                for line in lines.iter().rev() {
+                    let Ok(record) = serde_json::from_str::<DisplayRecord>(line) else {
+                        continue;
+                    };
+                    if record.synthetic
+                        || record.internal_origin.as_deref() == Some("turn_diagnostic")
+                        || record.internal_origin.as_deref() == Some("verify_cadence")
+                    {
+                        continue;
+                    }
+                    if record.role.eq_ignore_ascii_case("user")
+                        || record.role.eq_ignore_ascii_case("assistant")
+                    {
+                        return record.id;
+                    }
+                }
+                if start == 0 {
+                    return None;
+                }
+                window = (window.saturating_mul(8)).min(len);
+            }
+        }
         let path = self.display_path(id).ok()?;
         let mut file = std::fs::File::open(&path).ok()?;
         let len = file.metadata().ok()?.len();
@@ -1884,8 +2081,7 @@ impl SessionManager {
 
         self.with_display_lock(id, || {
             self.ensure_v5_display_unlocked(id)?;
-            let meta_path = self.display_meta_path(id)?;
-            let mut meta = match read_display_meta_file(&meta_path)? {
+            let mut meta = match self.read_display_meta(id)? {
                 Some(meta) => meta,
                 // 若 `.display.meta.json` 尚未建立且磁盘上无既有轮次（例如全新会话首张通知），
                 // 按完备初始元数据落盘；若已有历史轮次却丢失了展示元数据，必须拒绝新建半截账本以免吃掉早期历史。
@@ -1936,7 +2132,9 @@ impl SessionManager {
 
             let maybe_existing = meta.flushed_record_ids.iter().any(|k| k == &event_key);
             if maybe_existing {
-                if let Some((_read_meta, mut records)) = self.read_display(id)? {
+                crate::session::perf_trace::record_op("read_display_caller:notice_update", Some(id), 0, 0.0);
+                // Rewrite path never needs inline base64 image payloads hydrated.
+                if let Some((_read_meta, mut records)) = self.read_display_raw(id)? {
                     if let Some(pos) = records.iter().rposition(|row| {
                         row.event_id.as_deref() == Some(&event_key)
                             || row.id.as_deref() == Some(&event_key)
@@ -1966,6 +2164,7 @@ impl SessionManager {
                             updated.anchor_part_id = existing.anchor_part_id.clone();
                         }
                         records[pos] = updated;
+                        let updated_out = records[pos].clone();
                         self.rewrite_display_rows_with_slices_unlocked(
                             id,
                             &records,
@@ -1974,21 +2173,27 @@ impl SessionManager {
                             meta.backfilled,
                             &meta.flushed_slice_keys,
                             Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                            Some((pos, false)),
                         )?;
-                        let result = self
-                            .read_display(id)?
-                            .and_then(|(_, rows)| rows.get(pos).cloned())
-                            .unwrap_or(records[pos].clone());
-                        return Ok(Some(result));
+                        return Ok(Some(updated_out));
                     }
                 }
             }
 
+            let upsert_started = std::time::Instant::now();
+            let last_display_anchor = notice
+                .anchor_message_id
+                .as_deref()
+                .and_then(|_| self.read_last_non_diagnostic_anchor_id(id));
             let can_fast_append = notice.anchor_message_id.as_deref().is_none_or(|anchor| {
-                self.read_last_non_diagnostic_anchor_id(id).as_deref() == Some(anchor)
+                last_display_anchor.as_deref() == Some(anchor)
             });
             if !can_fast_append {
-                if let Some((_, mut records)) = self.read_display(id)? {
+                crate::session::perf_trace::record_op("read_display_caller:notice_insert", Some(id), 0, 0.0);
+                // Rewrite path never needs inline base64 image payloads hydrated.
+                let read_started = std::time::Instant::now();
+                if let Some((_, mut records)) = self.read_display_raw(id)? {
+                    let read_ms = read_started.elapsed().as_millis() as u64;
                     // 按 anchor_message_id 找到因果插槽，保持历史顺序与直播一致。
                     if let Some(pos) = records.iter().rposition(|row| {
                         row.event_id.as_deref() == Some(&event_key)
@@ -1997,21 +2202,52 @@ impl SessionManager {
                         return Ok(Some(records[pos].clone()));
                     }
                     let insert_at = Self::notice_insertion_index(&records, &notice);
-                    records.insert(insert_at, notice);
-                    self.rewrite_display_rows_with_slices_unlocked(
-                        id,
-                        &records,
-                        meta.last_turn_id,
-                        &meta.completed_turns,
-                        meta.backfilled,
-                        &meta.flushed_slice_keys,
-                        Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
-                    )?;
-                    let inserted = self
-                        .read_display(id)?
-                        .and_then(|(_, rows)| rows.get(insert_at).cloned())
-                        .unwrap_or_else(|| records[insert_at].clone());
-                    return Ok(Some(inserted));
+                    let total_records = records.len();
+                    if insert_at < total_records {
+                        records.insert(insert_at, notice);
+                        let inserted_out = records[insert_at].clone();
+                        let rewrite_started = std::time::Instant::now();
+                        self.rewrite_display_rows_with_slices_unlocked(
+                            id,
+                            &records,
+                            meta.last_turn_id,
+                            &meta.completed_turns,
+                            meta.backfilled,
+                            &meta.flushed_slice_keys,
+                            Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                            Some((insert_at, true)),
+                        )?;
+                        let rewrite_ms = rewrite_started.elapsed().as_millis() as u64;
+                        tracing::info!(
+                            target: "jeikcode_capabilities::session::display",
+                            session_id = id,
+                            event_id = %event_key,
+                            lifecycle = "notice_insert_rewrote",
+                            fast_append_hit = false,
+                            notice_anchor = inserted_out.anchor_message_id.as_deref().unwrap_or(""),
+                            last_display_anchor = last_display_anchor.as_deref().unwrap_or(""),
+                            insert_at,
+                            total_records,
+                            read_ms,
+                            rewrite_ms,
+                            upsert_ms = upsert_started.elapsed().as_millis() as u64,
+                            "display notice missed fast append and rewrote display log"
+                        );
+                        return Ok(Some(inserted_out));
+                    }
+                    // 未在既有记录中找到因果锚点时直接回退到末尾追加，避免整表重写数十 MB。
+                    tracing::info!(
+                        target: "jeikcode_capabilities::session::display",
+                        session_id = id,
+                        event_id = %event_key,
+                        lifecycle = "notice_insert_tail_fallback",
+                        fast_append_hit = false,
+                        notice_anchor = notice.anchor_message_id.as_deref().unwrap_or(""),
+                        last_display_anchor = last_display_anchor.as_deref().unwrap_or(""),
+                        total_records,
+                        read_ms,
+                        "display notice anchor missing; falling back to fast tail append"
+                    );
                 }
             }
 
@@ -2036,9 +2272,7 @@ impl SessionManager {
             let path = self.display_path(id)?;
             self.append_jsonl_line_at(id, &path, "display transcript", &bytes)?;
             self.write_display_meta_bytes(id, &meta_bytes)?;
-            if let Ok(idx_path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(idx_path);
-            }
+            self.remove_display_index(id);
             Ok(Some(notice))
         })
     }
@@ -2190,6 +2424,7 @@ impl SessionManager {
                 meta.backfilled,
                 &meta.flushed_slice_keys,
                 Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                None,
             )?;
             Ok(true)
         })
@@ -2230,6 +2465,7 @@ impl SessionManager {
             backfilled,
             &[],
             None,
+            None,
         )
     }
 
@@ -2243,13 +2479,49 @@ impl SessionManager {
         backfilled: bool,
         flushed_slice_keys: &[String],
         preserved_prompt_ids: Option<(&[String], &[String])>,
+        timeline_delta_op: Option<(usize, bool)>,
     ) -> SessionResult<()> {
+        if records.len() > 200 {
+            super::perf_trace::record_phase_mem("disp_rewrite_start");
+        }
+        #[cfg(feature = "codeintel")]
+        const TAIL_SPLICE_MAX_RECORDS: usize = 64;
+        #[cfg(feature = "codeintel")]
+        let tail_splice_plan: Option<(u64, Vec<DisplayIndexRow>)> = timeline_delta_op
+            .filter(|&(target_idx, _)| {
+                target_idx > 0
+                    && records.len().saturating_sub(target_idx) <= TAIL_SPLICE_MAX_RECORDS
+                    && records.get(target_idx).is_some_and(|r| r.id.is_some())
+            })
+            .and_then(|(target_idx, is_insert)| {
+                let expected_old_len = if is_insert {
+                    records.len().checked_sub(1)?
+                } else {
+                    records.len()
+                };
+                let (old_meta, old_index) = self.read_display_index(id).ok().flatten()?;
+                if !old_meta.complete
+                    || old_meta.v != DISPLAY_VERSION
+                    || old_index.len() != expected_old_len
+                    || target_idx >= old_index.len()
+                {
+                    return None;
+                }
+                for (i, row) in old_index[..target_idx].iter().enumerate() {
+                    if row.seq != (i + 1) as u64 {
+                        return None;
+                    }
+                }
+                let splice_offset = old_index[target_idx].offset;
+                if splice_offset == 0 || old_index[target_idx - 1].offset >= splice_offset {
+                    return None;
+                }
+                Some((splice_offset, old_index[..target_idx].to_vec()))
+            });
         // Drop the old index first: a crash between the log rewrite and the new
         // index must never leave a same-length stale index that still passes the
         // `last_seq` check.
-        if let Ok(path) = self.display_index_path(id) {
-            let _ = std::fs::remove_file(path);
-        }
+        self.remove_display_index(id);
         let surviving_user_ids = display_completed_prompt_ids(records);
         let (completed_prompt_ids, admitted_prompt_ids) =
             if let Some((prev_completed, prev_admitted)) = preserved_prompt_ids {
@@ -2293,13 +2565,94 @@ impl SessionManager {
         };
         self.write_display_meta(id, &incomplete)?;
         let path = self.display_path(id)?;
+        #[cfg(feature = "codeintel")]
+        let timeline_delta = timeline_delta_op
+            .filter(|&(idx, _)| records.get(idx).is_some_and(|record| record.id.is_some()));
+        #[cfg(feature = "codeintel")]
+        if let (Some((splice_offset, mut prefix_index)), Some((target_idx, is_insert))) =
+            (tail_splice_plan, timeline_delta)
+        {
+            let mut tail_bytes = Vec::with_capacity((records.len() - target_idx) * 512);
+            let timeline_cap = if is_insert {
+                records.len() - target_idx
+            } else {
+                1
+            };
+            let mut timeline_rows = Vec::with_capacity(timeline_cap);
+            let mut next_seq = target_idx as u64;
+            for (rel_idx, record) in records[target_idx..].iter().enumerate() {
+                next_seq = next_seq.saturating_add(1);
+                let mut record = record.clone();
+                record.v = DISPLAY_VERSION;
+                record.seq = next_seq;
+                dehydrate_record_images(self.root(), &mut record);
+                let offset = splice_offset.saturating_add(tail_bytes.len() as u64);
+                serde_json::to_writer(&mut tail_bytes, &record).map_err(|error| {
+                    SessionStoreError::Corrupt {
+                        kind: "display record",
+                        message: error.to_string(),
+                    }
+                })?;
+                tail_bytes.push(b'\n');
+                prefix_index.push(DisplayIndexRow {
+                    seq: record.seq,
+                    offset,
+                    role: record.role.clone(),
+                    turn_id: record.turn_id,
+                    id: record.id.clone(),
+                    synthetic: record.synthetic,
+                    has_system_event: record.system_event.is_some(),
+                    content: if record.role.eq_ignore_ascii_case("user") {
+                        record.content.clone()
+                    } else {
+                        String::new()
+                    },
+                });
+                // 插入通知时必须把后续记录一并送入 delta 索引，好让 SQLite `timeline_items.seq`
+                // 识别锚点并把已落盘的尾部用户消息顺移到通知之后，保持搜索表与 `display_log` 同序。
+                if (rel_idx == 0 || is_insert) && record.id.is_some() {
+                    timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
+                        &record,
+                    ));
+                }
+            }
+            if self.splice_display_log_tail_with_timeline_rows(
+                &path,
+                splice_offset,
+                &tail_bytes,
+                MAX_DISPLAY_BYTES,
+                timeline_rows,
+            )? {
+                if self.write_display_index(id, &prefix_index).is_err() {
+                    self.remove_display_index(id);
+                }
+                incomplete.complete = true;
+                incomplete.last_turn_id = last_turn_id;
+                incomplete.last_seq = next_seq;
+                incomplete.updated_at = u64::try_from(super::now_ms()).unwrap_or(0);
+                return self.write_display_meta(id, &incomplete);
+            }
+        }
         let mut bytes = Vec::with_capacity(records.len() * 512);
+        let mut index_rows = Vec::with_capacity(records.len());
+        #[cfg(feature = "codeintel")]
+        let timeline_replace_all = timeline_delta.is_none();
+        #[cfg(feature = "codeintel")]
+        let timeline_cap = match timeline_delta {
+            None => records.len(),
+            Some((idx, true)) => records.len().saturating_sub(idx),
+            Some((_, false)) => 1,
+        };
+        #[cfg(feature = "codeintel")]
+        let mut timeline_rows = Vec::with_capacity(timeline_cap);
         let mut next_seq = 0u64;
-        for record in records {
+        for (record_idx, record) in records.iter().enumerate() {
             next_seq = next_seq.saturating_add(1);
             let mut record = record.clone();
             record.v = DISPLAY_VERSION;
             record.seq = next_seq;
+            dehydrate_record_images(self.root(), &mut record);
+            let offset = bytes.len() as u64;
             serde_json::to_writer(&mut bytes, &record).map_err(|error| {
                 SessionStoreError::Corrupt {
                     kind: "display record",
@@ -2307,13 +2660,44 @@ impl SessionManager {
                 }
             })?;
             bytes.push(b'\n');
-        }
-        self.write_bytes_atomic(&path, &bytes, "display transcript", MAX_DISPLAY_BYTES)?;
-        let index_rows = index_rows_for_bytes(&bytes);
-        if self.write_display_index(id, &index_rows).is_err() {
-            if let Ok(path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(path);
+            index_rows.push(DisplayIndexRow {
+                seq: record.seq,
+                offset,
+                role: record.role.clone(),
+                turn_id: record.turn_id,
+                id: record.id.clone(),
+                synthetic: record.synthetic,
+                has_system_event: record.system_event.is_some(),
+                content: if record.role.eq_ignore_ascii_case("user") {
+                    record.content.clone()
+                } else {
+                    String::new()
+                },
+            });
+            #[cfg(feature = "codeintel")]
+            let include_timeline = match timeline_delta {
+                None => true,
+                Some((idx, true)) => record_idx >= idx && record.id.is_some(),
+                Some((idx, false)) => record_idx == idx,
+            };
+            #[cfg(feature = "codeintel")]
+            if include_timeline {
+                timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
+                    &record,
+                ));
             }
+        }
+        self.write_display_log_with_timeline_rows(
+            &path,
+            &bytes,
+            MAX_DISPLAY_BYTES,
+            #[cfg(feature = "codeintel")]
+            timeline_rows,
+            #[cfg(feature = "codeintel")]
+            timeline_replace_all,
+        )?;
+        if self.write_display_index(id, &index_rows).is_err() {
+            self.remove_display_index(id);
         }
         incomplete.complete = true;
         incomplete.last_turn_id = last_turn_id;
@@ -2334,8 +2718,7 @@ impl SessionManager {
 
     /// 读取并校验已完整落盘的展示元信息；未完成或版本不兼容时返回 `None`。
     pub fn read_complete_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
-        let meta_path = self.display_meta_path(id)?;
-        let Some(meta) = read_display_meta_file(&meta_path)? else {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(None);
         };
         // An old/future display projection must be rebuilt from the canonical
@@ -2355,7 +2738,11 @@ impl SessionManager {
         if !meta.complete || !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return Ok(None);
         }
-        let mut records = Vec::new();
+        let mut records = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity((bytes.len() / 1024).clamp(16, 4096))
+        };
         let mut last_seq = 0u64;
         let mut lines = bytes.split(|byte| *byte == b'\n').peekable();
         while let Some(line) = lines.next() {
@@ -2408,9 +2795,122 @@ impl SessionManager {
         Ok(Some(records))
     }
 
-    /// Read a complete display log. `None` means it is absent or incomplete; the
-    /// caller must fall back to the snapshot projection (and may backfill).
-    pub fn read_display(
+    /// Single-pass migration helper: dehydrate inline base64 images into `blobs` while parsing
+    /// `DisplayRecord`s for `timeline_items` with exact `parse_display_records_bytes` semantics,
+    /// avoiding double disk reads, double JSON parses, and blob hydrate→re-decode round-trips.
+    #[cfg(feature = "codeintel")]
+    pub(crate) fn dehydrate_and_parse_display_bytes(
+        blobs: &super::blob_store::GlobalBlobStore,
+        sid: &str,
+        meta: Option<&DisplayMeta>,
+        bytes: &[u8],
+    ) -> (Vec<u8>, bool, Option<Vec<DisplayRecord>>) {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut changed = false;
+        let mut valid_timeline =
+            meta.is_some_and(|m| m.complete && matches!(m.v, 2 | 3 | 4 | DISPLAY_VERSION));
+        let mut records = if valid_timeline {
+            Vec::new()
+        } else {
+            Vec::new()
+        };
+        let mut last_seq = 0u64;
+        let mut lines = bytes.split(|byte| *byte == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let is_last = lines.peek().is_none();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<DisplayRecord>(line) {
+                Ok(mut record) => {
+                    let has_inline = record.images.iter().any(|img| {
+                        !img.data.is_empty()
+                            && !img
+                                .data
+                                .starts_with(super::blob_store::IMAGE_BLOB_REF_PREFIX)
+                    });
+                    if has_inline {
+                        let before: Vec<String> =
+                            record.images.iter().map(|i| i.data.clone()).collect();
+                        blobs.dehydrate_display_images(&mut record.images);
+                        blobs.record_image_refs_from_display("session", sid, &record.images);
+                        let rec_changed = record
+                            .images
+                            .iter()
+                            .zip(before.iter())
+                            .any(|(img, prev)| img.data != *prev);
+                        if rec_changed {
+                            changed = true;
+                            if let Ok(encoded) = serde_json::to_vec(&record) {
+                                out.extend_from_slice(&encoded);
+                                out.push(b'\n');
+                            } else {
+                                out.extend_from_slice(line);
+                                out.push(b'\n');
+                            }
+                        } else {
+                            out.extend_from_slice(line);
+                            out.push(b'\n');
+                        }
+                    } else {
+                        if !record.images.is_empty() {
+                            blobs.record_image_refs_from_display("session", sid, &record.images);
+                        }
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    }
+                    if valid_timeline {
+                        if records.len() >= MAX_DISPLAY_LINES
+                            || !matches!(record.v, 2 | 3 | 4 | DISPLAY_VERSION)
+                        {
+                            valid_timeline = false;
+                            records.clear();
+                        } else {
+                            if matches!(record.v, 4 | DISPLAY_VERSION) {
+                                if record.seq == 0 || record.seq <= last_seq {
+                                    valid_timeline = false;
+                                    records.clear();
+                                    continue;
+                                }
+                                last_seq = record.seq;
+                            }
+                            if record.v == 4 {
+                                normalize_v4_record(&mut record);
+                            }
+                            records.push(record);
+                        }
+                    }
+                }
+                Err(_) => {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                    if valid_timeline {
+                        if is_last {
+                            break;
+                        }
+                        valid_timeline = false;
+                        records.clear();
+                    }
+                }
+            }
+        }
+        if valid_timeline {
+            if let Some(m) = meta {
+                if matches!(m.v, 4 | DISPLAY_VERSION) && m.last_seq != last_seq {
+                    return (out, changed, None);
+                }
+                if m.v == 4 {
+                    records = normalize_v4_unanchored_notices(records);
+                }
+                return (out, changed, Some(records));
+            }
+        }
+        (out, changed, None)
+    }
+
+    /// Read a complete display log without hydrating `blob:<sha256>` images into base64.
+    /// Internal rewrite/upsert callers use this to avoid multi-megabyte base64 churn.
+    pub fn read_display_raw(
         &self,
         id: &str,
     ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayRecord>)>> {
@@ -2424,14 +2924,102 @@ impl SessionManager {
                 Err(SessionStoreError::NotFound { .. }) => return Ok(None),
                 Err(error) => return Err(error),
             };
+        let trace_phase = bytes.len() > 2 * 1024 * 1024;
+        if trace_phase {
+            super::perf_trace::record_phase_mem("disp_read_bytes");
+        }
         let Some(records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
             return Ok(None);
         };
+        if trace_phase {
+            super::perf_trace::record_phase_mem("disp_parse_records");
+        }
+        Ok(Some((meta, records)))
+    }
+
+    /// Read a complete display log. `None` means it is absent or incomplete; the
+    /// caller must fall back to the snapshot projection (and may backfill).
+    pub fn read_display(
+        &self,
+        id: &str,
+    ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayRecord>)>> {
+        let Some((meta, mut records)) = self.read_display_raw(id)? else {
+            return Ok(None);
+        };
+        let trace_phase = records.len() > 200;
+        for record in &mut records {
+            hydrate_record_images(self.root(), record);
+        }
+        if trace_phase {
+            super::perf_trace::record_phase_mem("disp_hydrate_images");
+        }
         Ok(Some((meta, records)))
     }
 
     /// Drop the display log + meta so the next read rebuilds from the snapshot.
     /// Compaction must NEVER call this; explicit mutations/deletes do.
+    /// Rewrite a single session's `.display.jsonl` in place to replace legacy inline base64
+    /// images with `blob:<sha256>` refs and rebuild `.display.idx.jsonl` byte offsets atomically.
+    ///
+    /// Callers must hold the session lease (or guarantee the session is idle).
+    #[cfg(feature = "codeintel")]
+    pub fn dehydrate_display_images_on_disk(&self, id: &str) -> SessionResult<bool> {
+        super::manager::validate_session_id(id)?;
+        let path = self.display_path(id)?;
+        let Ok(raw) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        if raw.len() > MAX_DISPLAY_READ_BYTES || !raw.windows(9).any(|w| w == b"\"images\":") {
+            return Ok(false);
+        }
+        self.with_display_lock(id, || {
+            let Ok(bytes) = self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
+            else {
+                return Ok(false);
+            };
+            let mut records = if bytes.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity((bytes.len() / 1024).clamp(16, 4096))
+            };
+            let mut changed = false;
+            for line in bytes.split(|byte| *byte == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(mut record) = serde_json::from_slice::<DisplayRecord>(line) else {
+                    // Leave logs with torn/corrupt lines untouched so normal recovery handles them.
+                    return Ok(false);
+                };
+                let needs_dehydrate = record.images.iter().any(|img| {
+                    !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:")
+                });
+                if needs_dehydrate {
+                    dehydrate_record_images(self.root(), &mut record);
+                    changed = true;
+                }
+                records.push(record);
+            }
+            if !changed {
+                return Ok(false);
+            }
+            let mut out = Vec::with_capacity(bytes.len().min(1024 * 1024));
+            for record in &records {
+                serde_json::to_writer(&mut out, record).map_err(|error| {
+                    SessionStoreError::Corrupt {
+                        kind: "display record",
+                        message: error.to_string(),
+                    }
+                })?;
+                out.push(b'\n');
+            }
+            self.write_bytes_atomic(&path, &out, "display log", MAX_DISPLAY_BYTES)?;
+            let idx_rows = index_rows_for_bytes(&out);
+            self.write_display_index(id, &idx_rows)?;
+            Ok(true)
+        })
+    }
+
     pub fn invalidate_display(&self, id: &str) -> SessionResult<()> {
         self.with_display_lock(id, || self.invalidate_display_unlocked(id))
     }
@@ -2856,6 +3444,33 @@ impl SessionManager {
     }
 
     fn invalidate_display_unlocked(&self, id: &str) -> SessionResult<()> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(self.root())
+        {
+            let store =
+                super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(|e| {
+                    super::manager::SessionStoreError::Io {
+                        path: data_dir.clone(),
+                        source: e,
+                    }
+                })?;
+            for kind in ["display_meta", "display_log", "display_index"] {
+                store.delete_session_doc(id, kind).map_err(|e| {
+                    super::manager::SessionStoreError::Io {
+                        path: data_dir.clone(),
+                        source: e,
+                    }
+                })?;
+            }
+            store.delete_timeline_items_for_session(id).map_err(|e| {
+                super::manager::SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source: e,
+                }
+            })?;
+            return Ok(());
+        }
         for path in [
             self.display_meta_path(id)?,
             self.display_path(id)?,
@@ -3590,7 +4205,7 @@ mod tests {
             turn_id: Some(1),
             persist: true,
         };
-        hook.post_compaction(&compact_report, &compact_notice, Some(&ctx))
+        hook.post_compaction(&compact_report, &compact_notice, None, Some(&ctx))
             .await;
 
         let mut a2 = Message::assistant("最终回复", Vec::new());

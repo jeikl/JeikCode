@@ -267,7 +267,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": ["one_shot", "service", "handoff", "pty"],
                     "default": "one_shot",
-                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': suitable for long-lived processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input, suitable for interactive programs, interactive scripts, and prompting users for keys/secrets; can be automated by you via CLI or receive input directly from the user."
+                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': suitable for long-lived processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input. When either interactive or non-interactive execution works, prefer direct non-interactive CLI commands (e.g. one-shot SSH commands or scripts); use 'pty' ONLY when non-interactive execution is not viable (e.g. interactive programs, interactive scripts, or prompting users for keys/secrets). Can be automated by you via CLI or receive input directly from the user."
                 },
                 "summary": {
                     "type": "string",
@@ -468,10 +468,11 @@ impl Tool for BashTool {
             }
         }
 
-        let mut cmd = match build_command(&effective_command, a.shell) {
-            Ok(c) => c,
-            Err(reason) => return annotate(err(reason)),
-        };
+        let (mut cmd, temp_script_guard) =
+            match build_command_with_temp(&effective_command, a.shell, run_mode != RunMode::Pty) {
+                Ok(pair) => pair,
+                Err(reason) => return annotate(err(reason)),
+            };
         if run_mode == RunMode::Pty {
             #[cfg(unix)]
             crate::process_utils::apply_utf8_locale_env(&mut cmd);
@@ -919,6 +920,7 @@ impl Tool for BashTool {
                 child,
                 #[cfg(windows)]
                 job_guard,
+                temp_script_guard,
                 child_pid,
                 stdout,
                 stderr,
@@ -1368,6 +1370,7 @@ impl Tool for BashTool {
                     child,
                     #[cfg(windows)]
                     job_guard,
+                    temp_script_guard,
                     child_pid,
                     stdout,
                     stderr,
@@ -1565,6 +1568,7 @@ struct BackgroundMonitorArgs {
     child: PgroupChild,
     #[cfg(windows)]
     job_guard: Option<Arc<crate::process_utils::JobHandle>>,
+    temp_script_guard: Option<TempScriptGuard>,
     child_pid: Option<u32>,
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
@@ -1580,6 +1584,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
     tokio::spawn(async move {
         #[cfg(windows)]
         let _keep_job = args.job_guard;
+        let _keep_temp_script = args.temp_script_guard;
         let mut bg_child = args.child;
         let mut bg_stdout = args.stdout;
         let mut bg_stderr = args.stderr;
@@ -1776,18 +1781,19 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
         if agent_stop {
             // Agent 主动停止：`task_ctl` 已同步拿到终态，静默收口协调器，不投递中断、不弹卡。
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &bg_live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &bg_live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    false,
+                    None,
+                    0,
+                );
             }
             if claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -1797,18 +1803,19 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
             bg_live.publish_terminal(reason, duration_secs);
         } else {
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &bg_live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &bg_live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    false,
+                    None,
+                    0,
+                );
             }
             if !live_wakeup && claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -1831,6 +1838,13 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                         None,
                     ) {
                         coord.push_interrupt_blocking_gate(event).await;
+                        #[cfg(feature = "session")]
+                        if let Some((ref ledger_path, _)) = ledger_binding {
+                            let _ = crate::session::remove_pending_closure_at(
+                                ledger_path,
+                                &bg_live.task_id,
+                            );
+                        }
                     }
                 }
             }
@@ -2038,6 +2052,11 @@ async fn launch_pty_background(
     result
 }
 
+fn pty_update_cooldown_ms(burst_step: usize) -> u64 {
+    const PTY_UPDATE_COOLDOWN_LADDER_MS: [u64; 5] = [0, 1500, 5000, 15000, 30000];
+    PTY_UPDATE_COOLDOWN_LADDER_MS[burst_step.min(PTY_UPDATE_COOLDOWN_LADDER_MS.len() - 1)]
+}
+
 fn spawn_pty_monitor(
     session: Arc<crate::tools::bash_pty::PtySession>,
     live: Arc<LiveBash>,
@@ -2049,8 +2068,12 @@ fn spawn_pty_monitor(
         let mut seen_input_seq = session.input_seq();
         let mut pending_update_since: Option<Instant> = None;
         let mut update_output_changed_at = Instant::now();
+        let mut output_burst_step: usize = 0;
+        let mut next_allowed_update_at: Option<Instant> = None;
+        let mut closed_without_exit_since: Option<Instant> = None;
         const PTY_UPDATE_QUIET_MS: u64 = 350;
         const PTY_UPDATE_MAX_WAIT_MS: u64 = 1600;
+        const PTY_EOF_EXIT_GRACE_MS: u64 = 2000;
         loop {
             if live.kill.is_cancelled() {
                 session.kill();
@@ -2071,6 +2094,8 @@ fn spawn_pty_monitor(
             if !session.pulse_baseline_ready() {
                 seen_input_seq = session.input_seq();
                 pending_update_since = None;
+                output_burst_step = 0;
+                next_allowed_update_at = None;
             } else {
                 let is_handoff = live
                     .background_kind()
@@ -2079,24 +2104,24 @@ fn spawn_pty_monitor(
                 let new_events = session.input_events_since(seen_input_seq);
                 let current_seq = session.input_seq();
                 let mut arm_update = false;
-                let mut had_real_activity = output_changed;
                 if current_seq > seen_input_seq {
-                    if !new_events.is_empty() {
-                        had_real_activity = true;
-                    }
                     // 用户接管期默认连续输入，不在单次输入后自动交还或打扰 Agent；
-                    // 仅在用户主动交还（`Ctrl+Enter` / 按钮 / `F2`）或进程退出时统一上报。
-                    if !user_owned {
-                        arm_update = !new_events.is_empty();
+                    // Agent 新输入仅重置输出节流冷却以保持交互响应，不单独触发空更新卡，
+                    // 也不在无新输出时重置 ProgressPulse 退避。
+                    if !user_owned && !new_events.is_empty() {
+                        output_burst_step = 0;
+                        next_allowed_update_at = None;
                     }
                     seen_input_seq = current_seq;
                 }
                 if user_owned {
                     pending_update_since = None;
+                    output_burst_step = 0;
+                    next_allowed_update_at = None;
                 } else if output_changed {
                     arm_update = true;
                 }
-                if had_real_activity {
+                if output_changed {
                     if let Some(coord) = runtime.coordinator() {
                         coord.note_pty_activity(&live.task_id);
                     }
@@ -2109,41 +2134,62 @@ fn spawn_pty_monitor(
                     if output_changed {
                         update_output_changed_at = Instant::now();
                     }
+                    let now = Instant::now();
+                    let cooldown_ready = next_allowed_update_at.map_or(true, |t| now >= t);
                     let quiet = update_output_changed_at.elapsed()
                         >= Duration::from_millis(PTY_UPDATE_QUIET_MS);
                     let max_wait =
                         pending_since.elapsed() >= Duration::from_millis(PTY_UPDATE_MAX_WAIT_MS);
-                    if quiet || max_wait {
-                        let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
-                        let elapsed = live.started_at.elapsed().as_secs();
-                        let log_path = live.log_path();
-                        if let Some((progress_summary, summary_text, _)) = runtime
-                            .sample_pty_progress_summary(
+                    if cooldown_ready && (quiet || max_wait) {
+                        let still_running = matches!(
+                            session.exit_state(),
+                            crate::tools::bash_pty::PtyExitState::Running
+                        ) && !session.is_closed();
+                        if still_running
+                            && runtime.has_unreported_pty_output(
                                 &live.task_id,
-                                task_kind,
-                                elapsed,
-                                live.pid,
-                                log_path.as_deref(),
-                                None,
+                                session.output_end_offset(),
                             )
                         {
-                            if let Some(coord) = runtime.coordinator() {
-                                let event = jeikcode_kernel::task_coordinator::InterruptEvent {
-                                    task_id: live.task_id.clone(),
-                                    kind: task_kind,
-                                    pty: true,
-                                    input_owner: Some("agent".to_string()),
-                                    event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
-                                    command: live.command.clone(),
-                                    exit_code: None,
-                                    duration_secs: elapsed,
-                                    log_path,
-                                    summary_text,
-                                    error_snippet: None,
-                                    progress_summary: Some(progress_summary),
-                                    is_terminal: false,
+                            let task_kind =
+                                live.background_kind().unwrap_or(TaskKind::DetachedService);
+                            let elapsed = live.started_at.elapsed().as_secs();
+                            let log_path = live.log_path();
+                            if let Some((progress_summary, summary_text, _)) = runtime
+                                .sample_pty_progress_summary(
+                                    &live.task_id,
+                                    task_kind,
+                                    elapsed,
+                                    live.pid,
+                                    log_path.as_deref(),
+                                    None,
+                                )
+                            {
+                                if let Some(coord) = runtime.coordinator() {
+                                    let event = jeikcode_kernel::task_coordinator::InterruptEvent {
+                                        task_id: live.task_id.clone(),
+                                        kind: task_kind,
+                                        pty: true,
+                                        input_owner: Some("agent".to_string()),
+                                        event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
+                                        command: live.command.clone(),
+                                        exit_code: None,
+                                        duration_secs: elapsed,
+                                        log_path,
+                                        summary_text,
+                                        error_snippet: None,
+                                        progress_summary: Some(progress_summary),
+                                        is_terminal: false,
+                                    };
+                                    coord.push_task_update(vec![event]).await;
+                                }
+                                let cooldown_ms = pty_update_cooldown_ms(output_burst_step);
+                                output_burst_step = output_burst_step.saturating_add(1).min(4);
+                                next_allowed_update_at = if cooldown_ms > 0 {
+                                    Some(Instant::now() + Duration::from_millis(cooldown_ms))
+                                } else {
+                                    None
                                 };
-                                coord.push_task_update(vec![event]).await;
                             }
                         }
                         pending_update_since = None;
@@ -2155,6 +2201,15 @@ fn spawn_pty_monitor(
                 crate::tools::bash_pty::PtyExitState::Exited { .. }
             ) {
                 break;
+            }
+            // reader 已 EOF 但 child.wait() 仍未返回时给予短暂宽限获取真实 exit_code，超时后收尾避免永久 running。
+            if session.is_closed() {
+                let since = closed_without_exit_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(PTY_EOF_EXIT_GRACE_MS) {
+                    break;
+                }
+            } else {
+                closed_without_exit_since = None;
             }
             // 有新 PTY 输出时毫秒级唤醒并刷盘推送；保留 80ms 超时以驱动安静期定时状态。
             session.wait_for_update(cursor, 80).await;
@@ -2213,20 +2268,29 @@ fn spawn_pty_monitor(
             .as_ref()
             .is_some_and(|c| c.can_deliver_live_interrupt());
         let agent_stop = matches!(reason, TaskExitReason::AgentStop);
+        let (agent_input, user_input) = session.input_totals();
+        let pty_input_owner = if task_kind == TaskKind::UserHandoff || session.user_input_takeover()
+        {
+            Some("user".to_string())
+        } else {
+            Some("agent".to_string())
+        };
+        let pty_input_bytes = agent_input.saturating_add(user_input);
         if agent_stop {
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    true,
+                    pty_input_owner.clone(),
+                    pty_input_bytes,
+                );
             }
             if claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -2236,18 +2300,19 @@ fn spawn_pty_monitor(
             live.publish_terminal(reason, duration_secs);
         } else {
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    true,
+                    pty_input_owner.clone(),
+                    pty_input_bytes,
+                );
             }
             if !live_wakeup && claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -2257,7 +2322,6 @@ fn spawn_pty_monitor(
             live.publish_terminal(reason.clone(), duration_secs);
             if claimed_coord && live_wakeup {
                 if let Some(ref coord) = coord_opt {
-                    let (agent_input, user_input) = session.input_totals();
                     let final_state = match exit_code {
                         Some(code) => format!("exited (code {code})"),
                         None => "exited (code unknown)".to_string(),
@@ -2266,12 +2330,6 @@ fn spawn_pty_monitor(
                         "PTY Final State: {final_state} | Input totals: you {agent_input} / user {user_input} bytes | Output total: {} bytes",
                         session.output_end_offset()
                     );
-                    let pty_input_owner =
-                        if task_kind == TaskKind::UserHandoff || session.user_input_takeover() {
-                            Some("user".to_string())
-                        } else {
-                            Some("agent".to_string())
-                        };
                     if let Some(event) = build_terminal_interrupt_event(
                         &live.task_id,
                         task_kind,
@@ -2285,6 +2343,13 @@ fn spawn_pty_monitor(
                         Some(&pty_detail),
                     ) {
                         coord.push_interrupt_blocking_gate(event).await;
+                        #[cfg(feature = "session")]
+                        if let Some((ref ledger_path, _)) = ledger_binding {
+                            let _ = crate::session::remove_pending_closure_at(
+                                ledger_path,
+                                &live.task_id,
+                            );
+                        }
                     }
                 }
             }
@@ -2298,6 +2363,7 @@ fn spawn_pty_monitor(
 }
 
 #[cfg(feature = "session")]
+#[allow(clippy::too_many_arguments)]
 fn record_closed_task_for_exit(
     ledger_path: &std::path::Path,
     live: &LiveBash,
@@ -2306,6 +2372,9 @@ fn record_closed_task_for_exit(
     duration_secs: u64,
     log_path: Option<&str>,
     tail_lines: &[String],
+    pty: bool,
+    input_owner: Option<String>,
+    input_bytes: u64,
 ) {
     let exit_code = match reason {
         TaskExitReason::NormalExit { code } | TaskExitReason::CommandErrorExit { code } => {
@@ -2331,6 +2400,9 @@ fn record_closed_task_for_exit(
             log_path: log_path.unwrap_or_default().to_string(),
             incremental_tail: tail_lines.join("\n"),
             closed_at_ms,
+            pty,
+            input_owner,
+            input_bytes,
         },
     );
 }
@@ -3463,6 +3535,35 @@ fn is_bash_executable(shell: &str) -> bool {
         })
 }
 
+/// MSYS2 / Git Bash on Windows silently truncates `bash -c "<script>"` around
+/// 8 KiB, breaking large heredocs without returning a spawn error. Route scripts
+/// above 4 KiB (64 KiB on Unix to avoid `E2BIG`) through a temporary `.sh` file.
+#[cfg(windows)]
+const POSIX_INLINE_SCRIPT_MAX_BYTES: usize = 4_096;
+#[cfg(not(windows))]
+const POSIX_INLINE_SCRIPT_MAX_BYTES: usize = 64 * 1024;
+
+struct TempScriptGuard(std::path::PathBuf);
+
+impl TempScriptGuard {
+    fn create(command: &str) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("jeikcode-cmd-{}.sh", uuid::Uuid::new_v4()));
+        std::fs::write(&path, command.as_bytes())
+            .map_err(|e| format!("bash: failed to write temp script {}: {e}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn shell_arg(&self) -> String {
+        self.0.to_string_lossy().replace('\\', "/")
+    }
+}
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Configure a POSIX shell invocation. Bash enables `pipefail` so pipeline
 /// failures propagate upstream exit codes (e.g. `cargo test | tail` → 101)
 /// instead of being masked by the last command's 0. `sh`/mksh fall back.
@@ -3472,6 +3573,26 @@ fn configure_posix_shell_command(cmd: &mut tokio::process::Command, shell: &str,
     } else {
         cmd.arg("-c").arg(command);
     }
+}
+
+fn configure_posix_shell_command_with_temp(
+    cmd: &mut tokio::process::Command,
+    shell: &str,
+    command: &str,
+    allow_temp_script: bool,
+) -> Result<Option<TempScriptGuard>, String> {
+    if allow_temp_script && command.len() > POSIX_INLINE_SCRIPT_MAX_BYTES {
+        let guard = TempScriptGuard::create(command)?;
+        let script_arg = guard.shell_arg();
+        if is_bash_executable(shell) {
+            cmd.arg("-o").arg("pipefail").arg(script_arg);
+        } else {
+            cmd.arg(script_arg);
+        }
+        return Ok(Some(guard));
+    }
+    configure_posix_shell_command(cmd, shell, command);
+    Ok(None)
 }
 
 fn detect_unix_shell() -> &'static str {
@@ -3494,9 +3615,18 @@ fn detect_unix_shell() -> &'static str {
 
 #[cfg(unix)]
 fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process::Command, String> {
+    build_command_with_temp(command, shell_mode, false).map(|(cmd, _)| cmd)
+}
+
+#[cfg(unix)]
+fn build_command_with_temp(
+    command: &str,
+    shell_mode: ShellMode,
+    allow_temp_script: bool,
+) -> Result<(tokio::process::Command, Option<TempScriptGuard>), String> {
     let command = command.replace("\r\n", "\n").replace('\r', "\n");
     if shell_mode == ShellMode::Powershell {
-        return Ok(build_powershell_command(&command));
+        return Ok((build_powershell_command(&command), None));
     }
     if shell_mode == ShellMode::Cmd {
         return Err("shell=cmd is available only on Windows".to_string());
@@ -3515,9 +3645,10 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
     for (k, v) in inline_envs {
         cmd.env(k, v);
     }
-    configure_posix_shell_command(&mut cmd, shell, &command);
+    let temp_guard =
+        configure_posix_shell_command_with_temp(&mut cmd, shell, &command, allow_temp_script)?;
     apply_shell_env(&mut cmd);
-    Ok(cmd)
+    Ok((cmd, temp_guard))
 }
 
 // ─── Windows shell compatibility (#882, #883) ────────────────────────────────────
@@ -4412,12 +4543,21 @@ fn build_cmd_command_uses_disable_autorun_and_skips_bash_env() {
 
 #[cfg(windows)]
 fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process::Command, String> {
+    build_command_with_temp(command, shell_mode, false).map(|(cmd, _)| cmd)
+}
+
+#[cfg(windows)]
+fn build_command_with_temp(
+    command: &str,
+    shell_mode: ShellMode,
+    allow_temp_script: bool,
+) -> Result<(tokio::process::Command, Option<TempScriptGuard>), String> {
     let command = command.replace("\r\n", "\n").replace('\r', "\n");
     if shell_mode == ShellMode::Powershell {
-        return Ok(build_powershell_command(&command));
+        return Ok((build_powershell_command(&command), None));
     }
     if shell_mode == ShellMode::Cmd {
-        return Ok(build_cmd_command(&command));
+        return Ok((build_cmd_command(&command), None));
     }
     if let Some(bash) = detect_windows_bash() {
         // Bash available (Git Bash / WSL / MSYS2) — route through it, unifying with
@@ -4466,8 +4606,13 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         let layered_path = build_layered_windows_path(&raw_path, Some(&bash));
         cmd.env("PATH", layered_path);
 
-        configure_posix_shell_command(&mut cmd, &bash.to_string_lossy(), command.as_str());
-        return Ok(cmd);
+        let temp_guard = configure_posix_shell_command_with_temp(
+            &mut cmd,
+            &bash.to_string_lossy(),
+            command.as_str(),
+            allow_temp_script,
+        )?;
+        return Ok((cmd, temp_guard));
     }
     // No bash — cmd.exe fallback. Guard against constructs cmd.exe will silently corrupt
     // so the model gets a rewrite directive instead of a wasted turn (#883).
@@ -4480,7 +4625,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
             reason
         ));
     }
-    Ok(build_cmd_command(&command))
+    Ok((build_cmd_command(&command), None))
 }
 
 /// Decode subprocess output to text. UTF-8 is the fast path; if that fails we first
@@ -7762,6 +7907,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn long_posix_command_uses_temp_script_without_truncation() {
+        #[cfg(windows)]
+        let has_bash = detect_windows_bash().is_some();
+        #[cfg(not(windows))]
+        let has_bash = is_bash_executable(detect_unix_shell());
+        if !has_bash {
+            return;
+        }
+        let payload = "x".repeat(POSIX_INLINE_SCRIPT_MAX_BYTES + 19_000);
+        let script = format!("cat <<'EOF'\n{payload}\nEOF\n");
+        let (mut cmd, guard) =
+            build_command_with_temp(&script, ShellMode::Default, true).expect("build long bash");
+        let guard = guard.expect("long script must use temp file instead of -c");
+        let script_path = guard.0.clone();
+        assert!(script_path.is_file(), "temp script must exist before spawn");
+        let output = cmd.output().await.expect("run long script");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim().len(),
+            payload.len()
+        );
+        drop(guard);
+        assert!(!script_path.exists(), "temp script must be removed on drop");
+    }
+
     #[test]
     fn normal_exit_interrupt_includes_recent_output_tail() {
         let ev = build_terminal_interrupt_event(
@@ -8040,9 +8215,11 @@ mod tests {
         assert!(pty_pulse.1.contains("Input Since Last Check: no new input"));
         assert!(pty_pulse.1.contains("Output Since Last Check"));
         assert!(!pty_pulse.1.contains("Command:"));
-        let combined = crate::tools::bash_pty::lookup(&task_id)
-            .map(|session| session.output_since(None, 65_536).data)
-            .unwrap_or_default();
+        let mut pty_cursor = 0u64;
+        let combined = poll_pty_session_output(&task_id, &mut pty_cursor, 80, |s| {
+            s.contains("pty-integration-ok")
+        })
+        .await;
         assert!(
             combined.contains("pty-integration-ok") || res.content.contains("pty-integration-ok"),
             "pty output not observable: initial={:?} session={:?}",
@@ -8051,6 +8228,30 @@ mod tests {
         );
         let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
         crate::tools::bash_pty::remove(&task_id);
+    }
+
+    #[test]
+    fn pty_schema_prefers_noninteractive_and_cooldown_backs_off() {
+        use crate::tools::bash_runtime::BashRuntimeState;
+        let tool = BashTool::with_runtime_state(Arc::new(BashRuntimeState::new()));
+        let schema = tool.parameters_schema();
+        let desc = schema["properties"]["run_mode"]["description"]
+            .as_str()
+            .expect("run_mode description");
+        assert!(
+            desc.contains("prefer direct non-interactive CLI commands"),
+            "missing non-interactive guidance: {desc}"
+        );
+        assert!(
+            desc.contains("ONLY when non-interactive execution is not viable"),
+            "missing PTY restriction: {desc}"
+        );
+        assert_eq!(pty_update_cooldown_ms(0), 0);
+        assert_eq!(pty_update_cooldown_ms(1), 1500);
+        assert_eq!(pty_update_cooldown_ms(2), 5000);
+        assert_eq!(pty_update_cooldown_ms(3), 15000);
+        assert_eq!(pty_update_cooldown_ms(4), 30000);
+        assert_eq!(pty_update_cooldown_ms(99), 30000);
     }
 
     #[cfg(target_os = "windows")]
@@ -8238,7 +8439,7 @@ mod tests {
         let ctl = TaskCtlTool::with_runtime_state(Arc::clone(&runtime));
         let mut cursor = 0u64;
         let seen =
-            poll_pty_session_output(&task_id, &mut cursor, 20, |s| s.contains("Name:")).await;
+            poll_pty_session_output(&task_id, &mut cursor, 80, |s| s.contains("Name:")).await;
         assert!(seen.contains("PTY simulation ready"), "seen={seen:?}");
         assert!(seen.contains("tty=yes"), "PTY must be a real TTY: {seen:?}");
         assert!(seen.contains("Name:"), "seen={seen:?}");

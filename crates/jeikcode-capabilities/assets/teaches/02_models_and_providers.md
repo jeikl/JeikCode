@@ -1,105 +1,106 @@
-# 02 - 模型与提供商配置指南 (Models & Providers)
+# 02 - 模型与提供商配置指南
 
-配置文件路径：`~/.jeikcode/config.toml`（或 `$JEIKCODE_HOME/config.toml`）。
+配置文件：`~/.jeikcode/config.toml` 或 `$JEIKCODE_HOME/config.toml`。修改后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效。
 
----
+## 提供商、协议、账号与端点
 
-## 1. 全局语言与增量编辑
+- **提供商（Provider）**：厂商身份。当前仅内置 `custom`；其他提供商由发行版或宿主显式注册。
+- **协议（Protocol）**：`chat-completions`、`responses`、`anthropic`、`gemini`，与提供商身份解耦。
+- **账号（Account）**：保存 API Key、TLS 与兼容参数，可被多个端点共享。
+- **端点（Endpoint）**：`account + protocol + base_url`。同一账号/Key 可同时用于多个协议或地址。
+- **模型（Model）**：引用账号，可选具体端点；未选端点时跟随账号默认端点。
 
-UI 语言在 CLI/TUI、daemon 与 WebUI 之间统一支持 11 种 locale（详见下方 `language` 可选值）。未配置语言时自动检测操作系统/终端语言并匹配（未识别回退 `en`）；显式选择与常见别名（如 `vi`、`zh`/`zh-CN`、`zh-TW`）在持久化时自动规范化。修改配置时请增量更新，保留用户现有的其他模型和 API Key。
+TUI、WebUI 与 VS Code 使用同一份后端目录和 Setup 服务，不各自维护厂商列表。切换协议或地址会直接保存，不自动探活；是否可用由用户通过模型探测或实际发消息验证。
 
----
-
-## 2. 解耦配置架构（账号与模型分离）
-
-通过 `provider_accounts` 定义凭据与 Base URL，在 `models` 中复用并声明具体模型参数：
+## 配置示例
 
 ```toml
-# =============================================================================
-# 全局默认项
-# =============================================================================
-default_model = "deepseek/v4-pro"
-language = "en"                             # 全局语言："en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar"（未配置自动检测，回退 en）
+default_model = "gateway/responses-model"
+language = "en"
 
-# =============================================================================
-# 1. 账号连接 [provider_accounts.<account_id>]
-# =============================================================================
-[provider_accounts.deepseek]
-provider = "deepseek"                       # 提供商标识
+[provider_accounts.gateway]
+provider = "custom"
+protocol = "chat-completions"
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 
-[provider_accounts.custom-proxy]
-provider = "chat-completions"               # 标准 OpenAI Chat Completions 协议（亦兼容 chat / openai-compatible 等历史写法）
-api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
-base_url = "https://api.your-proxy.com/v1"
+[provider_endpoints.gateway-chat]
+account = "gateway"
+protocol = "chat-completions"
+base_url = "https://gateway.example/v1"
 
-# =============================================================================
-# 2. 模型档案 [models."<account_id>/<model_alias>"]
-# =============================================================================
-[models."deepseek/v4-pro"]
-account = "deepseek"                        # 关联 provider_accounts
-model = "deepseek-v4-pro"                   # 实际模型 ID（旗舰）
-context_window = 1000000                    # 上下文窗口 Token 数（DeepSeek V4 支持 1M）
-max_tokens = 384000                         # 最大输出 Token
-reasoning_model = true                      # 声明为推理/深度思考模型
-reasoning_history = "include"               # 思考历史是否在多轮中回传："exclude" | "include"
-reasoning_effort = "max"                    # 思考强度："low" | "high" | "max"
-reasoning_levels = ["low", "high", "max"]   # 循环切换档位列表
+[provider_endpoints.gateway-responses]
+account = "gateway"
+protocol = "responses"
+base_url = "https://gateway.example/v1"
 
-[models."deepseek/flash"]
-account = "deepseek"
-model = "deepseek-flash"                    # 实际模型 ID（高性价比快速档）
-context_window = 1000000
-max_tokens = 384000
+[models."gateway/chat-model"]
+account = "gateway"
+endpoint = "gateway-chat"
+model = "chat-model"
+context_window = 128000
+max_tokens = 65536
+
+[models."gateway/responses-model"]
+account = "gateway"
+endpoint = "gateway-responses"
+model = "responses-model"
+# 不写 context_window 时使用模型能力推荐，再回退协议默认值。
 reasoning_model = true
 reasoning_history = "include"
 reasoning_effort = "high"
-reasoning_levels = ["low", "high", "max"]
-
-[models."custom/gpt4o"]
-account = "custom-proxy"
-model = "gpt-4o"
-context_window = 128000
-image_input = true                          # 开启图片直接输入（多模态视觉）
+image_input = true
+extra_headers = { "X-Title" = "JeikCode" }
+extra_body = { provider = { order = ["openai"] } }
 ```
 
----
+## 参数作用
 
-## 3. 核心参数与行为差异说明
+| 参数 | 作用 |
+| :--- | :--- |
+| `default_model` | 当前默认模型的选择 ID |
+| `provider_accounts.*.provider` | 提供商身份；新配置通常为 `custom` |
+| `provider_accounts.*.protocol` | 账号默认协议，可被端点覆盖 |
+| `provider_accounts.*.default_endpoint` | 账号默认端点 ID |
+| `provider_accounts.*.api_key` | 账号 API Key，可被多个端点共享 |
+| `provider_endpoints.*.account` | 端点所属账号 |
+| `provider_endpoints.*.protocol` | 端点协议 |
+| `provider_endpoints.*.base_url` | 端点地址 |
+| `models.*.account` | 模型所属账号 |
+| `models.*.endpoint` | 可选的具体端点；留空跟随账号默认端点 |
+| `context_window` | 显式上下文窗口；省略时按模型能力推荐解析 |
+| `max_tokens` | 最大输出 Token 数，默认 `65536` |
+| `reasoning_model` | 标记为推理模型 |
+| `reasoning_history` | 多轮是否回传前序思考 |
+| `reasoning_effort` | 当前推理深度 |
+| `reasoning_levels` | TUI `Ctrl+T` 循环切换的档位列表 |
+| `thinking_budget` | Claude ≤4.6 与 Gemini 2.5 的思考 Token 预算，`0` 关闭 |
+| `thinking_enabled` | 显式思考开关 |
+| `image_input` | 允许直接输入图片，别名 `supports_vision` |
+| `video_input` | 允许直接输入视频，别名 `supports_video` |
+| `audio_input` | 允许直接输入音频，别名 `supports_audio` |
+| `rich_media_input` | 允许直接输入 PDF/文档/富媒体，别名 `supports_rich_media` |
+| `skip_tls_verify` | 跳过 TLS 证书校验 |
+| `vision_preprocessor_provider` | 顶层键，指定纯文本主模型的视觉 OCR 模型 |
+| `evaluator_provider` | 顶层键，指定 `/goal` 评估模型 |
 
-| 参数名 | 类型 / 取值 | 详细行为与差异说明 |
-| :--- | :--- | :--- |
-| `context_window` | 整数 | 上下文总窗口 Token 预算（如 64000, 128000）。自动压缩阈值可在 `[coding]` 中通过 `compact_threshold` 或 `/compact threshold` 调整；`max_tokens` 不参与上下文窗口统计。 |
-| `max_tokens` | 整数 | **模型输出上限声明**（未配置时默认 64K），作为各协议的最大输出预算下发给上游模型，**不参与上下文统计**。 |
-| `reasoning_model` | 布尔值 | 声明是否为深度推理模型（如 DeepSeek R1、o1、GLM-Zero 等）。 |
-| **`reasoning_history`** | `"exclude"` \| `"include"` | **思考历史多轮回传控制**：<br>• `"exclude"`（WebUI / TUI 新增模型默认）：多轮对话中不把前序轮次的思考内容发回后端，节省 Token 并避免旧模型报错。<br>• `"include"`：在同协议同模型范围内保留并回传前序思考项；跨模型/协议不兼容时自动回退过滤。 |
-| **`reasoning_effort`** | `"low"` \| `"medium"` \| `"high"` \| `"max"` | **推理深度档位**。用于 OpenAI、DeepSeek、Gemini 3+ 与 Claude 4.7+。 |
-| `reasoning_levels` | 字符串数组 | TUI 界面中通过快捷键 `Ctrl+T` 循环切换思考强度的候选列表（如 `["low", "medium", "high", "max"]`）。 |
-| **`thinking_budget`** | 整数 | **数值型思考 Token 预算**。Claude ≤4.6 设置 `thinking.budget_tokens`；Gemini 2.5 映射为 `thinkingBudget`（设为 `0` 关闭思考），**绝不抬升 `max_tokens`**。Claude 4.7+、Gemini 3+、OpenAI、Responses 不使用该字段。 |
-| `thinking_enabled` | 布尔值 | 显式思考开关。Claude 未指定时跟随 budget；Gemini 2.5 与 3+ 默认开启思考。 |
-| **`image_input`** | 布尔值 | 别名 `supports_vision`。设为 `true` 允许模型直接输入图片；纯文本模型可配合顶层 `vision_preprocessor_provider = "xxx"` 自动调用视觉模型 OCR 提取文本后代答。 |
-| `skip_tls_verify` | 布尔值 | 设为 `true` 在内网自建代理或自签证书网关下跳过 TLS 证书合法性检查。 |
+## 旧版配置兼容
 
-> **辅助模型角色（顶层可选键）**：`vision_preprocessor_provider` 指定纯文本主模型的视觉 OCR 预处理模型；`evaluator_provider` 指定 `/goal` 目标判定使用的轻量评估模型（未设置时复用当前默认模型）。
+旧版 `[providers.*]` 配置继续可用，不会自动迁移，也不会改变旧模型选择 ID。读取时通过临时账号/模型投影接入新解析链；只有用户显式编辑或新增端点时才物化为新配置。
 
----
+## 网关兼容参数
 
-## 4. 通用第三方网关兼容旋钮
+以下字段可放在 `[provider_accounts.*]`、`[provider_endpoints.*]` 或 `[models.*]` 下；模型级覆盖端点级，端点级覆盖账号级：
 
-对接自建代理、聚合网关或本地推理引擎时，可在 `[provider_accounts.*]` 或 `[models.*]` 下直接平铺配置以下可选字段（模型级非空字段覆盖账号级，`extra_headers` / `extra_body` 按键合并）：
-
-| 参数名 | 类型 / 取值 | 适用协议与行为说明 |
-| :--- | :--- | :--- |
-| `coalesce_system` | 布尔值 | **系统提示词合并开关**（`chat-completions`）：`false`（默认）保留多条独立 `system` 消息以命中前缀 KV 缓存；`true` 合并连续首部 `system` 消息并折叠中间 `system` 消息，兼容不支持多 `system` 的网关。 |
-| `supports_strict_mode` | 布尔值 | **工具 `strict` 字段开关**（`chat-completions` / `responses`）：是否在工具定义上发送 `strict: false`。默认遵循协议适配并在遇到 `strict` 400 拒收时会话内自动降级重发。 |
-| `send_sampling_params` | 布尔值 | **采样参数开关**（`anthropic` / `gemini`）：控制是否在非思考模式下发送 `temperature` 等采样参数；Anthropic 默认 `false`，部分兼容网关需要显式开启或关闭。 |
-| `stream_usage` | 布尔值 | **流式用量统计开关**（`chat-completions`）：默认 `true`（发送 `stream_options.include_usage = true`）；老旧代理不识别 `stream_options` 时会自适应关闭，也可直接设为 `false`。 |
-| `max_tokens_field` | `"max_tokens"` \| `"max_completion_tokens"` | **输出上限字段名覆盖**（`chat-completions`）：未设置时对 `o1`/`o3`/`o4`/`gpt-5*` 系列自动用 `max_completion_tokens`（遇 400 会话内自动互换重试），其它模型用 `max_tokens`。 |
-| `auth_mode` | `"x-api-key"` \| `"bearer"` \| `"both"` \| `"none"` | **Anthropic 协议鉴权头格式**：默认为 `x-api-key`（OpenRouter / 部分第三方 Anthropic 网关需 `bearer` 或 `both`；本地免密代理可设 `none` 或留空 `api_key`）。 |
-| `tool_schema_sanitizer` | `"default"` \| `"gemini"` \| `"moonshot"` \| `"none"` | **工具参数 Schema 投影方言**：未设置时按协议/模型族自动选择；代理转发跨模型后端时可手动指定或设为 `"none"`（仅归一化顶层 `object`）。 |
-| `extra_headers` | 字符串映射 | 附加到每条出站 HTTP 请求的自定义 Header（如 `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`）。 |
-| `extra_body` | 键值映射 | 合并到请求体顶层的自定义 JSON 对象（如 `{ provider = { order = ["anthropic"] } }`）。 |
-
----
-
-> 修改 `config.toml` 后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效，无需重启进程（热重载总览详见 `00`）。
+| 参数 | 作用 |
+| :--- | :--- |
+| `coalesce_system` | 合并多条 `system` 消息，默认 `false` |
+| `supports_strict_mode` | 控制工具定义是否发送 `strict: false` |
+| `send_sampling_params` | 控制非思考模式下是否发送采样参数 |
+| `stream_usage` | 控制是否发送 `stream_options.include_usage = true`，默认 `true` |
+| `max_tokens_field` | 覆盖 `chat-completions` 输出上限字段名，`max_tokens` 或 `max_completion_tokens` |
+| `auth_mode` | Anthropic 鉴权头格式，`x-api-key` / `bearer` / `both` / `none` |
+| `tool_schema_sanitizer` | 工具参数 Schema 方言，`default` / `gemini` / `moonshot` / `none` |
+| `full_url` | 将 `base_url` 作为完整请求 URL 原样使用，不自动补全协议路径或版本前缀（启用后无法拉取上游 `/models` 列表，需手动录入模型 ID） |
+| `prompt_cache_ttl` | 可选请求级缓存 TTL（默认不发送）：`"24h"` 写入 `prompt_cache_retention`，其余值（如 `"12h"`）写入 `prompt_cache_options.ttl` |
+| `extra_headers` | 附加自定义 HTTP Header |
+| `extra_body` | 合并到请求体顶层的自定义字段 |

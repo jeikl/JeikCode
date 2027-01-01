@@ -62,8 +62,10 @@ use jeikcode_config::config::Config;
 #[path = "compat_stream.rs"]
 mod compat_stream;
 use compat_stream::{
-    apply_artifact_event, close_open_artifact_fences, format_compat_error_response,
-    CompatErrorTracker, CompatProjector, SseChunk,
+    anthropic_stop_reason, apply_artifact_event, close_open_artifact_fences, compat_error_object,
+    format_compat_error_response, openai_finish_reason, responses_terminal_status,
+    select_final_answer_text, CompatBackgroundTaskTracker, CompatErrorTracker, CompatProjector,
+    CompatUsageTracker, SseChunk,
 };
 
 // ─── Shared turn intake ─────────────────────────────────────────────────────
@@ -82,8 +84,11 @@ struct CompatTurn {
     /// Omitted / blank ⇒ ephemeral `api-<uuid>` session key (new session every request).
     session_key: Option<String>,
     /// Requested model (catalog key, `account/model`, or bare wire id).
-    /// Resolved every turn; the response always echoes `{account}/{wire_model}`.
+    /// Resolved every turn; unique models echo `{account}/{wire_model}`, while
+    /// duplicate models under the same account echo their unique `selection_id`.
     model_selection: Option<String>,
+    /// 单次请求级临时覆盖（不改全局 config.toml，也不落盘到会话 meta）。
+    override_params: Option<crate::EphemeralTurnOverride>,
     stream: bool,
 }
 
@@ -113,6 +118,16 @@ pub(crate) struct OpenAiChatRequest {
     user: Option<String>,
     #[serde(default)]
     metadata: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_history: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +208,24 @@ pub(crate) struct OpenAiResponsesRequest {
     /// Full chat-style messages some SDKs still send.
     #[serde(default)]
     messages: Vec<OpenAiMessage>,
+    #[serde(default)]
+    reasoning: Option<ResponsesReasoning>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_history: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesReasoning {
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +265,24 @@ pub(crate) struct AnthropicMessagesRequest {
     metadata: Option<AnthropicMetadata>,
     #[serde(default)]
     user: Option<String>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinking>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_history: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicThinking {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    budget_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,6 +353,14 @@ struct OpenAiModel {
     root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -379,7 +438,9 @@ pub(super) fn now_unix() -> u64 {
 
 /// One catalog row for compat `/v1/models` — public id is always `account/model`.
 struct CompatModelRow {
-    /// Stable external id: `{account}/{wire_model}`.
+    /// Stable external id: `{account}/{wire_model}` when unique, or the unique
+    /// `selection_id` (`{account}/{wire_model}`, `{account}/{wire_model}-2`, ...)
+    /// when multiple profiles under the same account share one wire model.
     public_id: String,
     /// Internal catalog selection id (may be hyphenated CodingPlan key).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -387,16 +448,32 @@ struct CompatModelRow {
     account: String,
     wire_model: String,
     provider_type: String,
+    context_window: usize,
+    max_tokens: Option<usize>,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
     #[allow(dead_code)]
     is_default: bool,
 }
 
-/// Build the compat model catalog with unified `account/model` public ids.
-///
-/// Internal selection keys stay as-is for runtime resolution; only the **exposed**
-/// `id` is normalized so clients never mix `JeikCode-GLM-5.2` with `acc/ds`.
+fn duplicate_account_wire_models(config: &Config) -> std::collections::HashSet<(String, String)> {
+    let mut counts: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for profile in config.logical_models().into_values() {
+        *counts.entry((profile.account, profile.model)).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(key, count)| (count > 1).then_some(key))
+        .collect()
+}
+
+/// Build the compat model catalog with unified `account/model` public ids
+/// (falling back to unique `selection_id` when duplicate entries share an
+/// account and wire model so copy 1 stays unsuffixed and copy 2 keeps `-2`).
 fn compat_models_from_config(config: &Config) -> Vec<CompatModelRow> {
     let default_selection = config.effective_model_selection().unwrap_or_default();
+    let duplicates = duplicate_account_wire_models(config);
     let mut entries: Vec<(String, _)> = config.logical_models().into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
@@ -405,12 +482,21 @@ fn compat_models_from_config(config: &Config) -> Vec<CompatModelRow> {
             let provider = config.provider_config_for_selection(&selection_id)?;
             let account = profile.account.clone();
             let wire_model = profile.model.clone();
+            let public_id = if duplicates.contains(&(account.clone(), wire_model.clone())) {
+                selection_id.clone()
+            } else {
+                public_compat_model_id(&account, &wire_model)
+            };
             Some(CompatModelRow {
-                public_id: public_compat_model_id(&account, &wire_model),
+                public_id,
                 selection_id: selection_id.clone(),
                 account,
                 wire_model,
                 provider_type: provider.provider_type,
+                context_window: provider.context_window,
+                max_tokens: provider.max_tokens,
+                reasoning_effort: provider.reasoning_effort,
+                thinking_budget: provider.thinking_budget,
                 is_default: selection_id == default_selection,
             })
         })
@@ -421,7 +507,7 @@ fn load_config() -> Result<Config, String> {
     Config::load(&Config::default_path()).map_err(|e| e.to_string())
 }
 
-/// GET /v1/models — OpenAI list (`id` = `account/model`).
+/// GET /v1/models — OpenAI list (`id` = `account/model`, or unique `selection_id` on duplicates).
 pub(crate) async fn openai_list_models() -> Response {
     let config = match load_config() {
         Ok(c) => c,
@@ -437,6 +523,10 @@ pub(crate) async fn openai_list_models() -> Response {
             owned_by: m.account,
             root: Some(m.wire_model),
             provider_type: Some(m.provider_type),
+            context_window: Some(m.context_window),
+            max_tokens: m.max_tokens,
+            reasoning_effort: m.reasoning_effort,
+            thinking_budget: m.thinking_budget,
         })
         .collect();
     Json(OpenAiModelList {
@@ -463,13 +553,12 @@ pub(crate) async fn openai_get_model(Path(id): Path<String>) -> Response {
     };
     match resolve_chat_provider(&config, Some(id)) {
         Ok((selection, provider)) => {
-            // Prefer account from resolved catalog when available.
             let account = config
                 .logical_models()
                 .get(&selection)
                 .map(|p| p.account.clone())
                 .unwrap_or_else(|| selection.clone());
-            let public_id = public_compat_model_id(&account, &provider.model);
+            let public_id = public_compat_id_for_selection(&config, &selection, &provider.model);
             Json(OpenAiModel {
                 id: public_id,
                 object: "model",
@@ -477,6 +566,10 @@ pub(crate) async fn openai_get_model(Path(id): Path<String>) -> Response {
                 owned_by: account,
                 root: Some(provider.model),
                 provider_type: Some(provider.provider_type),
+                context_window: Some(provider.context_window),
+                max_tokens: provider.max_tokens,
+                reasoning_effort: provider.reasoning_effort,
+                thinking_budget: provider.thinking_budget,
             })
             .into_response()
         }
@@ -943,8 +1036,8 @@ fn resolve_wire_model(
 }
 
 /// Public id echoed on OpenAI Chat, Responses, and Anthropic Messages.
-/// Always `{account}/{wire_model}` so the three protocol surfaces match
-/// `GET /v1/models` / `GET /v1/anthropic/models`.
+/// Returns `{account}/{wire_model}` when unique; preserves `selection_id` when
+/// duplicate entries share the same account and wire model.
 fn public_compat_id_for_selection(config: &Config, selection: &str, wire_model: &str) -> String {
     let account = config
         .logical_models()
@@ -952,7 +1045,42 @@ fn public_compat_id_for_selection(config: &Config, selection: &str, wire_model: 
         .map(|p| p.account.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| selection.to_string());
+    if duplicate_account_wire_models(config).contains(&(account.clone(), wire_model.to_string())) {
+        return selection.to_string();
+    }
     public_compat_model_id(&account, wire_model)
+}
+
+fn build_ephemeral_override(
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    reasoning_history: Option<String>,
+) -> Option<crate::EphemeralTurnOverride> {
+    let effort = reasoning_effort
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let history = reasoning_history
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cw = context_window.filter(|&v| v > 0);
+    let mt = max_tokens.filter(|&v| v > 0);
+    if effort.is_none()
+        && thinking_budget.is_none()
+        && cw.is_none()
+        && mt.is_none()
+        && history.is_none()
+    {
+        return None;
+    }
+    Some(crate::EphemeralTurnOverride {
+        reasoning_effort: effort,
+        thinking_budget,
+        context_window: cw,
+        max_tokens: mt,
+        reasoning_history: history,
+    })
 }
 
 // ─── Drive a turn and project events ────────────────────────────────────────
@@ -1027,6 +1155,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         session_request_params: Default::default(),
         reasoning_effort: None,
         thinking_budget: None,
+        ephemeral_override: turn.override_params,
     };
 
     let occupancy = format!("compat-user:{session_key_raw}");
@@ -1416,8 +1545,12 @@ async fn collect_compat_response_with_guard(
     let mut saw_stopped = false;
     let mut saw_terminal = false;
     let mut error_tracker = CompatErrorTracker::default();
+    let mut usage_tracker = CompatUsageTracker::default();
+    let mut background_tasks = CompatBackgroundTaskTracker::default();
+    let mut elapsed_ms: Option<u64> = None;
     let mut tokens = 0usize;
     let mut last_tool_is_todo = false;
+    let mut started_tool_ids = std::collections::HashSet::new();
     let mut artifact_open = std::collections::HashMap::new();
 
     while let Some(event) = rx.recv().await {
@@ -1426,9 +1559,16 @@ async fn collect_compat_response_with_guard(
             saw_terminal = true;
         }
         error_tracker.observe(&event);
+        usage_tracker.observe(&event);
+        background_tasks.observe(&event);
         // Still run projector for any side effects / ordering consistency.
         let _ = projector.project(event.clone());
         match event {
+            ChatEvent::SessionAssigned { session_id: sid } => {
+                if !sid.trim().is_empty() {
+                    session_id = sid;
+                }
+            }
             ChatEvent::TextDelta { content, .. } => current_block.push_str(&content),
             ChatEvent::ArtifactStart { .. }
             | ChatEvent::ArtifactContent { .. }
@@ -1446,6 +1586,7 @@ async fn collect_compat_response_with_guard(
                     .iter()
                     .any(|c| jeikcode_capabilities::tools::is_todo_tool_name(&c.name));
                 for c in calls {
+                    started_tool_ids.insert(c.id.clone());
                     tool_trace.push_str(&format!(
                         "\n[tool_start] {} ({}) parallel\n{}\n",
                         c.name, c.id, c.arguments
@@ -1461,6 +1602,7 @@ async fn collect_compat_response_with_guard(
                 if !current_block.is_empty() {
                     text_blocks.push(std::mem::take(&mut current_block));
                 }
+                started_tool_ids.insert(id.clone());
                 last_tool_is_todo = jeikcode_capabilities::tools::is_todo_tool_name(&name);
                 tool_trace.push_str(&format!("\n[tool_start] {name} ({id})\n{arguments}\n"));
             }
@@ -1473,12 +1615,17 @@ async fn collect_compat_response_with_guard(
             ChatEvent::ToolCallResult {
                 id,
                 name,
+                arguments,
                 output,
                 success,
                 ..
             } => {
                 if !current_block.is_empty() {
                     text_blocks.push(std::mem::take(&mut current_block));
+                }
+                if started_tool_ids.insert(id.clone()) {
+                    let args = arguments.as_deref().unwrap_or("");
+                    tool_trace.push_str(&format!("\n[tool_start] {name} ({id})\n{args}\n"));
                 }
                 tool_trace.push_str(&format!(
                     "\n[tool_result] {name} ({id}) success={success}\n{output}\n"
@@ -1488,11 +1635,17 @@ async fn collect_compat_response_with_guard(
                 tokens: t,
                 session_id: sid,
                 stop_reason: sr,
+                elapsed_ms: ems,
                 ..
             } => {
                 tokens = t;
-                session_id = sid;
+                if !sid.trim().is_empty() {
+                    session_id = sid;
+                }
                 stop_reason = sr;
+                if ems.is_some() {
+                    elapsed_ms = ems;
+                }
                 saw_done = true;
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
             }
@@ -1501,7 +1654,7 @@ async fn collect_compat_response_with_guard(
             }
             ChatEvent::Stopped => {
                 saw_stopped = true;
-                stop_reason = stop_reason.or_else(|| Some("stopped".to_string()));
+                stop_reason = stop_reason.or_else(|| Some("cancelled".to_string()));
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
             }
             _ => {}
@@ -1515,57 +1668,29 @@ async fn collect_compat_response_with_guard(
 
     // 非流式只交付最后一段对用户的回答（工具前的中间旁白丢掉），但这一段里的
     // markdown / 代码围栏 / kjson 等混合格式必须原样留下。
-    // 特殊情况（Todo 拦截提醒兜底）：如果该回合以 todo 打勾工具收尾，且打勾前已经有主要业务输出（pre），
-    // 打勾后的文本（post）往往只是客套话（如“草案已核对完毕”），字数显著少于打勾前。此时智能回锚取打勾前的核心正文。
-    let chosen_text = {
-        let valid_blocks: Vec<&String> = text_blocks
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        if valid_blocks.is_empty() {
-            String::new()
-        } else if valid_blocks.len() == 1 {
-            valid_blocks[0].clone()
-        } else {
-            let post = valid_blocks[valid_blocks.len() - 1];
-            let pre = valid_blocks[valid_blocks.len() - 2];
-            // 防误杀严密判定：必须同时满足以下条件才触发回锚：
-            // 1. 最后一个调用的工具是待办工具（last_tool_is_todo）；
-            // 2. 打勾前的正文长度严格大于打勾后的正文长度（pre > post）；
-            // 3. 打勾前的正文达到实质性规模（>= 150 字符）或者字数是后者的 2 倍以上（表明前段是核心成果，后段只是客套附言）。
-            // 这样对于日常用户主动说“帮我勾掉任务1”等两段都很短的普通对话，绝不会误杀！
-            // ⚠️ 受保护算法（不要改）：最终回复选段。
-            // 当最后一个工具是待办工具、且打勾前的正文严格长于打勾后的正文，
-            // 并且打勾前正文达到实质性规模（>= 150 字符，或长度至少是后者的 2 倍）时，
-            // 取**打勾前**那一段作为最终回复；否则取最后一段。
-            // 这防止“勾完待办后只回一句客套话”把真正的交付正文覆盖掉；
-            // 两个条件同时限制了短对话（“帮我勾掉任务 1”）不会被误杀。
-            // 任何重构都不得改变判定条件或选段顺序。
-            let is_asymmetric_todo_nudge = last_tool_is_todo
-                && pre.trim().chars().count() > post.trim().chars().count()
-                && (pre.trim().chars().count() >= 150 || pre.trim().len() >= post.trim().len() * 2);
-            if is_asymmetric_todo_nudge {
-                pre.clone()
-            } else {
-                post.clone()
-            }
-        }
-    };
+    // 与流式 `CompatProjector::final_answer()` 共用受保护的 `select_final_answer_text`。
+    let chosen_text = select_final_answer_text(&text_blocks, last_tool_is_todo);
 
+    let has_answer_text = !chosen_text.trim().is_empty();
     let final_error = if saw_done {
-        error_tracker.resolve_on_done(stop_reason.as_deref(), !chosen_text.trim().is_empty())
+        error_tracker.resolve_on_done(stop_reason.as_deref(), has_answer_text)
     } else if let Some(err) = error_tracker.take_recorded_error() {
+        if stop_reason.is_none() {
+            stop_reason = Some(if saw_stopped { "cancelled" } else { "error" }.to_string());
+        }
         Some(err)
-    } else if chosen_text.trim().is_empty() {
-        Some(if saw_stopped {
-            "Turn was interrupted before producing output.".to_string()
-        } else if !saw_terminal {
-            "Chat stream closed unexpectedly before completing the response.".to_string()
+    } else if saw_stopped {
+        Some(if has_answer_text {
+            "Turn was interrupted before completing.".to_string()
         } else {
-            "Chat stream closed without producing output.".to_string()
+            "Turn was interrupted before producing output.".to_string()
         })
+    } else if !saw_terminal {
+        stop_reason = stop_reason.or_else(|| Some("stream_closed".to_string()));
+        Some("Chat stream closed unexpectedly before completing the response.".to_string())
     } else {
-        None
+        stop_reason = stop_reason.or_else(|| Some("error".to_string()));
+        Some("Chat stream closed without producing output.".to_string())
     };
 
     let final_text = match final_error.as_deref() {
@@ -1580,6 +1705,17 @@ async fn collect_compat_response_with_guard(
     if let Some(ref reason) = stop_reason {
         jeikcode_meta["stop_reason"] = json!(reason);
     }
+    if let Some(ems) = elapsed_ms {
+        jeikcode_meta["elapsed_ms"] = json!(ems);
+    }
+    usage_tracker.apply_meta(&mut jeikcode_meta);
+    let bg_tasks = background_tasks.to_json_vec();
+    if !bg_tasks.is_empty() {
+        jeikcode_meta["background_tasks"] = json!(bg_tasks);
+    }
+    let err_obj = final_error
+        .as_deref()
+        .map(|err| compat_error_object(err, stop_reason.as_deref()));
     if let Some(ref err) = final_error {
         jeikcode_meta["error"] = json!(err);
     }
@@ -1596,7 +1732,7 @@ async fn collect_compat_response_with_guard(
             if !tool_trace.is_empty() {
                 message["jeikcode_tools"] = json!(tool_trace);
             }
-            Json(json!({
+            let mut body = json!({
                 "id": id,
                 "object": "chat.completion",
                 "created": created,
@@ -1604,16 +1740,15 @@ async fn collect_compat_response_with_guard(
                 "choices": [{
                     "index": 0,
                     "message": message,
-                    "finish_reason": "stop"
+                    "finish_reason": openai_finish_reason(stop_reason.as_deref())
                 }],
-                "usage": {
-                    "prompt_tokens": 0,
-                    "completion_tokens": tokens,
-                    "total_tokens": tokens
-                },
+                "usage": usage_tracker.openai_chat_usage(tokens),
                 "jeikcode": jeikcode_meta
-            }))
-            .into_response()
+            });
+            if let Some(err) = err_obj {
+                body["error"] = err;
+            }
+            Json(body).into_response()
         }
         WireFormat::OpenAiResponses => {
             let mut output = Vec::new();
@@ -1629,22 +1764,31 @@ async fn collect_compat_response_with_guard(
                     "content": [{"type": "output_text", "text": tool_trace}]
                 }));
             }
+            let (status, incomplete_details) =
+                responses_terminal_status(stop_reason.as_deref(), final_error.is_some());
             output.push(json!({
                 "type": "message",
                 "role": "assistant",
+                "status": status,
                 "content": [{"type": "output_text", "text": final_text}]
             }));
-            Json(json!({
+            let mut body = json!({
                 "id": id,
                 "object": "response",
                 "created_at": created,
                 "model": model,
-                "status": "completed",
+                "status": status,
                 "output": output,
-                "usage": { "total_tokens": tokens },
+                "usage": usage_tracker.openai_responses_usage(tokens),
                 "jeikcode": jeikcode_meta
-            }))
-            .into_response()
+            });
+            if let Some(details) = incomplete_details {
+                body["incomplete_details"] = details;
+            }
+            if let Some(err) = err_obj {
+                body["error"] = err;
+            }
+            Json(body).into_response()
         }
         WireFormat::Anthropic => {
             let mut content = Vec::new();
@@ -1655,18 +1799,21 @@ async fn collect_compat_response_with_guard(
                 content.push(json!({"type": "text", "text": tool_trace}));
             }
             content.push(json!({"type": "text", "text": final_text}));
-            Json(json!({
+            let mut body = json!({
                 "id": id,
                 "type": "message",
                 "role": "assistant",
                 "model": model,
                 "content": content,
-                "stop_reason": "end_turn",
+                "stop_reason": anthropic_stop_reason(stop_reason.as_deref()),
                 "stop_sequence": null,
-                "usage": { "input_tokens": 0, "output_tokens": tokens },
+                "usage": usage_tracker.anthropic_usage(tokens),
                 "jeikcode": jeikcode_meta
-            }))
-            .into_response()
+            });
+            if let Some(err) = err_obj {
+                body["error"] = err;
+            }
+            Json(body).into_response()
         }
     }
 }
@@ -1691,6 +1838,13 @@ pub(crate) async fn openai_chat_completions(
         system_append: system,
         session_key,
         model_selection,
+        override_params: build_ephemeral_override(
+            body.reasoning_effort,
+            body.thinking_budget,
+            body.context_window,
+            body.max_tokens,
+            body.reasoning_history,
+        ),
         stream,
     };
     run_compat_turn(state, turn, WireFormat::OpenAiChat).await
@@ -1760,6 +1914,15 @@ pub(crate) async fn openai_responses(
         system_append: None,
         session_key,
         model_selection: body.model,
+        override_params: build_ephemeral_override(
+            body.reasoning
+                .and_then(|r| r.effort)
+                .or(body.reasoning_effort),
+            body.thinking_budget,
+            body.context_window,
+            body.max_tokens,
+            body.reasoning_history,
+        ),
         stream: body.stream.unwrap_or(false),
     };
     run_compat_turn(state, turn, WireFormat::OpenAiResponses).await
@@ -1778,12 +1941,31 @@ pub(crate) async fn anthropic_messages(
     let meta_user = body.metadata.as_ref().and_then(|m| m.user_id.clone());
     let session_key =
         session_key_from_request(&body.user, &meta_user.map(|u| json!({"user_id": u})));
+    let (thinking_effort, thinking_budget) = match body.thinking {
+        Some(th)
+            if th
+                .kind
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("disabled")) =>
+        {
+            (Some("off".to_string()), Some(0))
+        }
+        Some(th) => (body.reasoning_effort, th.budget_tokens),
+        None => (body.reasoning_effort, None),
+    };
     let turn = CompatTurn {
         message,
         images,
         system_append: None,
         session_key,
         model_selection: body.model,
+        override_params: build_ephemeral_override(
+            thinking_effort,
+            thinking_budget,
+            body.context_window,
+            body.max_tokens,
+            body.reasoning_history,
+        ),
         // Anthropic SDK defaults stream=false; many agent clients set true.
         stream: body.stream.unwrap_or(false),
     };
@@ -1884,6 +2066,47 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_models_keep_unsuffixed_first_and_suffix_copies() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "openai-default/gpt-4o",
+            "provider_accounts": {
+                "openai-default": { "provider": "custom", "protocol": "chat-completions", "base_url": "https://api.openai.com/v1" }
+            },
+            "models": {
+                "openai-default/gpt-4o": {
+                    "account": "openai-default",
+                    "model": "gpt-4o",
+                    "context_window": 128000,
+                    "reasoning_effort": "low"
+                },
+                "openai-default/gpt-4o-2": {
+                    "account": "openai-default",
+                    "model": "gpt-4o",
+                    "context_window": 256000,
+                    "reasoning_effort": "high"
+                }
+            }
+        }))
+        .unwrap();
+
+        let rows = compat_models_from_config(&config);
+        assert_eq!(rows.len(), 2);
+        let ids: Vec<&str> = rows.iter().map(|r| r.public_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["openai-default/gpt-4o", "openai-default/gpt-4o-2"]
+        );
+        assert_eq!(rows[0].context_window, 128000);
+        assert_eq!(rows[1].context_window, 256000);
+        assert_eq!(
+            public_compat_id_for_selection(&config, "openai-default/gpt-4o-2", "gpt-4o"),
+            "openai-default/gpt-4o-2"
+        );
+        let (sel, _) = resolve_wire_model(&config, Some("openai-default/gpt-4o-2".into())).unwrap();
+        assert_eq!(sel, "openai-default/gpt-4o-2");
+    }
+
+    #[test]
     fn session_key_prefers_user_field_and_keeps_separators() {
         let meta = Some(json!({"user": "from_meta"}));
         assert_eq!(
@@ -1977,6 +2200,7 @@ mod tests {
         let done = p.project(ChatEvent::ToolCallResult {
             id: "call_1".into(),
             name: "bash".into(),
+            arguments: None,
             output: "a\n".into(),
             success: true,
             duration_ms: 3,
@@ -2582,7 +2806,239 @@ mod tests {
             body_part
                 .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str()),
-            Some("partial ok")
+            Some(
+                format!(
+                    "partial ok\n\nTurn was interrupted before completing.\n\n{}",
+                    compat_stream::COMPAT_ERROR_GUIDANCE
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            body_part.pointer("/error/code").and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_tracks_billing_vs_context_and_surviving_bg_tasks() {
+        use jeikcode_kernel::tool::TaskKind;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(ChatEvent::SessionAssigned {
+            session_id: "sess-billing".into(),
+        });
+        let _ = tx.send(ChatEvent::TokenUsage {
+            prompt: 1000,
+            completion: 100,
+            total: 1100,
+            cached: 200,
+            turn_id: 1,
+            request_id: Some(1),
+            message_id: None,
+            ttft_ms: Some(100),
+            output_tps: Some(25.0),
+        });
+        let _ = tx.send(ChatEvent::TokenUsage {
+            prompt: 2000,
+            completion: 300,
+            total: 2300,
+            cached: 1400,
+            turn_id: 1,
+            request_id: Some(2),
+            message_id: None,
+            ttft_ms: Some(80),
+            output_tps: Some(40.0),
+        });
+        let _ = tx.send(ChatEvent::ToolTiming {
+            id: "call_srv".into(),
+            name: "bash".into(),
+            status: "detached".into(),
+            started_at: 1,
+            finished_at: Some(2),
+            duration_ms: Some(50),
+            switch_ms: 5,
+            task_id: Some("srv_1".into()),
+            background_kind: Some(TaskKind::DetachedService),
+        });
+        let _ = tx.send(ChatEvent::Steered {
+            count: 1,
+            inputs: Vec::new(),
+            client_input_ids: Vec::new(),
+            timestamps: Vec::new(),
+            anchor_message_id: None,
+        });
+        let _ = tx.send(ChatEvent::ModelSwitch {
+            provider: "other".into(),
+            model: "other-m".into(),
+            reasoning_effort: None,
+            context_window: None,
+            max_tokens: None,
+            thinking_budget: None,
+            message_id: "m1".into(),
+            requested_at: 1,
+            applied_at: 2,
+        });
+        let _ = tx.send(ChatEvent::TextDelta {
+            content: "final answer".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx.send(ChatEvent::Done {
+            tokens: 2300,
+            tool_calls: 1,
+            session_id: "sess-billing".into(),
+            stop_reason: Some("stopped".into()),
+            message: None,
+            message_id: None,
+            explained_by_event_id: None,
+            elapsed_ms: Some(1234),
+        });
+        drop(tx);
+
+        let body = read_response_json(
+            collect_compat_response(
+                rx,
+                WireFormat::Anthropic,
+                "acc/m".into(),
+                Some("u-bill".into()),
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body.pointer("/content/0/text").and_then(Value::as_str),
+            Some("final answer")
+        );
+        assert_eq!(
+            body.pointer("/usage/input_tokens").and_then(Value::as_u64),
+            Some(1400)
+        );
+        assert_eq!(
+            body.pointer("/usage/cache_read_input_tokens")
+                .and_then(Value::as_u64),
+            Some(1600)
+        );
+        assert_eq!(
+            body.pointer("/usage/output_tokens").and_then(Value::as_u64),
+            Some(400)
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/elapsed_ms").and_then(Value::as_u64),
+            Some(1234)
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/context_usage/prompt_tokens")
+                .and_then(Value::as_u64),
+            Some(2000)
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/background_tasks/0/task_id")
+                .and_then(Value::as_str),
+            Some("srv_1")
+        );
+        assert!(body.pointer("/error").is_none());
+        let raw = body.to_string();
+        assert!(!raw.contains("steered") && !raw.contains("model_switch"));
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_partial_abrupt_close_and_max_rounds_surface_in_body() {
+        // 1. 已有部分输出但未收到终态即断流/重启：必须在正文末尾追加异常反馈
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(ChatEvent::TextDelta {
+            content: "half before crash".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        drop(tx);
+        let body = read_response_json(
+            collect_compat_response(
+                rx,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let text = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            text.starts_with("half before crash")
+                && text.contains("Chat stream closed unexpectedly")
+                && text.contains(compat_stream::COMPAT_ERROR_GUIDANCE),
+            "{text}"
+        );
+        assert_eq!(
+            body.pointer("/error/code").and_then(Value::as_str),
+            Some("stream_closed")
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/stop_reason")
+                .and_then(Value::as_str),
+            Some("stream_closed")
+        );
+
+        // 2. 已有部分输出但撞到 max_rounds：finish_reason=length 且正文给出反馈
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let _ = tx2.send(ChatEvent::TextDelta {
+            content: "partial rounds".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx2.send(ChatEvent::Done {
+            tokens: 10,
+            tool_calls: 5,
+            session_id: "s-max".into(),
+            stop_reason: Some("max_rounds".into()),
+            message: None,
+            message_id: None,
+            explained_by_event_id: None,
+            elapsed_ms: Some(900),
+        });
+        drop(tx2);
+        let body2 = read_response_json(
+            collect_compat_response(
+                rx2,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body2
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            Some("length")
+        );
+        let text2 = body2
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(text2.contains("partial rounds") && text2.contains("maximum round limit"));
+        assert_eq!(
+            body2.pointer("/error/code").and_then(Value::as_str),
+            Some("max_rounds")
         );
     }
 }

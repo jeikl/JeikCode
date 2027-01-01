@@ -26,6 +26,31 @@ pub fn asset_or_index(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
     WebuiAssets::get("index.html").map(|f| f.data)
 }
 
+fn webui_content_type(lookup: &str) -> String {
+    if lookup == "manifest.webmanifest" {
+        "application/manifest+json; charset=utf-8".to_string()
+    } else {
+        mime_guess::from_path(lookup)
+            .first_or_octet_stream()
+            .as_ref()
+            .to_string()
+    }
+}
+
+fn webui_cache_control(lookup: &str) -> &'static str {
+    // 动静分级缓存策略：
+    // 1. 带内容 Hash 的编译产物（assets/*）：永久强缓存（immutable），二次冷启动 0ms 命中本地磁盘缓存；
+    // 2. index.html / sw.js / manifest.webmanifest：强制 no-cache，确保发版后即时拉取最新入口与 PWA 清单；
+    // 3. 其他根静态资源（如 favicon.png）：短期缓存 1 小时。
+    if matches!(lookup, "index.html" | "sw.js" | "manifest.webmanifest") {
+        "no-cache"
+    } else if lookup.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
 /// axum handler：服务任意 webui 路径。
 pub async fn serve_webui(uri: Uri) -> Response {
     // dev 模式：设置 JEIKCODE_WEBUI_DEV=http://localhost:5173 后，
@@ -39,28 +64,17 @@ pub async fn serve_webui(uri: Uri) -> Response {
     let p = path.trim_start_matches('/');
     let lookup = if p.is_empty() { "index.html" } else { p };
     match WebuiAssets::get(lookup) {
-        Some(content) => {
-            let mime = mime_guess::from_path(lookup).first_or_octet_stream();
-            // 动静分级缓存策略：
-            // 1. 带内容 Hash 的编译产物（assets/*）：永久强缓存（immutable），二次冷启动 0ms 命中本地磁盘缓存；
-            // 2. index.html：强制 no-cache（必须向服务端核对，确保发版后即时拉取最新 Hash 资源）；
-            // 3. 其他根静态资源（如 favicon.png）：短期缓存 1 小时。
-            let cache_control = if lookup == "index.html" {
-                "no-cache"
-            } else if lookup.starts_with("assets/") {
-                "public, max-age=31536000, immutable"
-            } else {
-                "public, max-age=3600"
-            };
-            (
-                [
-                    (header::CONTENT_TYPE, mime.as_ref()),
-                    (header::CACHE_CONTROL, cache_control),
-                ],
-                content.data,
-            )
-                .into_response()
-        }
+        Some(content) => (
+            [
+                (header::CONTENT_TYPE, webui_content_type(lookup)),
+                (
+                    header::CACHE_CONTROL,
+                    webui_cache_control(lookup).to_string(),
+                ),
+            ],
+            content.data,
+        )
+            .into_response(),
         None => match WebuiAssets::get("index.html") {
             Some(index) => (
                 [
@@ -94,5 +108,21 @@ mod tests {
             asset_or_index("some/spa/route").is_some(),
             "SPA route should fall back to index"
         );
+    }
+
+    #[test]
+    fn pwa_assets_use_manifest_mime_and_no_cache() {
+        assert_eq!(
+            webui_content_type("manifest.webmanifest"),
+            "application/manifest+json; charset=utf-8"
+        );
+        assert_eq!(webui_cache_control("manifest.webmanifest"), "no-cache");
+        assert_eq!(webui_cache_control("sw.js"), "no-cache");
+        assert_eq!(webui_cache_control("index.html"), "no-cache");
+        assert_eq!(
+            webui_cache_control("assets/index-abc.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(webui_cache_control("icon-192.png"), "public, max-age=3600");
     }
 }

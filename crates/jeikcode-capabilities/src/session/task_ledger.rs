@@ -63,6 +63,12 @@ pub struct ClosedTaskRecord {
     pub log_path: String,
     pub incremental_tail: String,
     pub closed_at_ms: u64,
+    #[serde(default)]
+    pub pty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_owner: Option<String>,
+    #[serde(default)]
+    pub input_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +169,12 @@ pub struct LogPage {
     pub trailing_line: Option<String>,
 }
 
-pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usize) -> LogPage {
+fn scan_log_page(
+    log_path: &str,
+    after_line: u64,
+    limit: usize,
+    separate_trailing: bool,
+) -> LogPage {
     let trimmed = log_path.trim();
     if trimmed.is_empty() || trimmed == "-" {
         return LogPage {
@@ -200,6 +211,9 @@ pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usi
                     chars.next();
                     emit(std::mem::take(&mut cur));
                 } else if !cur.is_empty() {
+                    // Lone CR is an in-place progress rewrite. It creates a new
+                    // fetchable line only when it follows visible content; a
+                    // bare CR right after LF just positions the cursor.
                     emit(std::mem::take(&mut cur));
                 }
             }
@@ -207,23 +221,44 @@ pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usi
             _ => cur.push(ch),
         }
     }
-    let next_after = if out.is_empty() {
-        complete_total
+    if separate_trailing {
+        let next_after = if out.is_empty() {
+            complete_total
+        } else {
+            after_line.saturating_add(out.len() as u64)
+        };
+        let has_trailing = !cur.is_empty();
+        let trailing_line = if has_trailing && next_after >= complete_total {
+            Some(cur)
+        } else {
+            None
+        };
+        LogPage {
+            lines: out,
+            total_lines: complete_total.saturating_add(u64::from(has_trailing)),
+            next_after_line: next_after,
+            trailing_line,
+        }
     } else {
-        after_line.saturating_add(out.len() as u64)
-    };
-    let has_trailing = !cur.is_empty();
-    let trailing_line = if has_trailing && next_after >= complete_total {
-        Some(cur)
-    } else {
-        None
-    };
-    LogPage {
-        lines: out,
-        total_lines: complete_total.saturating_add(u64::from(has_trailing)),
-        next_after_line: next_after,
-        trailing_line,
+        if !cur.is_empty() {
+            emit(cur);
+        }
+        let next_after = if out.is_empty() {
+            complete_total
+        } else {
+            after_line.saturating_add(out.len() as u64)
+        };
+        LogPage {
+            lines: out,
+            total_lines: complete_total,
+            next_after_line: next_after,
+            trailing_line: None,
+        }
     }
+}
+
+pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usize) -> LogPage {
+    scan_log_page(log_path, after_line, limit, true)
 }
 
 pub fn read_log_lines_page_if_exists_streaming(
@@ -243,51 +278,8 @@ pub fn read_log_lines_page(
     after_line: u64,
     limit: usize,
 ) -> (Vec<String>, u64, u64) {
-    let trimmed = log_path.trim();
-    if trimmed.is_empty() || trimmed == "-" {
-        return (Vec::new(), 0, 0);
-    }
-    let Ok(bytes) = fs::read(trimmed) else {
-        return (Vec::new(), 0, 0);
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let cap = limit.clamp(1, 2000);
-    let mut out = Vec::new();
-    let mut total = 0u64;
-    let mut cur = String::new();
-    let mut chars = text.chars().peekable();
-    let mut emit = |line: String| {
-        total = total.saturating_add(1);
-        if total > after_line && out.len() < cap {
-            out.push(line);
-        }
-    };
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                    emit(std::mem::take(&mut cur));
-                } else if !cur.is_empty() {
-                    // Lone CR is an in-place progress rewrite. It creates a new
-                    // fetchable line only when it follows visible content; a
-                    // bare CR right after LF just positions the cursor.
-                    emit(std::mem::take(&mut cur));
-                }
-            }
-            '\n' => emit(std::mem::take(&mut cur)),
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        emit(cur);
-    }
-    let next_after = if out.is_empty() {
-        total
-    } else {
-        after_line.saturating_add(out.len() as u64)
-    };
-    (out, total, next_after)
+    let page = scan_log_page(log_path, after_line, limit, false);
+    (page.lines, page.total_lines, page.next_after_line)
 }
 
 /// 仅当磁盘日志文件仍真实存在时分页读取，若已被清洁工删除则明确返回 `None`。
@@ -303,8 +295,34 @@ pub fn read_log_lines_page_if_exists(
     Some(read_log_lines_page(trimmed, after_line, limit))
 }
 
-/// 无锁读取 `.tasks.json`；文件不存在时返回空账本。
+#[cfg(feature = "codeintel")]
+fn sqlite_tasks_target(path: &Path) -> Option<(PathBuf, String)> {
+    let parent = path.parent()?;
+    let fname = path.file_name()?.to_str()?;
+    let sid = fname.strip_suffix(".tasks.json")?;
+    let (data_dir, _) = super::sqlite_engine::sqlite_context_for_bucket(parent)?;
+    Some((data_dir, sid.to_string()))
+}
+
+/// 无锁读取 `.tasks.json`；SQLite 模式下读取 `session_docs("tasks")`。
 pub fn read_task_ledger_at(path: &Path) -> SessionResult<SessionTaskLedger> {
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, sid)) = sqlite_tasks_target(path) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| map_io(&data_dir, e))?;
+        let Some(bytes) = store
+            .load_session_doc(&sid, "tasks")
+            .map_err(|e| map_io(&data_dir, e))?
+        else {
+            return Ok(SessionTaskLedger::default());
+        };
+        return serde_json::from_slice::<SessionTaskLedger>(&bytes).map_err(|error| {
+            SessionStoreError::Corrupt {
+                kind: "task ledger",
+                message: format!("{}: {error}", path.display()),
+            }
+        });
+    }
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<SessionTaskLedger>(&bytes).map_err(|error| {
             SessionStoreError::Corrupt {
@@ -318,6 +336,19 @@ pub fn read_task_ledger_at(path: &Path) -> SessionResult<SessionTaskLedger> {
 }
 
 fn write_task_ledger_atomic(path: &Path, ledger: &SessionTaskLedger) -> SessionResult<()> {
+    let payload =
+        serde_json::to_vec_pretty(ledger).map_err(|error| SessionStoreError::Corrupt {
+            kind: "task ledger",
+            message: format!("{}: {error}", path.display()),
+        })?;
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, sid)) = sqlite_tasks_target(path) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| map_io(&data_dir, e))?;
+        return store
+            .save_session_doc(&sid, "tasks", &payload)
+            .map_err(|e| map_io(&data_dir, e));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| map_io(parent, e))?;
     }
@@ -330,11 +361,6 @@ fn write_task_ledger_atomic(path: &Path, ledger: &SessionTaskLedger) -> SessionR
         now_ms().max(0)
     );
     let tmp_path = path.with_file_name(tmp_name);
-    let payload =
-        serde_json::to_vec_pretty(ledger).map_err(|error| SessionStoreError::Corrupt {
-            kind: "task ledger",
-            message: format!("{}: {error}", path.display()),
-        })?;
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -363,10 +389,39 @@ fn write_task_ledger_atomic(path: &Path, ledger: &SessionTaskLedger) -> SessionR
     }
 }
 
-fn mutate_task_ledger_at<R>(
+fn mutate_task_ledger_at<R: Send + 'static>(
     path: &Path,
-    f: impl FnOnce(&mut SessionTaskLedger) -> R,
+    f: impl FnOnce(&mut SessionTaskLedger) -> R + Send + 'static,
 ) -> SessionResult<R> {
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, sid)) = sqlite_tasks_target(path) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| map_io(&data_dir, e))?;
+        let display_path = path.to_path_buf();
+        return store
+            .update_session_doc_atomic(&sid, "tasks", move |existing| {
+                let mut ledger = match existing {
+                    Some(bytes) if !bytes.is_empty() => {
+                        serde_json::from_slice::<SessionTaskLedger>(&bytes).map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{}: {error}", display_path.display()),
+                            )
+                        })?
+                    }
+                    _ => SessionTaskLedger::default(),
+                };
+                let out = f(&mut ledger);
+                let payload = serde_json::to_vec_pretty(&ledger).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: {error}", display_path.display()),
+                    )
+                })?;
+                Ok((super::sqlite_repo::SessionDocMutation::Set(payload), out))
+            })
+            .map_err(|e| map_io(&data_dir, e));
+    }
     let lock = lock_for_ledger_path(path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut ledger = read_task_ledger_at(path)?;
@@ -393,7 +448,7 @@ fn record_task_log_ref(task_logs: &mut Vec<PersistedTaskLogRef>, task_id: &str, 
 }
 
 pub fn upsert_running_task_at(path: &Path, task: PersistedRunningTask) -> SessionResult<()> {
-    mutate_task_ledger_at(path, |ledger| {
+    mutate_task_ledger_at(path, move |ledger| {
         record_task_log_ref(&mut ledger.task_logs, &task.task_id, &task.log_path);
         if let Some(existing) = ledger
             .running_tasks
@@ -408,7 +463,8 @@ pub fn upsert_running_task_at(path: &Path, task: PersistedRunningTask) -> Sessio
 }
 
 pub fn remove_running_task_at(path: &Path, task_id: &str) -> SessionResult<bool> {
-    mutate_task_ledger_at(path, |ledger| {
+    let task_id = task_id.to_string();
+    mutate_task_ledger_at(path, move |ledger| {
         let before = ledger.running_tasks.len();
         ledger.running_tasks.retain(|item| item.task_id != task_id);
         ledger.running_tasks.len() != before
@@ -417,7 +473,7 @@ pub fn remove_running_task_at(path: &Path, task_id: &str) -> SessionResult<bool>
 
 pub fn record_closed_task_at(path: &Path, mut record: ClosedTaskRecord) -> SessionResult<()> {
     record.incremental_tail = truncate_tail_utf8(&record.incremental_tail, MAX_CLOSED_TAIL_BYTES);
-    mutate_task_ledger_at(path, |ledger| {
+    mutate_task_ledger_at(path, move |ledger| {
         record_task_log_ref(&mut ledger.task_logs, &record.task_id, &record.log_path);
         ledger
             .running_tasks
@@ -451,11 +507,12 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
         return Ok(0);
     }
     let now_u64 = u64::try_from(now_ms().max(0)).unwrap_or(0);
-    mutate_task_ledger_at(path, |ledger| {
+    let boot_id = current_boot_id.to_string();
+    mutate_task_ledger_at(path, move |ledger| {
         let mut kept = Vec::with_capacity(ledger.running_tasks.len());
         let mut moved = 0usize;
         for entry in ledger.running_tasks.drain(..) {
-            if entry.daemon_boot_id == current_boot_id {
+            if entry.daemon_boot_id == boot_id {
                 kept.push(entry);
                 continue;
             }
@@ -476,6 +533,9 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
                     log_path: entry.log_path,
                     incremental_tail: tail,
                     closed_at_ms: now_u64,
+                    pty: false,
+                    input_owner: (entry.kind == TaskKind::UserHandoff).then(|| "user".to_string()),
+                    input_bytes: 0,
                 });
                 moved += 1;
             }
@@ -489,6 +549,18 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
                 .saturating_add(u32::try_from(overflow).unwrap_or(u32::MAX));
         }
         moved
+    })
+}
+
+/// Remove a single task from `pending_closure` after live interrupt delivery succeeds.
+pub fn remove_pending_closure_at(path: &Path, task_id: &str) -> SessionResult<()> {
+    let preview = read_task_ledger_at(path)?;
+    if !preview.pending_closure.iter().any(|c| c.task_id == task_id) {
+        return Ok(());
+    }
+    let task_id = task_id.to_string();
+    mutate_task_ledger_at(path, move |ledger| {
+        ledger.pending_closure.retain(|c| c.task_id != task_id);
     })
 }
 
@@ -589,8 +661,8 @@ pub fn format_closed_records_as_interrupt_events(
         events.push(InterruptEvent {
             task_id: rec.task_id.clone(),
             kind: rec.kind,
-            pty: false,
-            input_owner: None,
+            pty: rec.pty,
+            input_owner: rec.input_owner.clone(),
             event_kind,
             command: rec.command.clone(),
             exit_code,
@@ -689,6 +761,9 @@ mod tests {
                     log_path: "/tmp/a.log".into(),
                     incremental_tail: giant_tail.clone(),
                     closed_at_ms: 100 + i as u64,
+                    pty: false,
+                    input_owner: None,
+                    input_bytes: 0,
                 },
             )
             .unwrap();
@@ -766,6 +841,9 @@ mod tests {
                 log_path: "a.log".into(),
                 incremental_tail: String::new(),
                 closed_at_ms: 100,
+                pty: true,
+                input_owner: Some("user".into()),
+                input_bytes: 12,
             },
             ClosedTaskRecord {
                 task_id: "job_handoff_fail".into(),
@@ -776,6 +854,9 @@ mod tests {
                 log_path: "b.log".into(),
                 incremental_tail: "error line".into(),
                 closed_at_ms: 101,
+                pty: true,
+                input_owner: Some("user".into()),
+                input_bytes: 0,
             },
         ];
         let events = format_closed_records_as_interrupt_events(&records, 0);
@@ -807,6 +888,9 @@ mod tests {
                 log_path: "/tmp/a.log".into(),
                 incremental_tail: String::new(),
                 closed_at_ms: 100,
+                pty: false,
+                input_owner: None,
+                input_bytes: 0,
             },
             ClosedTaskRecord {
                 task_id: "job_user_stop".into(),
@@ -817,6 +901,9 @@ mod tests {
                 log_path: "/tmp/a.log".into(),
                 incremental_tail: String::new(),
                 closed_at_ms: 101,
+                pty: false,
+                input_owner: None,
+                input_bytes: 0,
             },
         ];
         let events = format_closed_records_as_interrupt_events(&records, 0);

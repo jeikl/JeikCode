@@ -12,8 +12,54 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static PARTIAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn validate_id(session_id: &str) -> std::io::Result<()> {
+    super::manager::validate_session_id(session_id)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = PARTIAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "partial".into());
+    path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"))
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = unique_tmp_path(path);
+    let write_res = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_data()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp, path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialToolCall {
@@ -55,41 +101,99 @@ fn path_for(root: &Path, session_id: &str) -> PathBuf {
     root.join(format!("{session_id}.partial.json"))
 }
 
+fn sqlite_data_dir_for_partials_root(root: &Path) -> Option<PathBuf> {
+    #[cfg(feature = "codeintel")]
+    {
+        if root.file_name()?.to_str()? != "session-partials" {
+            return None;
+        }
+        return super::sqlite_engine::sqlite_data_dir_for_home(root.parent()?);
+    }
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = root;
+        None
+    }
+}
+
 pub fn save(root: &Path, partial: &PartialStream) -> std::io::Result<()> {
+    validate_id(&partial.session_id)?;
     if partial.text.is_empty() && partial.reasoning.is_empty() && partial.tool_calls.is_empty() {
         return Ok(());
     }
+    let bytes = serde_json::to_vec(partial).map_err(std::io::Error::other)?;
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        return store.save_session_doc(&partial.session_id, "partial", &bytes);
+    }
     std::fs::create_dir_all(root)?;
     let path = path_for(root, &partial.session_id);
-    let bytes = serde_json::to_vec(partial).map_err(std::io::Error::other)?;
-    // Atomic replace: a crash must leave either the previous checkpoint or the
-    // new one, never a half-written JSON document.
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&tmp, &path)
+    // Atomic replace with unique temp file so concurrent writers never clobber each other.
+    atomic_write_bytes(&path, &bytes)
 }
 
 pub fn save_global(partial: &PartialStream) -> std::io::Result<()> {
     save(&global_root(), partial)
 }
 
+fn matching_tmp_files(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let legacy_tmp = path.with_extension("json.tmp");
+    if legacy_tmp.exists() {
+        out.push(legacy_tmp);
+    }
+    let Some(parent) = path.parent() else {
+        return out;
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return out;
+    };
+    let prefix = format!(".{file_name}.");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with(".tmp") {
+                out.push(entry.path());
+            }
+        }
+    }
+    out
+}
+
+fn remove_matching_tmp_files(path: &Path) {
+    for tmp in matching_tmp_files(path) {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
 pub fn load(root: &Path, session_id: &str) -> Option<PartialStream> {
+    validate_id(session_id).ok()?;
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+        let bytes = store.load_session_doc(session_id, "partial").ok()??;
+        return serde_json::from_slice::<PartialStream>(&bytes).ok();
+    }
     let path = path_for(root, session_id);
     if let Ok(bytes) = std::fs::read(&path) {
         if let Ok(partial) = serde_json::from_slice::<PartialStream>(&bytes) {
             return Some(partial);
         }
     }
-    // A hard kill between remove(old) and rename(tmp,new) on Windows leaves the
-    // valid checkpoint in `.json.tmp`. Recover it instead of dropping the answer.
-    let tmp = path.with_extension("json.tmp");
-    let bytes = std::fs::read(tmp).ok()?;
-    serde_json::from_slice::<PartialStream>(&bytes).ok()
+    // Recover from the newest atomic temp file left by a hard kill mid-rename
+    // (supports both legacy `.json.tmp` and unique `.{name}.{pid}.{seq}.tmp`).
+    let mut tmps = matching_tmp_files(&path);
+    tmps.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    for tmp in tmps.into_iter().rev() {
+        if let Ok(bytes) = std::fs::read(&tmp) {
+            if let Ok(partial) = serde_json::from_slice::<PartialStream>(&bytes) {
+                return Some(partial);
+            }
+        }
+    }
+    None
 }
 
 pub fn load_global(session_id: &str) -> Option<PartialStream> {
@@ -104,42 +208,77 @@ fn archived_path_for(root: &Path, session_id: &str) -> PathBuf {
 /// live partial to start a fresh stream; the archived copy keeps the interrupted
 /// answer visible until display.jsonl contains it.
 pub fn archive_global(session_id: &str) -> std::io::Result<()> {
+    validate_id(session_id)?;
     let root = global_root();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(&root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        if let Some(bytes) = store.load_session_doc(session_id, "partial")? {
+            if !bytes.is_empty() {
+                store.save_session_doc(session_id, "partial_archived", &bytes)?;
+            }
+        }
+        return Ok(());
+    }
     let current = path_for(&root, session_id);
     if !current.exists() {
         return Ok(());
     }
     std::fs::create_dir_all(&root)?;
     let archived = archived_path_for(&root, session_id);
-    let tmp = archived.with_extension("json.tmp");
     let bytes = std::fs::read(&current)?;
     if bytes.is_empty() {
         return Ok(());
     }
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    let _ = std::fs::remove_file(&archived);
-    std::fs::rename(tmp, archived)
+    atomic_write_bytes(&archived, &bytes)
 }
 
 pub fn load_archived_global(session_id: &str) -> Option<PartialStream> {
-    let path = archived_path_for(&global_root(), session_id);
+    validate_id(session_id).ok()?;
+    let root = global_root();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(&root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+        let bytes = store
+            .load_session_doc(session_id, "partial_archived")
+            .ok()??;
+        return serde_json::from_slice::<PartialStream>(&bytes).ok();
+    }
+    let path = archived_path_for(&root, session_id);
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice::<PartialStream>(&bytes).ok()
 }
 
 pub fn clear_archived_global(session_id: &str) {
-    let path = archived_path_for(&global_root(), session_id);
-    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    if validate_id(session_id).is_err() {
+        return;
+    }
+    let root = global_root();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(&root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            let _ = store.delete_session_doc(session_id, "partial_archived");
+        }
+        return;
+    }
+    let path = archived_path_for(&root, session_id);
+    remove_matching_tmp_files(&path);
     let _ = std::fs::remove_file(path);
 }
 
 pub fn clear(root: &Path, session_id: &str) {
+    if validate_id(session_id).is_err() {
+        return;
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            let _ = store.delete_session_doc(session_id, "partial");
+        }
+        return;
+    }
     let path = path_for(root, session_id);
-    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    remove_matching_tmp_files(&path);
     let _ = std::fs::remove_file(path);
 }
 

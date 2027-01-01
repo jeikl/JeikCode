@@ -117,12 +117,23 @@ pub(crate) async fn acme_challenge_handler(
     }
 }
 
-/// 启动可热切换 HTTPS 的监听服务循环。
+/// 启动可热切换 HTTPS 的监听服务循环（无 CIDR 来源限制）。
 pub(crate) async fn serve_listener_with_tls(
     listener: tokio::net::TcpListener,
     router: axum::Router,
     tls: Arc<LiveTlsState>,
     shutdown_rx: Option<watch::Receiver<bool>>,
+) -> std::io::Result<()> {
+    serve_listener_with_tls_and_cidrs(listener, router, tls, shutdown_rx, None).await
+}
+
+/// 启动可热切换 HTTPS 并可选强制来源 IP CIDR 白名单的监听服务循环。
+pub(crate) async fn serve_listener_with_tls_and_cidrs(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    tls: Arc<LiveTlsState>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    allowed_cidrs: Option<Arc<Vec<crate::cidr_host::IpCidr>>>,
 ) -> std::io::Result<()> {
     let mut shutdown_fut = shutdown_rx.map(|rx| Box::pin(crate::shutdown_signal(rx)));
     loop {
@@ -147,10 +158,33 @@ pub(crate) async fn serve_listener_with_tls(
 
         let router_clone = router.clone();
         let tls_clone = tls.clone();
+        let cidrs_clone = allowed_cidrs.clone();
         tokio::spawn(async move {
-            handle_tcp_connection(stream, peer_addr, router_clone, tls_clone).await;
+            handle_tcp_connection(stream, peer_addr, router_clone, tls_clone, cidrs_clone).await;
         });
     }
+}
+
+fn peer_allowed(
+    peer_ip: std::net::IpAddr,
+    path: &str,
+    allowed_cidrs: Option<&[crate::cidr_host::IpCidr]>,
+) -> bool {
+    if path.starts_with("/.well-known/acme-challenge/") {
+        return true;
+    }
+    let Some(cidrs) = allowed_cidrs else {
+        return true;
+    };
+    cidrs.iter().any(|c| c.contains(peer_ip))
+}
+
+fn forbidden_cidr_response() -> axum::response::Response {
+    crate::json_error(
+        StatusCode::FORBIDDEN,
+        "Forbidden: source IP is not allowed by listen address CIDR rules",
+    )
+    .into_response()
 }
 
 async fn handle_tcp_connection(
@@ -158,11 +192,12 @@ async fn handle_tcp_connection(
     peer_addr: SocketAddr,
     router: axum::Router,
     tls: Arc<LiveTlsState>,
+    allowed_cidrs: Option<Arc<Vec<crate::cidr_host::IpCidr>>>,
 ) {
     let _ = stream.set_nodelay(true);
 
     let Some(server_config) = tls.active_server_config() else {
-        serve_plain_router(stream, router, false).await;
+        serve_plain_router(stream, peer_addr, router, false, allowed_cidrs).await;
         return;
     };
 
@@ -178,7 +213,7 @@ async fn handle_tcp_connection(
         let acceptor = TlsAcceptor::from(server_config);
         match acceptor.accept(stream).await {
             Ok(tls_stream) => {
-                serve_tls_router(tls_stream, router).await;
+                serve_tls_router(tls_stream, peer_addr, router, allowed_cidrs).await;
             }
             Err(err) => {
                 tracing::debug!(?err, %peer_addr, "tls handshake failed");
@@ -189,7 +224,7 @@ async fn handle_tcp_connection(
 
     // 回环连接始终放行 HTTP，确保桌面壳与本地 CLI 健康检查不被阻断
     if peer_addr.ip().is_loopback() {
-        serve_plain_router(stream, router, false).await;
+        serve_plain_router(stream, peer_addr, router, false, allowed_cidrs).await;
         return;
     }
 
@@ -198,7 +233,7 @@ async fn handle_tcp_connection(
     if head.starts_with("GET /.well-known/acme-challenge/")
         || head.starts_with("HEAD /.well-known/acme-challenge/")
     {
-        serve_plain_router(stream, router, false).await;
+        serve_plain_router(stream, peer_addr, router, false, allowed_cidrs).await;
     } else {
         serve_redirect_https(stream).await;
     }
@@ -206,12 +241,28 @@ async fn handle_tcp_connection(
 
 async fn serve_tls_router(
     stream: tokio_rustls::server::TlsStream<TcpStream>,
+    peer_addr: SocketAddr,
     router: axum::Router,
+    allowed_cidrs: Option<Arc<Vec<crate::cidr_host::IpCidr>>>,
 ) {
+    let peer_ip = crate::cidr_host::to_canonical_ip(peer_addr.ip());
     let svc = service_fn(move |mut req: Request<Incoming>| {
-        req.extensions_mut().insert(IsTlsConnection(true));
-        let inner = TowerToHyperService::new(router.clone());
-        async move { inner.call(req).await }
+        let cidrs = allowed_cidrs.clone();
+        let router = router.clone();
+        async move {
+            if !peer_allowed(
+                peer_ip,
+                req.uri().path(),
+                cidrs.as_deref().map(Vec::as_slice),
+            ) {
+                return Ok::<_, std::convert::Infallible>(forbidden_cidr_response());
+            }
+            req.extensions_mut().insert(IsTlsConnection(true));
+            req.extensions_mut()
+                .insert(crate::cidr_host::PeerIp(peer_ip));
+            let inner = TowerToHyperService::new(router);
+            inner.call(req).await
+        }
     });
     if let Err(err) = AutoConnBuilder::new(TokioExecutor::new())
         .serve_connection_with_upgrades(TokioIo::new(stream), svc)
@@ -221,13 +272,33 @@ async fn serve_tls_router(
     }
 }
 
-async fn serve_plain_router(stream: TcpStream, router: axum::Router, is_tls: bool) {
+async fn serve_plain_router(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    router: axum::Router,
+    is_tls: bool,
+    allowed_cidrs: Option<Arc<Vec<crate::cidr_host::IpCidr>>>,
+) {
+    let peer_ip = crate::cidr_host::to_canonical_ip(peer_addr.ip());
     let svc = service_fn(move |mut req: Request<Incoming>| {
-        if is_tls {
-            req.extensions_mut().insert(IsTlsConnection(true));
+        let cidrs = allowed_cidrs.clone();
+        let router = router.clone();
+        async move {
+            if !peer_allowed(
+                peer_ip,
+                req.uri().path(),
+                cidrs.as_deref().map(Vec::as_slice),
+            ) {
+                return Ok::<_, std::convert::Infallible>(forbidden_cidr_response());
+            }
+            if is_tls {
+                req.extensions_mut().insert(IsTlsConnection(true));
+            }
+            req.extensions_mut()
+                .insert(crate::cidr_host::PeerIp(peer_ip));
+            let inner = TowerToHyperService::new(router);
+            inner.call(req).await
         }
-        let inner = TowerToHyperService::new(router.clone());
-        async move { inner.call(req).await }
     });
     if let Err(err) = AutoConnBuilder::new(TokioExecutor::new())
         .serve_connection_with_upgrades(TokioIo::new(stream), svc)

@@ -1,21 +1,40 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { modelAliasLabel, modelSourceLabel, providerDisplayName } from './modelLabel.ts';
 
-test('alias prefers display_name and falls back to selection id', () => {
+test('labels ignore legacy display_name and use the wire model id', () => {
   assert.equal(
-    modelAliasLabel({ provider: 'gemini-3.8-flash-high' }),
-    'gemini-3.8-flash-high',
+    modelAliasLabel({ provider: 'legacy-selection', model: 'gemini-3.8-flash', display_name: 'old-alias' }),
+    'gemini-3.8-flash',
   );
   assert.equal(
-    modelAliasLabel({ provider: 'newapi-2/gpt-4o', display_name: 'gpt-4o' }),
+    modelAliasLabel({ provider: 'newapi-2/gpt-4o', model: 'gpt-4o', display_name: 'old-alias' }),
     'gpt-4o',
   );
   assert.equal(
-    providerDisplayName({ name: 'newapi/gpt-4o', display_name: 'gpt-4o' }),
+    providerDisplayName({ name: 'newapi/gpt-4o', model: 'gpt-4o', display_name: 'old-alias' }),
     'gpt-4o',
   );
-  assert.equal(providerDisplayName({ name: 'legacy-alias' }), 'legacy-alias');
+  assert.equal(providerDisplayName({ name: 'legacy-alias', model: '' }), 'legacy-alias');
+});
+
+test('composer provider toggle shows the right-side badge without prefixing the model name', () => {
+  const selectorSrc = readFileSync(join(process.cwd(), 'src/components/ModelSelector.tsx'), 'utf8');
+  assert.match(selectorSrc, /const showProviderBadge = isComposer && showProviderInModelLabel;/);
+  assert.match(selectorSrc, /showProviderBadge \? ' is-show-provider' : ''/);
+  assert.match(selectorSrc, /<span class="model-capsule-name">\{modelAliasLabel\(current\)\}<\/span>/);
+
+  const css = readFileSync(join(process.cwd(), 'src/styles/app.css'), 'utf8');
+  assert.match(
+    css,
+    /\.input-footer-primary\s+\.composer-model-controls\s+\.model-capsule-trigger\.is-show-provider\s+\.model-capsule-provider-badge/,
+  );
+  assert.match(
+    css,
+    /\.top-nav-model-slot\s+\.model-capsule-trigger\.is-show-provider\s+\.model-capsule-provider-badge/,
+  );
 });
 
 test('source is account/modelId', () => {

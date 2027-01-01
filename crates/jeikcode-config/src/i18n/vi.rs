@@ -5,7 +5,7 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Đã chia sẻ phiên hiện tại (đồng bộ trực tiếp với trình duyệt)".into(),
         Msg::SessionModelRequired => "Chưa cấu hình mô hình: dùng /model hoặc /provider để thêm nhà cung cấp và mô hình trước khi trò chuyện.".into(),
-        Msg::ConfigSyncIntroduction => "\n🔍 Phát hiện thay đổi cấu hình mặc định (đã bảo vệ mô hình tùy chỉnh, lựa chọn mô hình mặc định và cấp độ):\n   Các mục MCP / skills mặc định không được chọn (thường là kết nối tùy chỉnh); nhấn Space để chọn ghi đè.\n   Tệp hoặc thư mục sẽ ghi đè (↑/↓ di chuyển, [Space] chọn/bỏ chọn, [a] chọn tất cả, [Enter] cập nhật, [ESC] bỏ qua):\n".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Phát hiện thay đổi cấu hình mặc định (đã bảo vệ mô hình tùy chỉnh, lựa chọn mô hình mặc định và cấp độ):\n   Các mục MCP / skills mặc định không được chọn (thường là kết nối tùy chỉnh); nhấn Space để chọn ghi đè.\n   Tệp hoặc thư mục sẽ ghi đè (↑/↓ di chuyển, [Space] chọn/bỏ chọn, [d] xem diff, [a] chọn tất cả, [Enter] cập nhật, [ESC] bỏ qua):\n".into(),
         Msg::ConfigSyncStatus { change, description } => {
             let status = match change {
                 super::ConfigSyncChange::New => " (tệp mới)",
@@ -13,6 +13,11 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
                 super::ConfigSyncChange::Obsolete => " (đã lỗi thời/nên dọn dẹp)",
             };
             format!("{description}{status}").into()
+        },
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Nguồn: {source} -> Đích (tạo mới): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Nguồn: {source} -> Đích (ghi đè): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Đích (dọn dẹp/di chuyển): {target}").into(),
         },
         Msg::ConfigSyncUnchanged { skipped } => if skipped {
             "⏩ Đã bỏ qua cập nhật cấu hình mặc định bằng [ESC]; giữ nguyên cấu hình cục bộ.".into()
@@ -225,10 +230,20 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderStepProgress { current, total } =>
             format!("({current}/{total})").into(),
 
-        Msg::ProviderPanelTabAccounts => "Tài khoản".into(),
+        Msg::ProviderPanelTabAccounts => "Nhà cung cấp".into(),
         Msg::ProviderPanelTabModels => "Mô hình".into(),
         Msg::ProviderPanelEmptyAccounts =>
             "(Chưa có nhà cung cấp — nhấn Ctrl+A để thêm)".into(),
+        Msg::ProviderPanelTabEndpoints => "Điểm cuối".into(),
+        Msg::ProviderPanelAddEndpointRow => "+ Thêm điểm cuối".into(),
+        Msg::ProviderPanelEndpointsHint => "Enter mặc định · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab · Esc".into(),
+        Msg::ProviderPanelFilteredEndpointsHint { account } =>
+            format!("[{account}] · Enter mặc định · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab tất cả · Esc").into(),
+        Msg::ProviderPanelAddEndpointTitle => "[Thêm điểm cuối]".into(),
+        Msg::ProviderPanelEditEndpointTitle { id } =>
+            format!("[Sửa điểm cuối {id}]").into(),
+        Msg::ProviderPanelEndpointFormHint => "Space bật/tắt · Ctrl+S lưu · Esc quay lại".into(),
+        Msg::ProviderPanelEndpointSaved => "Đã lưu điểm cuối.".into(),
         Msg::ProviderPanelNoMatchingAccounts => "(Không có nhà cung cấp phù hợp)".into(),
         Msg::ProviderPanelEmptyModels =>
             "(Chưa có mô hình — nhấn Ctrl+A để thêm; lấy danh sách /models từ nhà cung cấp)".into(),
@@ -239,23 +254,30 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} mô hình{}", if count == 1 { "" } else { "" }).into(),
         Msg::ProviderPanelAddModelRow => "+ Thêm mô hình".into(),
         Msg::ProviderPanelAddProviderRow => "+ Thêm nhà cung cấp tùy chỉnh".into(),
+        Msg::ProviderPanelCustomProvider => "Nhà cung cấp tùy chỉnh".into(),
         Msg::ProviderPanelAccountsHint =>
-            "Lọc · ↑↓ chọn · ↵ mô hình · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab chuyển · Esc đóng".into(),
+            "Ctrl+A thêm · Enter/Ctrl+E sửa · Ctrl+Dx2 xóa · Tab · Esc".into(),
         Msg::ProviderPanelModelsHint =>
-            "Lọc · ↑↓ chọn · ↵ mặc định/thêm · Ctrl+A thêm + lấy danh sách từ nhà cung cấp · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab chuyển · Esc đóng".into(),
+            "Enter mặc định · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab · Esc".into(),
         Msg::ProviderPanelFilteredModelsHint { account } =>
-            format!("[{account}] · ↑↓ chọn · ↵ mặc định/thêm · Ctrl+A thêm + lấy danh sách từ nhà cung cấp · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab tất cả · Esc đóng").into(),
+            format!("[{account}] · Enter mặc định · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab tất cả · Esc").into(),
         Msg::ProviderPanelModelSaved { model } => format!("Đã lưu mô hình \"{model}\".").into(),
         Msg::ProviderPanelImageDirectWhileVlSet => {
             "Ảnh được gửi đến mô hình này; tắt đầu vào ảnh để dùng VL.".into()
         }
         Msg::ProviderPanelAddTitle => "[Thêm nhà cung cấp]".into(),
         Msg::ProviderPanelEditAccountTitle { account } =>
-            format!("[Sửa tài khoản {account}]").into(),
+            format!("[Sửa nhà cung cấp {account}]").into(),
         Msg::ProviderPanelAddModelTitle => "[Thêm mô hình]".into(),
         Msg::ProviderPanelEditModelTitle => "[Sửa mô hình]".into(),
         Msg::ProviderPanelFieldVendor => "Nhà cung cấp".into(),
-        Msg::ProviderPanelFieldAccount => "Tài khoản".into(),
+        Msg::ProviderPanelFieldProvider => "Nhà cung cấp".into(),
+        Msg::ProviderPanelFieldAccount => "Nhà cung cấp".into(),
+        Msg::ProviderPanelFieldEndpoint => "Điểm cuối".into(),
+        Msg::ProviderPanelFieldEndpoints { count } => format!("Điểm cuối ({count})").into(),
+        Msg::ProviderPanelEndpointCount { count } => format!("{count} điểm cuối").into(),
+        Msg::ProviderPanelEndpointFullUrl => "Tùy chỉnh".into(),
+        Msg::ProviderPanelSaveButton => "Lưu".into(),
         Msg::ProviderPanelFieldName => "Tên".into(),
         Msg::ProviderPanelFieldProtocol => "Giao thức".into(),
         Msg::ProviderPanelRequired => "(bắt buộc)".into(),
@@ -270,31 +292,41 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelCapabilitySourceModelsDev => "Thống nhất từ danh mục".into(),
         Msg::ProviderPanelCapabilitySourceNameInference => "Suy luận từ tên".into(),
         Msg::ProviderPanelCapabilitySourceUnknown => "Chưa phát hiện".into(),
-        Msg::ProviderPanelFieldSupportsVision => "Hỗ trợ đầu vào ảnh?".into(),
+        Msg::ProviderPanelFieldSupportsVision => "Đầu vào ảnh".into(),
         Msg::ProviderPanelVisionYes => "Có [✓]".into(),
         Msg::ProviderPanelVisionNo => "Không [ ]".into(),
-        Msg::ProviderPanelFieldReasoningModel => "Là mô hình suy luận?".into(),
-        Msg::ProviderPanelFieldReasoningHistory => "Bao gồm lịch sử suy luận?".into(),
+        Msg::ProviderPanelFieldSupportsVideo => "Hỗ trợ đầu vào video?".into(),
+        Msg::ProviderPanelFieldSupportsAudio => "Hỗ trợ đầu vào âm thanh?".into(),
+        Msg::ProviderPanelFieldSupportsRichMedia => "Hỗ trợ tài liệu và đa phương tiện?".into(),
+        Msg::ProviderPanelFieldReasoningModel => "Mô hình suy luận".into(),
+        Msg::ProviderPanelFieldReasoningHistory => "Lịch sử suy luận".into(),
         Msg::ProviderPanelReasoningYes => "Có [✓]".into(),
         Msg::ProviderPanelReasoningNo => "Không [ ]".into(),
         Msg::ProviderPanelFieldMakeDefault => "Đặt làm mặc định".into(),
-        Msg::ProviderPanelSwitchHint => "←→ để chuyển".into(),
+        Msg::ProviderPanelSwitchHint => "".into(),
+        Msg::ProviderPanelSearchHint => "Enter".into(),
+        Msg::ProviderPanelPickProviderTitle => "Chọn nhà cung cấp".into(),
+        Msg::ProviderPanelPickAccountTitle => "Chọn nhà cung cấp".into(),
+        Msg::ProviderPanelPickEndpointTitle => "Chọn điểm cuối".into(),
+        Msg::ProviderPanelSelectHint => "Enter xác nhận · Esc quay lại".into(),
+        Msg::ProviderPanelEnterSearch => "Enter tìm".into(),
+        Msg::ProviderPanelNoMatches => "Không có mục phù hợp".into(),
         Msg::ProviderPanelEnvHint { env } => format!("để trống để dùng ${env}").into(),
         Msg::ProviderPanelDefaultValue => "tự động đề xuất".into(),
         Msg::ProviderPanelKeepOriginal => "để trống để giữ giá trị hiện tại".into(),
-        Msg::ProviderPanelProviderFormHint => "Tab/↵ mục tiếp theo (↵ ở mục cuối để lưu)  ←→ nhà cung cấp  Space chọn  Esc quay lại".into(),
-        Msg::ProviderPanelAccountFormHint => "Tab/↵ mục tiếp theo (↵ ở mục cuối để lưu)  Esc quay lại".into(),
-        Msg::ProviderPanelAddAccountHint => "Tab/↵ mục tiếp theo (↵ ở mục cuối để lưu)  ←→ giao thức  Esc quay lại  (bắt buộc tên; thêm mô hình ở tab Mô hình)".into(),
-        Msg::ProviderPanelEditAccountLockedHint => "Tab/↵ mục tiếp theo (↵ ở mục cuối để lưu)  Esc quay lại  (giao thức nhà cung cấp đã khóa)".into(),
-        Msg::ProviderPanelEditAccountHint => "Tab/↵ mục tiếp theo (↵ ở mục cuối để lưu)  ←→ giao thức  Esc quay lại".into(),
+        Msg::ProviderPanelProviderFormHint => "Space bật/tắt · Esc quay lại".into(),
+        Msg::ProviderPanelAccountFormHint => "Esc quay lại".into(),
+        Msg::ProviderPanelAddAccountHint => "Space bật/tắt · Ctrl+N thêm · Ctrl+D xóa · Ctrl+S lưu · Esc quay lại".into(),
+        Msg::ProviderPanelEditAccountLockedHint => "Space bật/tắt · Ctrl+S lưu · Esc quay lại".into(),
+        Msg::ProviderPanelEditAccountHint => "Space bật/tắt · Ctrl+N thêm · Ctrl+D xóa · Ctrl+S lưu · Esc quay lại".into(),
         Msg::ProviderPanelAccountNeedsKeyHint => "(nhà cung cấp này chưa được định cấu hình)".into(),
-        Msg::ProviderPanelModelFormHint => "Tự động tải danh sách từ nhà cung cấp · nhập để lọc · ↑↓ chọn · Tab/↵ điền · ←→ đổi tài khoản (khi trống) · Space bật/tắt · ↵ ở mục cuối để lưu · Esc quay lại".into(),
-        Msg::ProviderPanelModelPlaceholder => "(tự động đề xuất)".into(),
+        Msg::ProviderPanelModelFormHint => "Space bật/tắt · Ctrl+S lưu · Esc quay lại".into(),
+        Msg::ProviderPanelModelPlaceholder => "—".into(),
         Msg::ProviderPanelUpstreamListLabel => "Mô hình từ nhà cung cấp".into(),
-        Msg::ProviderPanelUpstreamPickHint => "↑↓ chọn · Tab/↵ điền".into(),
+        Msg::ProviderPanelUpstreamPickHint => "Tab/Enter".into(),
         Msg::ProviderPanelUpstreamLoading => "đang tải…".into(),
         Msg::ProviderPanelUpstreamLoaded { n } =>
-            format!("Đã tải {n} mô hình từ nhà cung cấp · gõ để lọc · ↑↓ chọn · Tab/↵ điền").into(),
+            format!("{n} mô hình").into(),
         Msg::ProviderPanelUpstreamEmpty =>
             "Danh mục của nhà cung cấp trống — nhập mã mô hình".into(),
         Msg::ProviderPanelUpstreamFailed { error } =>
@@ -302,6 +334,16 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelUpstreamNoUrl =>
             "Không có URL của nhà cung cấp — nhập mã mô hình".into(),
         // ── Model picker ──
+        Msg::ModelPickerTitle => "Chọn mô hình".into(),
+        Msg::ModelPickerSearchPlaceholder => "Tìm theo mô hình, nhà cung cấp hoặc loại…".into(),
+        Msg::ModelsManagerTitle => "Quản lý mô hình".into(),
+        Msg::ModelsManagerHint => "Enter sửa · Ctrl+A thêm · Ctrl+D xóa · Esc quay lại".into(),
+        Msg::ModelsAddNewRow => "+ Thêm mô hình mới".into(),
+        Msg::ModelsDeleteConfirmTitle => "Xóa mô hình".into(),
+        Msg::ModelsDeleteConfirmBody { provider, model } =>
+            format!("Xóa {provider} · {model}?").into(),
+        Msg::ModelsDeleteConfirmYes => "Xóa".into(),
+        Msg::ModelsDeleteConfirmNo => "Hủy".into(),
         Msg::ModelPickerNoModelsConfigured =>
             "(chưa cấu hình mô hình — dùng /provider để thêm)".into(),
         Msg::ModelPickerNoModelsMatch => "(không có mô hình phù hợp)".into(),
@@ -425,7 +467,8 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             "/webui  mở phiên đồng bộ trong trình duyệt".into(),
 
         Msg::WelcomeTipsHeading => "Mẹo bắt đầu".into(),
-        Msg::WelcomeTipProvider => "thêm mô hình".into(),
+        Msg::WelcomeTipProvider => "quản lý nhà cung cấp".into(),
+        Msg::WelcomeTipModels => "quản lý mô hình".into(),
         Msg::WelcomeTipModel => "đặt mô hình mặc định".into(),
         Msg::WelcomeTipResume => "xem lịch sử phiên".into(),
         Msg::WelcomeTipSetup => "thiết lập đề xuất trong một bước".into(),
@@ -864,7 +907,7 @@ Msg::CmdDescSetup => "Khởi tạo lại JeikCode".into(),
         Msg::CmdDescResume => "Liệt kê và chuyển giữa các phiên (bí danh: dùng /sessions)".into(),
         Msg::CmdDescRename => "Đổi tên phiên hiện tại".into(),
         Msg::CmdDescModel => "Chuyển mô hình".into(),
-        Msg::CmdDescModelAdd => "Thêm mô hình".into(),
+        Msg::CmdDescModelAdd => "Quản lý mô hình".into(),
         Msg::CmdDescProvider => "Thêm nhà cung cấp".into(),
         Msg::CmdDescStatus => "Hiển thị trạng thái phiên".into(),
         Msg::CmdDescConfig => "Hiển thị đường dẫn cấu hình".into(),
@@ -946,7 +989,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::GuideMenuTip => "   Mẹo: nhập /guide <câu hỏi của bạn> để nhận trả lời cụ thể.   Ví dụ: /guide Cách đặt mô hình mặc định ".into(),
         Msg::GuideMenuDocUrl => "".into(),
         Msg::CmdGuideFallbackPrompt { question } => format!(
-            "Trả lời câu hỏi cách dùng/cấu hình JeikCode của người dùng. TRƯỚC TIÊN gọi công cụ `jeikcode_config_guide` với `topic` phù hợp nhất (overview, prompts, models, mcp, skills, thesaurus, tools, directories, project, updates, hoặc all). SAU ĐÓ trả lời ngắn gọn bằng ngôn ngữ của người dùng, chỉ dựa trên kết quả công cụ. Không bịa thiết lập và không quảng bá kho kỹ năng bên thứ ba.\n\nCâu hỏi của người dùng: {question}"
+            "Trả lời câu hỏi cách dùng/cấu hình JeikCode của người dùng. TRƯỚC TIÊN gọi công cụ `jeikcode_config_guide` với `topic` phù hợp nhất (overview, prompts, models, mcp, codeexplore, tools, project, updates, session, hoặc all). SAU ĐÓ trả lời ngắn gọn bằng ngôn ngữ của người dùng, chỉ dựa trên kết quả công cụ. Không bịa thiết lập và không quảng bá kho kỹ năng bên thứ ba.\n\nCâu hỏi của người dùng: {question}"
         ).into(),
         Msg::CmdGuideInstalling => "Đang chuẩn bị trả lời hướng dẫn, vui lòng chờ...".into(),
         Msg::CmdGuideAutoInstall => "Chưa cài kỹ năng hỏi tùy chọn — dùng hướng dẫn tích hợp.".into(),
@@ -1029,6 +1072,8 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CtxProvider => "Nhà cung cấp".into(),
         Msg::CtxCtxName => "ngữ cảnh".into(),
         Msg::CtxLabelSystemPrompt => "Chỉ dẫn hệ thống".into(),
+        Msg::CtxLabelSkillsPrompt => "Lời nhắc kỹ năng".into(),
+        Msg::CtxLabelMcpPrompt => "Lời nhắc MCP".into(),
         Msg::CtxLabelToolDefs => "Định nghĩa công cụ".into(),
         Msg::CtxLabelColdZone => "Vùng lạnh".into(),
         Msg::CtxLabelMessages => "Tin nhắn".into(),
@@ -1041,6 +1086,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CompactStarting => "(đang thu gọn bằng tóm tắt LLM...)\n".into(),
         Msg::CompactInterrupted =>
             "(thu gọn bị gián đoạn — môi trường lập trình đã thay đổi hoặc dừng)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("Cửa sổ ngữ cảnh của mô hình đích ({window}) quá nhỏ cho chỉ dẫn hệ thống, định nghĩa công cụ và phần tóm tắt (~{overhead}). Đã tạm dừng tự động thu gọn; hãy tăng cửa sổ, chuyển sang mô hình lớn hơn hoặc tạo phiên mới.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Đã thu gọn bằng mô hình trước đó ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync =>
             "Không thể thu gọn khi đồng bộ trực tiếp đang bật; chạy /sync off trước".into(),
         Msg::CompactUnavailableDuringResync =>
@@ -1229,6 +1278,8 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CliAboutMcpLogin => "Hoàn tất đăng nhập OAuth cho máy chủ MCP từ xa".into(),
         Msg::CliAboutMcpLogout => "Xóa thông tin OAuth đã lưu cho máy chủ MCP từ xa".into(),
         Msg::CliHelpContinue => "Tiếp tục phiên trước thay vì bắt đầu phiên mới".into(),
+        Msg::CliHelpResume => "Tiếp tục một phiên cụ thể theo ID (hoặc \"latest\")".into(),
+        Msg::CliHelpInitialPrompt => "Mở giao diện tương tác và gửi ngay lời nhắc ban đầu".into(),
         Msg::CliHelpProvider => "Nhà cung cấp sử dụng (ghi đè mặc định cấu hình)".into(),
         Msg::CliHelpModel => "Mô hình sử dụng (ghi đè mô hình nhà cung cấp trong cấu hình)".into(),
         Msg::CliHelpLang => "Đặt ngôn ngữ giao diện (ví dụ en, vi-VN, vi, zh-CN, zh)".into(),

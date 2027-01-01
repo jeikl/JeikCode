@@ -27,12 +27,6 @@ pub struct ProviderCompatOptions {
     /// 工具参数 Schema 投影方言（`"default"` | `"gemini"` | `"moonshot"` | `"none"`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_schema_sanitizer: Option<String>,
-    /// 额外附加到 HTTP 请求的自定义 Header（键大小写原样透传）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_headers: Option<BTreeMap<String, String>>,
-    /// 额外合并到请求体顶层的自定义 JSON 字段（仅对象值参与合并）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_body: Option<serde_json::Value>,
     /// 用户模型级 override：关闭思考时使用/探测到的 wire 值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_off_wire: Option<String>,
@@ -45,6 +39,20 @@ pub struct ProviderCompatOptions {
     /// 用户模型级 override：严格网关是否要求 assistant 历史必须携带 reasoning 字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_require_assistant_field: Option<bool>,
+    /// 是否将 `base_url` 作为完整请求 URL 原样使用，不再自动补全协议路径或版本前缀。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_url: Option<bool>,
+    /// OpenAI Responses / Chat 可选请求级缓存 TTL（`"24h"` 写入 `prompt_cache_retention`，其余值写入 `prompt_cache_options.ttl`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
+    /// 额外附加到 HTTP 请求的自定义 Header（键大小写原样透传）。
+    /// 必须放在所有标量字段之后，避免 `toml` 序列化触发 value-after-table 错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 额外合并到请求体顶层的自定义 JSON 字段（仅对象值参与合并）。
+    /// 必须放在所有标量字段之后，避免 `toml` 序列化触发 value-after-table 错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Value>,
 }
 
 impl ProviderCompatOptions {
@@ -112,6 +120,11 @@ impl ProviderCompatOptions {
             reasoning_require_assistant_field: override_opts
                 .reasoning_require_assistant_field
                 .or(self.reasoning_require_assistant_field),
+            full_url: override_opts.full_url.or(self.full_url),
+            prompt_cache_ttl: override_opts
+                .prompt_cache_ttl
+                .clone()
+                .or_else(|| self.prompt_cache_ttl.clone()),
         }
     }
 }
@@ -236,6 +249,30 @@ pub struct ProviderConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_vision: Option<bool>,
+    /// 该模型是否支持视频输入（TOML 键为 `video_input`，兼容别名 `supports_video`）。
+    #[serde(
+        default,
+        rename = "video_input",
+        alias = "supports_video",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_video: Option<bool>,
+    /// 该模型是否支持音频输入（TOML 键为 `audio_input`，兼容别名 `supports_audio`）。
+    #[serde(
+        default,
+        rename = "audio_input",
+        alias = "supports_audio",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_audio: Option<bool>,
+    /// 该模型是否支持 PDF/文档/富媒体输入（TOML 键为 `rich_media_input`，兼容别名 `supports_rich_media`）。
+    #[serde(
+        default,
+        rename = "rich_media_input",
+        alias = "supports_rich_media",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_rich_media: Option<bool>,
     /// Whether this model is a reasoning / thinking model that requires echoing
     /// reasoning content or thinking blocks on subsequent turns.
     /// `None` = unset (auto-detected from model name and base URL).
@@ -387,17 +424,25 @@ pub fn default_reasoning_effort_for(model: &str) -> Option<String> {
 /// [`super::provider_preset`]) or a custom-compatible preset. One account can
 /// back many [`ModelProfileConfig`]s, so two models from the same vendor no
 /// longer duplicate `type` / `base_url` / `api_key`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderAccountConfig {
     /// Preset id or custom protocol preset (`openai-compatible` /
     /// `anthropic-compatible` / `responses-compatible` / `gemini-compatible`).
     pub provider: String,
+    /// Optional default protocol override for endpoints that do not specify one.
+    /// Provider identity and wire protocol are deliberately independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Default endpoint used by models that do not select one explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Overrides the preset's default base URL. Required for custom-compatible
-    /// providers (which have no preset default).
+    /// Compatibility default endpoint URL. New configurations should prefer an
+    /// explicit [`ProviderEndpointConfig`] so one account can back several
+    /// protocol/endpoint combinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +461,28 @@ pub struct ProviderAccountConfig {
     pub ephemeral: bool,
 }
 
+/// A concrete protocol endpoint backed by one provider account.
+///
+/// The account owns identity and credentials; the endpoint owns protocol and
+/// connection details. Multiple endpoints may reference the same account, which
+/// lets one API key serve different protocols or base URLs without duplication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderEndpointConfig {
+    pub account: String,
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_tls_verify: bool,
+    /// Endpoint-level compatibility options. Account values remain the base and
+    /// model-level values still win when a request is resolved.
+    #[serde(flatten, default)]
+    pub compat: ProviderCompatOptions,
+}
+
 /// A model *profile*: a selectable model plus its model-specific behavior (new
 /// schema, design §3.3). `account` references a [`ProviderAccountConfig`]; the
 /// profile owns only per-model limits, so an account can expose several models.
@@ -423,6 +490,10 @@ pub struct ProviderAccountConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelProfileConfig {
     pub account: String,
+    /// Optional explicit endpoint. When absent, the account's compatibility
+    /// default endpoint is resolved from `protocol` + `base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// Wire model name sent to the provider (kept separate from the selection id
     /// so aliases / deployment names are supported).
     pub model: String,
@@ -432,8 +503,10 @@ pub struct ModelProfileConfig {
     /// design §14.5). Projected from a legacy provider's `system_prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
-    #[serde(default = "default_context_window")]
-    pub context_window: usize,
+    /// Explicit context-window override. `None` keeps the value sparse so
+    /// protocol defaults and model capability recommendations can evolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
     /// Per-model capability rank for the `task` subagent's strong/weak routing
@@ -463,6 +536,30 @@ pub struct ModelProfileConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_vision: Option<bool>,
+    /// 该模型是否支持视频输入（TOML 键为 `video_input`，兼容别名 `supports_video`）。
+    #[serde(
+        default,
+        rename = "video_input",
+        alias = "supports_video",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_video: Option<bool>,
+    /// 该模型是否支持音频输入（TOML 键为 `audio_input`，兼容别名 `supports_audio`）。
+    #[serde(
+        default,
+        rename = "audio_input",
+        alias = "supports_audio",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_audio: Option<bool>,
+    /// 该模型是否支持 PDF/文档/富媒体输入（TOML 键为 `rich_media_input`，兼容别名 `supports_rich_media`）。
+    #[serde(
+        default,
+        rename = "rich_media_input",
+        alias = "supports_rich_media",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_rich_media: Option<bool>,
     /// Whether this model is a reasoning / thinking model.
     #[serde(
         default,
@@ -489,7 +586,9 @@ pub struct ModelProfileConfig {
 pub struct ResolvedModelConfig {
     pub selection_id: String,
     pub account_id: String,
-    /// Preset id (or custom protocol id) the account referenced.
+    /// Explicit endpoint id, when the model selected one.
+    pub endpoint_id: Option<String>,
+    /// Provider definition id (or legacy provider id).
     pub provider_id: String,
     /// Wire protocol string the provider factory dispatches on.
     pub provider_type: String,
@@ -497,6 +596,8 @@ pub struct ResolvedModelConfig {
     pub api_key: Option<String>,
     pub model: String,
     pub context_window: usize,
+    /// Explicit persisted override, when the user pinned one.
+    pub context_window_override: Option<usize>,
     pub max_tokens: Option<usize>,
     pub system_prompt: Option<String>,
     pub user_agent: Option<String>,
@@ -512,9 +613,26 @@ pub struct ResolvedModelConfig {
     pub pricing: Option<ProviderPricing>,
     /// Explicit config value (may be `None` when unset).
     pub supports_vision: Option<bool>,
+    /// 显式配置的视频输入能力（未设置时为 `None`）。
+    pub supports_video: Option<bool>,
+    /// 显式配置的音频输入能力（未设置时为 `None`）。
+    pub supports_audio: Option<bool>,
+    /// 显式配置的文档/富媒体输入能力（未设置时为 `None`）。
+    pub supports_rich_media: Option<bool>,
     /// Explicit config value (may be `None` when unset).
     pub reasoning_model: Option<bool>,
     /// 合并账号级与模型级后的通用协议兼容旋钮。
+    pub compat: ProviderCompatOptions,
+}
+
+/// Fully resolved connection facts for one account endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedEndpoint {
+    pub id: Option<String>,
+    pub protocol: String,
+    pub base_url: Option<String>,
+    pub user_agent: Option<String>,
+    pub skip_tls_verify: bool,
     pub compat: ProviderCompatOptions,
 }
 
@@ -523,6 +641,7 @@ impl std::fmt::Debug for ResolvedModelConfig {
         f.debug_struct("ResolvedModelConfig")
             .field("selection_id", &self.selection_id)
             .field("account_id", &self.account_id)
+            .field("endpoint_id", &self.endpoint_id)
             .field("provider_id", &self.provider_id)
             .field("provider_type", &self.provider_type)
             .field("base_url", &self.base_url)
@@ -562,6 +681,9 @@ impl ResolvedModelConfig {
             capable_model: self.capable_model,
             pricing: self.pricing,
             supports_vision: self.supports_vision,
+            supports_video: self.supports_video,
+            supports_audio: self.supports_audio,
+            supports_rich_media: self.supports_rich_media,
             reasoning_model: self.reasoning_model,
             compat: self.compat.clone(),
         }
@@ -978,6 +1100,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1011,6 +1136,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1128,6 +1256,27 @@ output_per_million = 0
     }
 
     #[test]
+    fn multimodal_input_flags_round_trip_with_aliases() {
+        let profile: ModelProfileConfig = toml::from_str(
+            r#"
+            account = "google"
+            model = "gemini-2.5-pro"
+            video_input = true
+            audio_input = false
+            supports_rich_media = true
+            "#,
+        )
+        .expect("parse multimodal profile");
+        assert_eq!(profile.supports_video, Some(true));
+        assert_eq!(profile.supports_audio, Some(false));
+        assert_eq!(profile.supports_rich_media, Some(true));
+        let rendered = toml::to_string(&profile).expect("serialize");
+        assert!(rendered.contains("video_input = true"));
+        assert!(rendered.contains("audio_input = false"));
+        assert!(rendered.contains("rich_media_input = true"));
+    }
+
+    #[test]
     fn gemini_major_version_reads_3_plus_and_2_5() {
         assert_eq!(gemini_major_version("gemini-2.5-flash"), Some(2));
         assert_eq!(gemini_major_version("gemini-live-2.5-flash"), Some(2));
@@ -1174,6 +1323,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1227,6 +1379,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1259,6 +1414,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1291,6 +1449,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1305,6 +1466,9 @@ output_per_million = 0
             model = "custom-model"
             base_url = "https://proxy.example/v1"
             supports_vision = true
+            supports_video = true
+            supports_audio = false
+            supports_rich_media = true
             is_reasoning_model = true
             coalesce_system = false
             supports_strict_mode = false
@@ -1313,6 +1477,8 @@ output_per_million = 0
             max_tokens_field = "max_completion_tokens"
             auth_mode = "bearer"
             tool_schema_sanitizer = "gemini"
+            reasoning_require_assistant_field = true
+            full_url = true
 
             [extra_headers]
             X-Custom = "abc"
@@ -1358,10 +1524,18 @@ output_per_million = 0
 
         // 确保序列化回 TOML 不会触发 value-after-table 错误，且能完整反序列化回来。
         let serialized = toml::to_string(&cfg).expect("serialize compat + pricing toml");
+        assert!(serialized.contains("video_input = true"));
+        assert!(serialized.contains("audio_input = false"));
+        assert!(serialized.contains("rich_media_input = true"));
+        assert!(serialized.contains("full_url = true"));
+        assert!(serialized.contains("reasoning_require_assistant_field = true"));
         let reparsed: ProviderConfig = toml::from_str(&serialized).expect("reparse");
         assert_eq!(reparsed.compat, cfg.compat);
         assert_eq!(reparsed.pricing, cfg.pricing);
         assert_eq!(reparsed.supports_vision, Some(true));
+        assert_eq!(reparsed.supports_video, Some(true));
+        assert_eq!(reparsed.supports_audio, Some(false));
+        assert_eq!(reparsed.supports_rich_media, Some(true));
         assert_eq!(reparsed.reasoning_model, Some(true));
     }
 

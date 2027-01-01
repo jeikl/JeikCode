@@ -90,10 +90,6 @@ const COMMAND_ALIASES: &[(&str, &str)] = &[
     ("continue", "sessions"),
     // Keep `/exit` working while presenting one canonical quit command.
     ("exit", "quit"),
-    // `/modeladd`, `/model-add`, `/models-add` alias to `/modelsadd`.
-    ("modeladd", "modelsadd"),
-    ("model-add", "modelsadd"),
-    ("models-add", "modelsadd"),
 ];
 
 /// Resolve an alias to its canonical command name (ASCII case-insensitive).
@@ -132,16 +128,7 @@ pub fn command_display_name(canonical: &str) -> String {
 /// onboarding + daily-driver commands instead of dumping the full registry in
 /// declaration order.
 pub const DEFAULT_SLASH_RECOMMENDATIONS: &[&str] = &[
-    "webui",
-    "provider",
-    "modelsadd",
-    "model",
-    "new",
-    "sessions",
-    "init",
-    "tokens",
-    "tasks",
-    "setup",
+    "webui", "provider", "models", "model", "new", "sessions", "init", "tokens", "tasks", "setup",
 ];
 
 const BUILTIN_COMMANDS: &[Command] = &[
@@ -153,7 +140,7 @@ const BUILTIN_COMMANDS: &[Command] = &[
     Command { name: "setup",      desc: "Re-initialize JeikCode", needs_args: false, hidden: false },
     Command { name: "rename",  desc: "Rename current session", needs_args: true, hidden: false },
     Command { name: "model",   desc: "Switch model", needs_args: false, hidden: false },
-    Command { name: "modelsadd", desc: "Add a model", needs_args: false, hidden: false },
+    Command { name: "models", desc: "Manage models (edit, add, delete)", needs_args: false, hidden: false },
     Command { name: "provider", desc: "Add a provider", needs_args: false, hidden: false },
     Command { name: "proxy",   desc: "Switch outbound proxy mode", needs_args: false, hidden: false },
     Command { name: "status",  desc: "Show session status", needs_args: false, hidden: false },
@@ -249,7 +236,7 @@ pub fn cmd_desc_i18n(name: &str) -> Option<std::borrow::Cow<'static, str>> {
         "continue" => Msg::CmdDescSessions,
         "rename" => Msg::CmdDescRename,
         "model" => Msg::CmdDescModel,
-        "modelsadd" | "modeladd" | "model-add" | "models-add" => Msg::CmdDescModelAdd,
+        "models" => Msg::CmdDescModelAdd,
         "provider" => Msg::CmdDescProvider,
         "status" => Msg::CmdDescStatus,
         "tasks" => Msg::CmdDescTasks,
@@ -455,7 +442,7 @@ mod tests {
     fn display_name_shows_canonical_command_only() {
         assert_eq!(command_display_name("sessions"), "sessions");
         assert_eq!(command_display_name("quit"), "quit");
-        assert_eq!(command_display_name("modelsadd"), "modelsadd");
+        assert_eq!(command_display_name("models"), "models");
         assert_eq!(command_display_name("new"), "new");
         assert_eq!(command_display_name("clear"), "clear");
         assert_eq!(command_display_name("model"), "model");

@@ -1,0 +1,15 @@
+分析, 解析, 检查 = analyze, analyse, analysis, inspect, examine
+函数, 方法, 过程 = function, procedure, method, routine
+二进制, 可执行文件 = binary, executable, pe, image
+反编译, 反汇编 = decompile, decompiler, disassemble, pseudocode
+搜索, 查找, 检索 = search, find, lookup, query
+读取, 加载 = read, load, fetch, get
+截图, 屏幕截图 = screenshot, screen, capture
+进程, 运行进程 = process, processes, pid
+地址, 内存地址 = address, rva, va, pointer
+字符串, 文本 = string, text, literals
+创建, 新增 = create, add, new
+删除, 移除 = delete, remove, drop
+修改, 更新 = edit, update, patch, modify
+调用, 执行 = call, invoke, execute, run
+配置, 设置 = config, configuration, settings

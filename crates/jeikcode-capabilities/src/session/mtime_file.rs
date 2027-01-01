@@ -28,6 +28,21 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CachedBody>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Non-blocking summary of mtime-cached hot-reload files.
+pub fn cache_stats_json() -> serde_json::Value {
+    let Ok(guard) = cache().try_lock() else {
+        return serde_json::json!({ "contended": true });
+    };
+    let bytes: u64 = guard
+        .values()
+        .map(|v| v.body.as_deref().map_or(0, str::len) as u64)
+        .sum();
+    serde_json::json!({
+        "entries": guard.len(),
+        "bytes": bytes,
+    })
+}
+
 fn stamp(path: &Path) -> FileStamp {
     match std::fs::metadata(path) {
         Ok(md) if md.is_file() => FileStamp {

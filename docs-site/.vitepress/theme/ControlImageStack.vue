@@ -10,21 +10,21 @@ const { open, register } = useProductLightbox()
 
 const shots = computed(() => [
   {
-    src: '/images/product/prompt-customization.png',
+    src: '/images/product/prompt-customization.png?v=2',
     alt: m.value.promptsShotTitle,
     title: m.value.promptsShotTitle,
     description: m.value.promptsShotDesc,
   },
   {
-    src: '/images/product/mcp-configuration.png',
+    src: '/images/product/mcp-configuration.png?v=2',
     alt: 'JeikCode MCP configuration',
     title: 'MCP',
     description: m.value.mcpShotDesc,
   },
   {
-    src: '/images/product/skills-management.png',
-    alt: 'JeikCode Skills management',
-    title: 'Skills',
+    src: '/images/product/context-compact.png?v=2',
+    alt: 'JeikCode Context & Compact settings',
+    title: 'Context & Compact',
     description: m.value.skillsShotDesc,
   },
 ])

@@ -373,6 +373,7 @@ pub async fn run(
     startup_notice: Option<String>,
     dangerously_skip_permissions: bool,
     is_admin: bool,
+    initial_prompt: Option<String>,
 ) -> Result<()> {
     let tui_start = std::time::Instant::now();
     let SpawnedRuntime {
@@ -571,6 +572,18 @@ pub async fn run(
     // need that — no browser handoff there — so it stays as a plain
     // JoinHandle held separately.
     let (input_tx, input_rx) = mpsc::unbounded_channel();
+    if config.active_provider(None).is_ok() {
+        if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
+            let _ = input_tx.send(input::InputEvent::Paste(prompt));
+            let enter = crossterm::event::KeyEvent {
+                code: crossterm::event::KeyCode::Enter,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+                kind: crossterm::event::KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::NONE,
+            };
+            let _ = input_tx.send(input::InputEvent::Key(enter));
+        }
+    }
     let mut reader_handle: Option<reader::ReaderHandle> = None;
     let mut pipe_reader: Option<std::thread::JoinHandle<()>> = None;
     if caps.raw_mode {
@@ -802,6 +815,7 @@ pub async fn run(
             std::sync::Mutex::new(std::collections::HashSet::new()),
         ),
         native_tools: std::collections::HashMap::new(),
+        streaming_tool_names: std::collections::HashMap::new(),
         shutdown_deadline: None,
         runtime_spawn_override,
         bg_manager,

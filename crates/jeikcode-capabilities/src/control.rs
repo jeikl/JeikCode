@@ -47,12 +47,21 @@ pub struct CapItem {
     pub global_disabled: bool,
     /// Disabled via the PROJECT scope file.
     pub project_disabled: bool,
+    /// Explicit project-level override (`Some(true)` = disabled, `Some(false)` = enabled,
+    /// `None` = inherit global).
+    pub project_override: Option<bool>,
     /// The state the runtime actually applies (project overrides global when the
     /// project declares the item; otherwise the global state stands).
     pub effective_disabled: bool,
     /// Skills only: the folder that owns the skill (for "reveal in file explorer").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    /// Owning config scope (`"global"` or `"workspace"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_scope: Option<&'static str>,
+    /// Added/updated epoch-ms timestamp when available (used for newest-first sorting).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 /// Every configured MCP server with its per-scope disabled state. Empty when the `mcp`
@@ -70,8 +79,15 @@ pub fn mcp_items(project_dir: &Path) -> Vec<CapItem> {
                 description: state.description,
                 global_disabled: state.global_disabled,
                 project_disabled: state.project_disabled,
+                project_override: state.project_override,
                 effective_disabled: state.effective_disabled,
                 dir: None,
+                source_scope: Some(if state.defined_project {
+                    "workspace"
+                } else {
+                    "global"
+                }),
+                updated_at: state.updated_at,
             })
             .collect()
     }

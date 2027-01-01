@@ -30,13 +30,17 @@ register([props])
 <style scoped>
 .product-shot {
   position: relative;
-  display: block;
-  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
   padding: 0;
   overflow: hidden;
   border: 1px solid var(--home-border-strong);
   border-radius: 16px;
-  background: #0b0d14;
+  background: transparent;
   box-shadow: var(--home-panel-shadow);
   cursor: zoom-in;
   transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -48,11 +52,11 @@ register([props])
 
 .product-shot img {
   display: block;
-  width: 100%;
+  width: auto;
+  max-width: 100%;
   height: auto;
-  aspect-ratio: 2.09 / 1;
-  object-fit: cover;
-  object-position: top;
+  max-height: 560px;
+  object-fit: contain;
 }
 
 .product-shot-label,

@@ -21,6 +21,8 @@ export interface MockMcpServerEntry {
   maxConcurrentCalls?: number;
   scope?: 'project' | 'session' | 'global';
   timeout_ms?: number;
+  description?: string;
+  addedAt?: number;
   extra?: Record<string, unknown>;
 }
 
@@ -39,6 +41,7 @@ export interface MockSkillEntry {
   skill_file: string;
   source_scope: 'global' | 'workspace' | 'plugin';
   editable: boolean;
+  updated_at?: number;
   content: string;
 }
 
@@ -137,9 +140,15 @@ const KNOWN_MCP_KEYS = new Set([
   'max_concurrent_calls',
   'scope',
   'timeout_ms',
+  'description',
+  'addedAt',
+  'added_at',
 ]);
 
-function serversToJson(servers: MockMcpServerEntry[]): string {
+function serversToJson(
+  servers: MockMcpServerEntry[],
+  defaultScope: 'global' | 'project' = 'project',
+): string {
   const mcpServers: Record<string, Record<string, any>> = {};
   for (const s of servers) {
     const obj: Record<string, any> = {};
@@ -148,21 +157,26 @@ function serversToJson(servers: MockMcpServerEntry[]): string {
         if (!KNOWN_MCP_KEYS.has(k)) obj[k] = v;
       }
     }
-    if (s.transport === 'http') {
-      obj.url = s.url || '';
-      if (s.headers && Object.keys(s.headers).length > 0) obj.headers = s.headers;
-      if (s.auth !== undefined && s.auth !== null) obj.auth = s.auth;
-    } else {
-      obj.command = s.command || '';
-      if (s.args && s.args.length > 0) obj.args = s.args;
-      if (s.env && Object.keys(s.env).length > 0) obj.env = s.env;
+    const isPureMarker = !s.command && !s.url && typeof s.disabled === 'boolean';
+    if (!isPureMarker) {
+      if (s.transport === 'http') {
+        obj.url = s.url || '';
+        if (s.headers && Object.keys(s.headers).length > 0) obj.headers = s.headers;
+        if (s.auth !== undefined && s.auth !== null) obj.auth = s.auth;
+      } else {
+        obj.command = s.command || '';
+        if (s.args && s.args.length > 0) obj.args = s.args;
+        if (s.env && Object.keys(s.env).length > 0) obj.env = s.env;
+      }
     }
-    if (s.scope && s.scope !== 'project') obj.scope = s.scope;
+    if (s.description && s.description.trim()) obj.description = s.description.trim();
+    if (typeof s.addedAt === 'number' && Number.isFinite(s.addedAt) && s.addedAt > 0) obj.addedAt = s.addedAt;
+    if (s.scope && s.scope !== defaultScope) obj.scope = s.scope;
     if (typeof s.maxConcurrentCalls === 'number') obj.maxConcurrentCalls = s.maxConcurrentCalls;
     if (typeof s.timeout_ms === 'number') obj.timeout_ms = s.timeout_ms;
     if (s.trust) obj.trust = true;
     if (s.autoApprove && s.autoApprove.length > 0) obj.autoApprove = s.autoApprove;
-    if (s.disabled) obj.disabled = true;
+    if (typeof s.disabled === 'boolean' && (s.disabled || isPureMarker)) obj.disabled = s.disabled;
     mcpServers[s.name] = obj;
   }
   return JSON.stringify({ mcpServers }, null, 2) + '\n';
@@ -191,6 +205,12 @@ function parseMcpRawJson(raw: string): { servers: MockMcpServerEntry[]; error?: 
       }
       const maxCalls = entry.maxConcurrentCalls ?? entry.max_concurrent_calls;
       const autoApprove = entry.autoApprove ?? entry.auto_approve;
+      const rawAddedAt = entry.addedAt ?? entry.added_at;
+      const addedAt =
+        typeof rawAddedAt === 'number' && Number.isFinite(rawAddedAt) && rawAddedAt > 0
+          ? rawAddedAt
+          : undefined;
+      const description = typeof entry.description === 'string' && entry.description.trim() ? entry.description.trim() : undefined;
       servers.push({
         name,
         transport: isHttp ? 'http' : 'stdio',
@@ -201,7 +221,7 @@ function parseMcpRawJson(raw: string): { servers: MockMcpServerEntry[]; error?: 
               ...(entry.auth !== undefined ? { auth: entry.auth } : {}),
             }
           : {
-              command: String(entry.command || ''),
+              command: typeof entry.command === 'string' ? entry.command : '',
               args: Array.isArray(entry.args) ? entry.args.map(String) : undefined,
               env: entry.env && typeof entry.env === 'object' ? { ...entry.env } : undefined,
             }),
@@ -214,6 +234,8 @@ function parseMcpRawJson(raw: string): { servers: MockMcpServerEntry[]; error?: 
             ? entry.scope
             : undefined,
         timeout_ms: typeof entry.timeout_ms === 'number' ? entry.timeout_ms : undefined,
+        ...(description ? { description } : {}),
+        ...(addedAt !== undefined ? { addedAt } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
       });
     }
@@ -330,6 +352,7 @@ export class MockSettingsStore {
     header_fold_enabled: false,
     github_coauthor: true,
     runtime_model_switch: false,
+    show_provider_in_model_label: false,
     autostart: false,
     hide_taskbar_icon: false,
     hide_taskbar_icon_supported: true,
@@ -420,6 +443,7 @@ export class MockSettingsStore {
       require_intranet_https: false,
       require_public_https: false,
     },
+    webui_token_ttl_secs: 7 * 86400,
   };
 
   /** 常规项与辅助模型角色 Mock 状态。 */
@@ -457,6 +481,7 @@ export class MockSettingsStore {
 
   private globalSkillsDisabled = new Set<string>(['skills:legacy-helper']);
   private workspaceSkillsDisabled = new Map<string, Set<string>>();
+  private workspaceSkillsEnabled = new Map<string, Set<string>>();
   private skillsCatalog: MockSkillEntry[] = [
     {
       id: 'skills:jeik-web-fetch',
@@ -466,6 +491,7 @@ export class MockSettingsStore {
       skill_file: '~/.jeikcode/skills/jeik-web-fetch/SKILL.md',
       source_scope: 'global',
       editable: true,
+      updated_at: 1767140000000,
       content: `---\nname: jeik-web-fetch\ndescription: High-performance web extraction tool.\n---\n\n# Jeik Web Fetch\n\nUse this skill when fetching dynamic pages or docs.\n`,
     },
     {
@@ -476,6 +502,7 @@ export class MockSettingsStore {
       skill_file: '~/.jeikcode/skills/find-skills/SKILL.md',
       source_scope: 'global',
       editable: true,
+      updated_at: 1767130000000,
       content: `---\nname: find-skills\ndescription: Helps users discover and install agent skills.\n---\n\n# Find Skills\n\nSearch marketplace entries cleanly before proposing workarounds.\n`,
     },
     {
@@ -486,6 +513,7 @@ export class MockSettingsStore {
       skill_file: '~/.jeikcode/skills/legacy-helper/SKILL.md',
       source_scope: 'global',
       editable: true,
+      updated_at: 1767100000000,
       content: `---\nname: legacy-helper\ndescription: Deprecated helper template.\n---\n\n# Legacy Helper\n`,
     },
     {
@@ -496,6 +524,7 @@ export class MockSettingsStore {
       skill_file: 'E:/code/jeikcode/.jeikcode/skills/release-pipeline/SKILL.md',
       source_scope: 'workspace',
       editable: true,
+      updated_at: 1767150000000,
       content: `---\nname: release-pipeline\ndescription: JeikCode release bump & bilingual changelog guide.\n---\n\n# Release Pipeline\n\n1. Run \`npm run bump:beta\`.\n2. Update \`CHANGELOG.md\` with bilingual sections.\n`,
     },
     {
@@ -506,6 +535,7 @@ export class MockSettingsStore {
       skill_file: '~/.jeikcode/plugins/installed/code-review/skills/review/SKILL.md',
       source_scope: 'plugin',
       editable: false,
+      updated_at: 1767120000000,
       content: `---\nname: review\ndescription: Structured code review plugin skill.\n---\n\n# Code Review\n\nInspect diff hunk by hunk and report concrete bugs.\n`,
     },
   ];
@@ -536,6 +566,8 @@ export class MockSettingsStore {
         scope: 'global',
         trust: true,
         maxConcurrentCalls: 8,
+        description: 'Remote web search & page summary MCP endpoint',
+        addedAt: 1767145000000,
       },
       {
         name: 'context7',
@@ -544,13 +576,15 @@ export class MockSettingsStore {
         args: ['-y', '@upstash/context7-mcp'],
         scope: 'global',
         maxConcurrentCalls: 4,
+        description: 'Up-to-date library documentation lookup via Context7',
+        addedAt: 1767135000000,
       },
     ];
     this.globalMcp = {
       path: '~/.jeikcode/mcp.json',
       exists: true,
       servers: globalServers,
-      raw_json: `// Global MCP servers (~/.jeikcode/mcp.json)\n` + serversToJson(globalServers),
+      raw_json: `// Global MCP servers (~/.jeikcode/mcp.json)\n` + serversToJson(globalServers, 'global'),
     };
 
     const jeikServers: MockMcpServerEntry[] = [
@@ -562,6 +596,8 @@ export class MockSettingsStore {
         scope: 'project',
         maxConcurrentCalls: 8,
         timeout_ms: 30000,
+        description: 'Local workspace file browsing and read/write MCP server',
+        addedAt: 1767125000000,
       },
       {
         name: 'playwright',
@@ -571,6 +607,8 @@ export class MockSettingsStore {
         scope: 'session',
         maxConcurrentCalls: 1,
         trust: false,
+        description: 'Headless browser automation and UI inspection',
+        addedAt: 1767155000000,
       },
       {
         name: 'git',
@@ -579,6 +617,8 @@ export class MockSettingsStore {
         args: ['mcp-server-git', '--repository', 'E:/code/jeikcode'],
         scope: 'project',
         disabled: true,
+        description: 'Git status, diff, and repository history operations',
+        addedAt: 1767110000000,
       },
     ];
     this.workspaceMcp.set('e:/code/jeikcode', {
@@ -596,6 +636,8 @@ export class MockSettingsStore {
         scope: 'project',
         trust: true,
         maxConcurrentCalls: 8,
+        description: 'Semantic code graph query service',
+        addedAt: 1767142000000,
       },
     ];
     this.workspaceMcp.set('e:/code/antigravity', {
@@ -680,6 +722,31 @@ export class MockSettingsStore {
     return set;
   }
 
+  private getWorkspaceSkillsEnabled(workingDir: string): Set<string> {
+    const key = normDir(workingDir).toLowerCase();
+    let set = this.workspaceSkillsEnabled.get(key);
+    if (!set) {
+      set = new Set();
+      this.workspaceSkillsEnabled.set(key, set);
+    }
+    return set;
+  }
+
+  private getSkillProjectOverride(workingDir: string, sk: MockSkillEntry): boolean | null {
+    if (this.isSkillDisabledIn(this.getWorkspaceSkillsDisabled(workingDir), sk)) return true;
+    if (this.isSkillDisabledIn(this.getWorkspaceSkillsEnabled(workingDir), sk)) return false;
+    return null;
+  }
+
+  getSkillFileByPath(filePath: string): { path: string; content: string; updated_at?: number } | null {
+    const norm = (filePath || '').trim().replace(/\\/g, '/').toLowerCase();
+    if (!norm) return null;
+    const hit = this.skillsCatalog.find(
+      (sk) => sk.skill_file.replace(/\\/g, '/').toLowerCase() === norm,
+    );
+    return hit ? { path: hit.skill_file, content: hit.content, updated_at: hit.updated_at } : null;
+  }
+
   private evaluateMcpStatuses(
     servers: Iterable<MockMcpServerEntry>,
     disabledNames: Set<string>,
@@ -705,12 +772,22 @@ export class MockSettingsStore {
   private mcpStatuses(workingDir: string) {
     const dir = normDir(workingDir);
     const ws = this.getOrCreateWorkspaceMcp(dir);
+    const gMap = new Map(this.globalMcp.servers.map((s) => [s.name, s]));
+    const pMap = new Map(ws.servers.map((s) => [s.name, s]));
     const merged = new Map<string, MockMcpServerEntry>();
     for (const s of this.globalMcp.servers) merged.set(s.name, { ...s });
-    for (const s of ws.servers) merged.set(s.name, { ...s });
-    const gDisabled = new Set(this.globalMcp.servers.filter((s) => s.disabled).map((s) => s.name));
-    const pDisabled = new Set(ws.servers.filter((s) => s.disabled).map((s) => s.name));
-    return this.evaluateMcpStatuses(merged.values(), new Set([...gDisabled, ...pDisabled]));
+    for (const s of ws.servers) {
+      const existing = merged.get(s.name);
+      merged.set(s.name, s.command || s.url || !existing ? { ...s } : { ...existing, disabled: s.disabled });
+    }
+    const disabled = new Set<string>();
+    for (const name of merged.keys()) {
+      const p = pMap.get(name);
+      const g = gMap.get(name);
+      const effectiveDisabled = p ? Boolean(p.disabled) : Boolean(g?.disabled);
+      if (effectiveDisabled) disabled.add(name);
+    }
+    return this.evaluateMcpStatuses(merged.values(), disabled);
   }
 
   getMcpStatusPayload(workingDir?: string, scope?: string) {
@@ -732,51 +809,74 @@ export class MockSettingsStore {
     const wsMcp = this.getOrCreateWorkspaceMcp(dir);
     const gMap = new Map(this.globalMcp.servers.map((s) => [s.name, s]));
     const pMap = new Map(wsMcp.servers.map((s) => [s.name, s]));
-    const names = Array.from(new Set([...gMap.keys(), ...pMap.keys()])).sort();
+    const names = Array.from(new Set([...gMap.keys(), ...pMap.keys()]));
     const statuses = this.mcpStatuses(dir);
+    const byNewest = (a: { updated_at?: number; name: string }, b: { updated_at?: number; name: string }) => {
+      if (typeof a.updated_at === 'number' && typeof b.updated_at === 'number' && a.updated_at !== b.updated_at) {
+        return b.updated_at - a.updated_at;
+      }
+      if (typeof b.updated_at === 'number' && typeof a.updated_at !== 'number') return 1;
+      if (typeof a.updated_at === 'number' && typeof b.updated_at !== 'number') return -1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.name.localeCompare(b.name);
+    };
 
-    const items: any[] = names.map((name) => {
+    const mcpItems: any[] = names.map((name) => {
       const g = gMap.get(name);
       const p = pMap.get(name);
       const global_disabled = Boolean(g?.disabled);
-      const project_disabled = Boolean(p?.disabled);
-      const effective_disabled = global_disabled || project_disabled;
-      const src = p || g!;
+      const project_override = p ? Boolean(p.disabled) : null;
+      const project_disabled = project_override ?? false;
+      const effective_disabled = project_override ?? global_disabled;
+      const hasProjectDef = Boolean(p && (p.command || p.url));
+      const src = hasProjectDef ? p! : g || p!;
       const st = statuses[name];
       return {
         kind: 'mcp',
         id: name,
         name,
         description:
-          src.transport === 'http'
+          (src.description && src.description.trim()) ||
+          (src.transport === 'http'
             ? src.url || ''
-            : [src.command || '', ...(src.args || [])].filter(Boolean).join(' '),
+            : [src.command || '', ...(src.args || [])].filter(Boolean).join(' ')),
         global_disabled,
         project_disabled,
+        project_override,
         effective_disabled,
         status: effective_disabled ? undefined : st?.status,
         tool_count: effective_disabled ? undefined : st?.tool_count,
         error: effective_disabled ? undefined : st?.error,
+        source_scope: hasProjectDef ? 'workspace' : 'global',
+        editable: true,
+        updated_at: (hasProjectDef ? p?.addedAt : undefined) ?? g?.addedAt ?? p?.addedAt,
       };
     });
+    mcpItems.sort(byNewest);
 
-    const pSkillsDisabled = this.getWorkspaceSkillsDisabled(dir);
+    const skillItems: any[] = [];
     for (const sk of this.skillsForDir(dir)) {
       const global_disabled = this.isSkillDisabledIn(this.globalSkillsDisabled, sk);
-      const project_disabled = this.isSkillDisabledIn(pSkillsDisabled, sk);
-      items.push({
+      const project_override = this.getSkillProjectOverride(dir, sk);
+      const project_disabled = project_override ?? false;
+      skillItems.push({
         kind: 'skill',
         id: sk.id,
         name: sk.name,
         description: sk.description,
         global_disabled,
         project_disabled,
-        effective_disabled: global_disabled || project_disabled,
+        project_override,
+        effective_disabled: project_override ?? global_disabled,
         dir: sk.dir,
+        skill_file: sk.skill_file,
+        source_scope: sk.source_scope,
+        editable: sk.editable,
+        updated_at: sk.updated_at,
         project_scope_shared: false,
       });
     }
-    return { items };
+    skillItems.sort(byNewest);
+    return { items: [...mcpItems, ...skillItems] };
   }
 
   private isSkillDisabledIn(set: Set<string>, sk: MockSkillEntry): boolean {
@@ -795,13 +895,12 @@ export class MockSettingsStore {
 
   getSkillsList(workingDir?: string): Array<{ name: string; description: string }> {
     const dir = normDir(workingDir);
-    const pDisabled = this.getWorkspaceSkillsDisabled(dir);
     return this.skillsForDir(dir)
-      .filter(
-        (sk) =>
-          !this.isSkillDisabledIn(this.globalSkillsDisabled, sk) &&
-          !this.isSkillDisabledIn(pDisabled, sk),
-      )
+      .filter((sk) => {
+        const globalDisabled = this.isSkillDisabledIn(this.globalSkillsDisabled, sk);
+        const projectOverride = this.getSkillProjectOverride(dir, sk);
+        return !(projectOverride ?? globalDisabled);
+      })
       .map((sk) => ({ name: sk.name, description: sk.description }));
   }
 
@@ -814,26 +913,80 @@ export class MockSettingsStore {
       if (!hit) {
         const ref = otherDoc.servers.find((s) => s.name === body.id);
         if (!ref) return { ok: false, error: `MCP server '${body.id}' not found` };
-        if (!body.disabled) return { ok: true, runtime_reloaded: true };
-        hit = { ...ref, disabled: true };
+        if (body.scope === 'global') return { ok: false, error: `MCP server '${body.id}' is not defined globally` };
+        hit = { name: body.id, transport: ref.transport, disabled: body.disabled };
         targetDoc.servers.push(hit);
       } else {
         hit.disabled = body.disabled;
       }
       targetDoc.exists = true;
-      targetDoc.raw_json = serversToJson(targetDoc.servers);
+      targetDoc.raw_json = serversToJson(
+        targetDoc.servers,
+        body.scope === 'global' ? 'global' : 'project',
+      );
       this.mcpRevision += 1;
       return { ok: true, runtime_reloaded: true };
     }
 
-    const set = body.scope === 'global' ? this.globalSkillsDisabled : this.getWorkspaceSkillsDisabled(dir);
-    if (body.disabled) set.add(body.id);
-    else {
-      set.delete(body.id);
-      if (body.id.startsWith('skills:')) set.delete(body.id.slice('skills:'.length));
+    if (body.scope === 'global') {
+      if (body.disabled) this.globalSkillsDisabled.add(body.id);
+      else {
+        this.globalSkillsDisabled.delete(body.id);
+        if (body.id.startsWith('skills:')) this.globalSkillsDisabled.delete(body.id.slice('skills:'.length));
+      }
+    } else {
+      const pDisabled = this.getWorkspaceSkillsDisabled(dir);
+      const pEnabled = this.getWorkspaceSkillsEnabled(dir);
+      const sk = this.skillsCatalog.find((s) => s.id === body.id || s.name === body.id);
+      if (body.disabled) {
+        pDisabled.add(body.id);
+        pEnabled.delete(body.id);
+        if (body.id.startsWith('skills:')) pEnabled.delete(body.id.slice('skills:'.length));
+      } else {
+        pDisabled.delete(body.id);
+        if (body.id.startsWith('skills:')) pDisabled.delete(body.id.slice('skills:'.length));
+        if (sk && this.isSkillDisabledIn(this.globalSkillsDisabled, sk)) {
+          pEnabled.add(body.id);
+        } else {
+          pEnabled.delete(body.id);
+          if (body.id.startsWith('skills:')) pEnabled.delete(body.id.slice('skills:'.length));
+        }
+      }
     }
     this.skillsRevision += 1;
     return { ok: true, runtime_reloaded: true };
+  }
+
+  deleteMcpServer(name: string, global: boolean, workingDir?: string) {
+    const cleanName = (name || '').trim();
+    if (!cleanName) return { ok: false, removed: false, error: 'MCP server name cannot be empty' };
+    const isPureMarker = (s: MockMcpServerEntry) => !s.command && !s.url;
+    let removed = false;
+    if (global) {
+      const prevLen = this.globalMcp.servers.length;
+      this.globalMcp.servers = this.globalMcp.servers.filter((s) => s.name !== cleanName);
+      if (this.globalMcp.servers.length !== prevLen) {
+        removed = true;
+        this.globalMcp.raw_json = serversToJson(this.globalMcp.servers, 'global');
+        for (const wsDoc of this.workspaceMcp.values()) {
+          const next = wsDoc.servers.filter((s) => !(s.name === cleanName && isPureMarker(s)));
+          if (next.length !== wsDoc.servers.length) {
+            wsDoc.servers = next;
+            wsDoc.raw_json = serversToJson(next);
+          }
+        }
+      }
+    } else {
+      const wsDoc = this.getOrCreateWorkspaceMcp(normDir(workingDir));
+      const prevLen = wsDoc.servers.length;
+      wsDoc.servers = wsDoc.servers.filter((s) => s.name !== cleanName);
+      if (wsDoc.servers.length !== prevLen) {
+        removed = true;
+        wsDoc.raw_json = serversToJson(wsDoc.servers);
+      }
+    }
+    if (removed) this.mcpRevision += 1;
+    return { ok: true, removed };
   }
 
   getMcpConfig(scope: SettingsConfigScope, workingDir?: string, defaults = false) {
@@ -856,6 +1009,14 @@ export class MockSettingsStore {
       };
     }
     const parsed = parseMcpRawJson(doc.raw_json);
+    const servers = [...(parsed.error ? doc.servers : parsed.servers)].sort((a, b) => {
+      if (typeof a.addedAt === 'number' && typeof b.addedAt === 'number' && a.addedAt !== b.addedAt) {
+        return b.addedAt - a.addedAt;
+      }
+      if (typeof b.addedAt === 'number' && typeof a.addedAt !== 'number') return 1;
+      if (typeof a.addedAt === 'number' && typeof b.addedAt !== 'number') return -1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.name.localeCompare(b.name);
+    });
     return {
       scope,
       path: doc.path,
@@ -865,7 +1026,7 @@ export class MockSettingsStore {
       trusted: true,
       blocked: [] as string[],
       raw_json: doc.raw_json,
-      servers: parsed.error ? doc.servers : parsed.servers,
+      servers,
       statuses,
       ...(parsed.error ? { parse_error: parsed.error } : {}),
     };
@@ -908,8 +1069,23 @@ export class MockSettingsStore {
           return { ok: false, error: `MCP server '${cleanName}' has invalid scope '${s.scope}'` };
         }
       }
-      doc.servers = body.servers.map((s) => ({ ...s, name: s.name.trim() }));
-      doc.raw_json = serversToJson(doc.servers);
+      const prevAddedAt = new Map(doc.servers.map((s) => [s.name, s.addedAt]));
+      const now = Date.now();
+      doc.servers = body.servers.map((s) => {
+        const name = s.name.trim();
+        const incomingTs = s.addedAt ?? (s as any).added_at;
+        const addedAt =
+          typeof incomingTs === 'number' && Number.isFinite(incomingTs) && incomingTs > 0
+            ? incomingTs
+            : (prevAddedAt.get(name) ?? now);
+        const { added_at: _legacyAddedAt, ...rest } = s as MockMcpServerEntry & { added_at?: unknown };
+        return {
+          ...rest,
+          name,
+          addedAt,
+        };
+      });
+      doc.raw_json = serversToJson(doc.servers, scope === 'global' ? 'global' : 'project');
     } else {
       return { ok: false, error: "Either 'raw_json' or 'servers' is required" };
     }
@@ -937,29 +1113,45 @@ export class MockSettingsStore {
     const dir = normDir(workingDir);
     const stamp = this.getSkillsStamp(scope, dir);
     const pDisabled = this.getWorkspaceSkillsDisabled(dir);
+    const pEnabled = this.getWorkspaceSkillsEnabled(dir);
     const activeSet = defaults
       ? new Set<string>()
       : scope === 'global'
         ? this.globalSkillsDisabled
         : pDisabled;
+    const activeEnabledSet = defaults || scope === 'global' ? new Set<string>() : pEnabled;
     const disabled = Array.from(activeSet).sort();
-    const raw_json = JSON.stringify({ disabled }, null, 2) + '\n';
+    const enabled = Array.from(activeEnabledSet).sort();
+    const rawObj =
+      scope === 'workspace' && enabled.length > 0 ? { disabled, enabled } : { disabled };
+    const raw_json = JSON.stringify(rawObj, null, 2) + '\n';
     const skills = this.skillsForScope(scope, dir).map((sk) => {
       const global_disabled = this.isSkillDisabledIn(
         defaults && scope === 'global' ? new Set() : this.globalSkillsDisabled,
         sk,
       );
-      const project_disabled = this.isSkillDisabledIn(
-        defaults && scope === 'workspace' ? new Set() : pDisabled,
-        sk,
-      );
+      const project_override =
+        defaults && scope === 'workspace' ? null : this.getSkillProjectOverride(dir, sk);
+      const project_disabled = project_override ?? false;
       return {
         ...sk,
         editable: sk.source_scope !== 'plugin' && sk.source_scope === scope,
         global_disabled,
         project_disabled,
-        effective_disabled: global_disabled || project_disabled,
+        project_override,
+        effective_disabled: project_override ?? global_disabled,
       };
+    });
+    skills.sort((a, b) => {
+      if (typeof a.updated_at === 'number' && typeof b.updated_at === 'number' && a.updated_at !== b.updated_at) {
+        return b.updated_at - a.updated_at;
+      }
+      if (typeof b.updated_at === 'number' && typeof a.updated_at !== 'number') return 1;
+      if (typeof a.updated_at === 'number' && typeof b.updated_at !== 'number') return -1;
+      return (
+        a.name.toLowerCase().localeCompare(b.name.toLowerCase()) ||
+        a.id.toLowerCase().localeCompare(b.id.toLowerCase())
+      );
     });
     return {
       scope,
@@ -970,14 +1162,18 @@ export class MockSettingsStore {
       exists: !defaults,
       raw_json,
       disabled,
+      ...(scope === 'workspace' ? { enabled } : {}),
       skills,
     };
   }
 
-  saveSkillsConfig(body: { scope: SettingsConfigScope; working_dir?: string; raw_json?: string; disabled?: string[] }) {
+  saveSkillsConfig(body: { scope: SettingsConfigScope; working_dir?: string; raw_json?: string; disabled?: string[]; enabled?: string[] }) {
     const scope = body.scope === 'global' ? 'global' : 'workspace';
     const dir = normDir(body.working_dir);
     let nextDisabled: string[] = [];
+    let nextEnabled: string[] | undefined = Array.isArray(body.enabled)
+      ? body.enabled.map((v) => String(v).trim()).filter(Boolean)
+      : undefined;
     if (typeof body.raw_json === 'string') {
       try {
         const clean = body.raw_json.replace(/^\uFEFF/, '');
@@ -986,6 +1182,9 @@ export class MockSettingsStore {
           return { ok: false, error: 'skills/disabled.json must contain a "disabled" string array' };
         }
         nextDisabled = parsed.disabled.map((v: unknown) => String(v).trim()).filter(Boolean);
+        if (Array.isArray(parsed.enabled)) {
+          nextEnabled = parsed.enabled.map((v: unknown) => String(v).trim()).filter(Boolean);
+        }
       } catch (err: any) {
         return { ok: false, error: err?.message || 'Invalid JSON' };
       }
@@ -998,6 +1197,10 @@ export class MockSettingsStore {
       this.globalSkillsDisabled = new Set(normalized);
     } else {
       this.workspaceSkillsDisabled.set(dir.toLowerCase(), new Set(normalized));
+      if (nextEnabled !== undefined) {
+        const normalizedEnabled = Array.from(new Set(nextEnabled)).sort();
+        this.workspaceSkillsEnabled.set(dir.toLowerCase(), new Set(normalizedEnabled));
+      }
     }
     this.skillsRevision += 1;
     return { ok: true, config: this.getSkillsConfig(scope, dir) };
@@ -1046,6 +1249,7 @@ export class MockSettingsStore {
         skill_file: `${baseDir}/SKILL.md`,
         source_scope: scope,
         editable: true,
+        updated_at: Date.now(),
         content: body.content,
       });
     } else {
@@ -1066,6 +1270,7 @@ export class MockSettingsStore {
         return { ok: false, error: 'Installed plugin skills are read-only' };
       }
       hit.content = body.content;
+      hit.updated_at = Date.now();
       const desc = extractSkillDesc(body.content);
       if (desc) hit.description = desc;
     }
@@ -1100,6 +1305,11 @@ export class MockSettingsStore {
     const disabledSet = scope === 'global' ? this.globalSkillsDisabled : this.getWorkspaceSkillsDisabled(dir);
     disabledSet.delete(hit.id);
     disabledSet.delete(hit.name);
+    if (scope === 'workspace') {
+      const enabledSet = this.getWorkspaceSkillsEnabled(dir);
+      enabledSet.delete(hit.id);
+      enabledSet.delete(hit.name);
+    }
     this.skillsRevision += 1;
     return { ok: true, config: this.getSkillsConfig(scope, dir) };
   }
@@ -1135,6 +1345,7 @@ export class MockSettingsStore {
       skill_file: `${baseDir}/SKILL.md`,
       source_scope: scope,
       editable: true,
+      updated_at: Date.now(),
       content,
     });
     this.skillsRevision += 1;
@@ -1268,6 +1479,8 @@ export class MockSettingsStore {
         {
           relative_path: 'prompts/System Rules.md',
           description: '系统执行规范 (prompts/System Rules.md)',
+          source_kind: 'builtin_asset' as const,
+          source_path: 'builtin://v7.5.6-beta.7/prompts/System Rules.md',
           target_path: '~/.jeikcode/prompts/System Rules.md',
           kind: 'modified' as const,
           selected: true,
@@ -1277,6 +1490,8 @@ export class MockSettingsStore {
         {
           relative_path: 'prompts/Command Execution.md',
           description: '命令执行纪律 (prompts/Command Execution.md)',
+          source_kind: 'builtin_asset' as const,
+          source_path: 'builtin://v7.5.6-beta.7/prompts/Command Execution.md',
           target_path: '~/.jeikcode/prompts/Command Execution.md',
           kind: 'new' as const,
           selected: true,
@@ -1286,6 +1501,8 @@ export class MockSettingsStore {
         {
           relative_path: 'prompts/init.yaml',
           description: '废弃/旧版本遗留项 (prompts/init.yaml)',
+          source_kind: 'local_obsolete' as const,
+          source_path: '~/.jeikcode/prompts/init.yaml',
           target_path: '~/.jeikcode/prompts/init.yaml',
           kind: 'obsolete' as const,
           selected: true,

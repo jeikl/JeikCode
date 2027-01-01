@@ -25,6 +25,7 @@ fn _isolate_jeikcode_home() {
     jeikcode_kernel::test_support::isolate_home();
 }
 
+mod api_blobs;
 mod api_config;
 mod api_config_modules;
 mod api_git;
@@ -35,12 +36,19 @@ pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
 mod api_security;
 mod api_settings;
+mod api_storage_migration;
 mod api_update;
 pub mod approval_mode;
+pub mod cidr_host;
 mod commands;
 mod compat_api;
 mod fs_upload;
 pub mod git_adapter;
+mod perf_os;
+pub use perf_os::{
+    register_alloc_profile_probe, register_allocator_collect_hook, register_allocator_commit_probe,
+    register_allocator_stats_probe,
+};
 mod git_intent;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
@@ -49,6 +57,13 @@ pub mod logging;
 pub mod native_live;
 pub mod protocol;
 mod provider_activity;
+pub use provider_activity::{
+    compare_activity_order, effective_account_activity, model_activity, record_model_used,
+    refresh_snapshot as refresh_provider_activity_snapshot,
+    remove_model as remove_provider_activity_model,
+    rename_account as rename_provider_activity_account, snapshot as provider_activity_snapshot,
+    ActivityRecord, ProviderActivityState,
+};
 pub mod remote_tls;
 mod runtime_host;
 mod session_search;
@@ -56,6 +71,11 @@ mod shell_open;
 mod sidebar_projects;
 mod steer_prompt;
 pub mod tls_server;
+
+/// 返回当前监听地址/CIDR 规则下可供其他设备打开的本机共享地址列表。
+pub fn access_hosts_for_bind(host: &str) -> Vec<String> {
+    api_config::access_hosts_for_bind(host)
+}
 mod watchdog;
 /// File-sink diagnostic trace (`ctrace!` macro), enabled via `JEIKCODE_TUIX_LOG`.
 /// Moved here from the retired `jeikcode-core` (daemon is its only consumer;
@@ -168,6 +188,8 @@ pub(crate) struct ConfigResponse {
     pub providers: Vec<ProviderInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<AccountInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<EndpointInfo>,
     /// Global UI language. `"en"` when the user has not chosen one.
     pub language: String,
     /// Whether to display the GitHub repository logo in the UI.
@@ -180,8 +202,14 @@ pub(crate) struct ConfigResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AccountInfo {
     pub id: String,
+    /// Provider definition id, independent from the wire protocol.
+    pub provider: String,
     #[serde(rename = "type")]
     pub provider_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_endpoint: Option<String>,
     pub base_url: Option<String>,
     pub has_api_key: bool,
     pub skip_tls_verify: bool,
@@ -189,6 +217,20 @@ pub(crate) struct AccountInfo {
     pub last_used_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
+}
+
+/// Sanitized endpoint view (no credentials).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct EndpointInfo {
+    pub id: String,
+    pub account: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_url: bool,
 }
 
 /// Sanitized provider view (no api_key).
@@ -203,6 +245,8 @@ pub(crate) struct ProviderInfo {
     pub requires_login: bool,
     pub is_default: bool,
     pub context_window: usize,
+    #[serde(default)]
+    pub context_window_override: Option<usize>,
     pub max_tokens: Option<usize>,
     pub thinking_enabled: Option<bool>,
     pub thinking_budget: Option<u32>,
@@ -216,16 +260,28 @@ pub(crate) struct ProviderInfo {
     pub pricing: Option<jeikcode_config::config::provider::ProviderPricing>,
     /// Explicit vision flag from config (`None` = unset / protocol default opt-in false).
     pub supports_vision: Option<bool>,
+    /// 显式配置的视频输入能力（`None` = 未设置）。
+    pub supports_video: Option<bool>,
+    /// 显式配置的音频输入能力（`None` = 未设置）。
+    pub supports_audio: Option<bool>,
+    /// 显式配置的文档/富媒体输入能力（`None` = 未设置）。
+    pub supports_rich_media: Option<bool>,
     /// Explicit reasoning-model flag (`None` = unset / name heuristics).
     pub reasoning_model: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
 }
 
 /// Create a structured JSON error response.
@@ -537,7 +593,7 @@ fn read_display_tail_view(
     turn_running: bool,
     snapshot_last_turn: u64,
 ) -> Option<DisplayTailView> {
-    use std::io::{Read, Seek, SeekFrom};
+    use jeikcode_capabilities::session::TimelineReader;
 
     if tail == 0 || turn_running {
         return None;
@@ -549,6 +605,7 @@ fn read_display_tail_view(
     let display_ids: std::collections::HashSet<String> =
         index.iter().filter_map(|row| row.id.clone()).collect();
     if index.is_empty()
+        || !meta.complete
         || meta.v != jeikcode_capabilities::session::DISPLAY_VERSION
         || display_needs_compacted_steer_heal(
             &meta,
@@ -583,32 +640,7 @@ fn read_display_tail_view(
             start = position;
         }
     }
-    let path = manager.display_path(&session.meta.id).ok()?;
-    let mut file = std::fs::File::open(&path).ok()?;
-    file.seek(SeekFrom::Start(index[start].offset)).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let records: Vec<jeikcode_capabilities::session::DisplayRecord> = bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            serde_json::from_slice::<jeikcode_capabilities::session::DisplayRecord>(line).ok()
-        })
-        .collect();
-    if records.len() != total - start {
-        return None;
-    }
-    // A stale/same-length index must not paint the wrong window: verify every
-    // parsed record against the index identity (seq + role + id).
-    for (offset, record) in records.iter().enumerate() {
-        let indexed = &index[start + offset];
-        if record.seq != indexed.seq
-            || !record.role.eq_ignore_ascii_case(&indexed.role)
-            || record.id != indexed.id
-        {
-            return None;
-        }
-    }
+    let records = manager.read_display_tail_from_index(&session.meta.id, &index, start)?;
 
     let already_prefixed = meta.backfilled
         || index.first().is_some_and(|row| {
@@ -683,12 +715,14 @@ fn read_display_tail_view(
         .iter()
         .filter_map(|message| message.id.as_deref())
         .collect();
+    let has_compaction = session_has_compaction_evidence(&session.snapshot, &meta, &records);
     mark_display_only_archive_rows(
         &records,
         &mut window,
         &snapshot_ids,
         snapshot_last_turn,
         meta.last_turn_id <= snapshot_last_turn,
+        has_compaction,
     );
     let offset = if start == 0 { 0 } else { prefix_len + start };
     let mut messages = if start == 0 { prefix } else { Vec::new() };
@@ -2603,6 +2637,84 @@ fn display_covers_completed_user_rows(
 
 /// 把快照里「display 最后一条共享行之后」的未落盘内容投影到画布与大纲。
 ///
+/// Return true when `snapshot` has newer identified rows beyond the last shared id in `records`.
+fn snapshot_has_unflushed_tail(
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+    snapshot: &[jeikcode_kernel::message::Message],
+) -> bool {
+    if snapshot.is_empty() || records.is_empty() {
+        return false;
+    }
+    let display_ids: std::collections::HashSet<&str> = records
+        .iter()
+        .filter_map(|record| record.id.as_deref())
+        .collect();
+    let Some(anchor) = snapshot.iter().rposition(|message| {
+        message
+            .id
+            .as_deref()
+            .is_some_and(|id| display_ids.contains(id))
+    }) else {
+        return false;
+    };
+    snapshot.iter().skip(anchor + 1).any(|message| {
+        message
+            .id
+            .as_deref()
+            .is_some_and(|id| !display_ids.contains(id))
+    })
+}
+
+/// Convert only the requested settled `display` page to `MessageInfo` so paginated
+/// reads avoid cloning and allocating the entire transcript before slicing.
+fn build_settled_display_page(
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+    elapsed: &std::collections::HashMap<usize, u64>,
+    snapshot_ids: &std::collections::HashSet<&str>,
+    snapshot_last_turn: u64,
+    allow_display_only_archive: bool,
+    has_compaction: bool,
+    query: &SessionDetailQuery,
+) -> (usize, usize, Vec<MessageInfo>, Option<usize>) {
+    let (total, offset, start, end, pinned) = resolve_page_indices(
+        records,
+        |r| is_visible_user_turn_start_content(&r.role, r.synthetic, &r.content),
+        query,
+    );
+    let convert = |index: usize| {
+        let mut message = display_record_to_message_info(&records[index]);
+        if let Some(duration) = elapsed.get(&index) {
+            message.elapsed_ms = Some(*duration);
+        }
+        message
+    };
+    let mut window = Vec::with_capacity(end.saturating_sub(start) + usize::from(pinned.is_some()));
+    if let Some(pinned_idx) = pinned {
+        window.push(convert(pinned_idx));
+        mark_display_only_archive_rows(
+            &records[pinned_idx..=pinned_idx],
+            &mut window[..1],
+            snapshot_ids,
+            snapshot_last_turn,
+            allow_display_only_archive,
+            has_compaction,
+        );
+    }
+    let body_start = window.len();
+    for index in start..end {
+        window.push(convert(index));
+    }
+    mark_display_only_archive_rows(
+        &records[start..end],
+        &mut window[body_start..],
+        snapshot_ids,
+        snapshot_last_turn,
+        allow_display_only_archive,
+        has_compaction,
+    );
+    (total, offset, window, pinned)
+}
+
 /// 这是运行中/刚停止但尚未 flush 的唯一尾巴来源：display 日志要等
 /// `turn_complete`，而 inflight 快照已经有序、带 id。只追加共享锚点之后的
 /// 行，绝不猜测锚点之前的位置；没有共享锚点的旧日志交给 snapshot 回退路径。
@@ -3280,18 +3392,15 @@ fn invalidate_session_precompute_after_mutation(
     id: &str,
     messages: &[jeikcode_kernel::message::Message],
 ) {
+    use jeikcode_capabilities::session::SessionRepo;
     jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(id, messages);
-    if let Ok(pre_path) = manager.precompact_path(id) {
-        let arch = manager.artifacts_dir(id).ok();
-        jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
-            &pre_path,
-            arch.as_deref(),
-            messages,
-        );
-    }
+    manager.invalidate_precompact_if_stale(id, messages);
 }
 
-fn resync_todo_board_after_rewind(id: &str, messages: &[jeikcode_kernel::message::Message]) {
+pub(crate) fn resync_todo_board_after_rewind(
+    id: &str,
+    messages: &[jeikcode_kernel::message::Message],
+) {
     // 删除/回溯只回退被删掉的那些 todo 动作，保留更早轮次建立/修改过的项。
     // 按**剩余转录**重新推导；板身份（id + 单调 seq）原地重绑，撤销不会被
     // 看成“另起一板/版本回退”。
@@ -6114,15 +6223,17 @@ pub fn publish_runtime_request_view(session_id: &str, request: &jeikcode_coding:
         ) else {
             return;
         };
+        let approval_display =
+            jeikcode_capabilities::mcp::approval_display_identity(&approval.tool, &approval.args);
         let payload = serde_json::json!({
             "type": "permission_request",
             "session_id": sid,
             "approval_id": approval_id,
             "runtime_request_id": request.id,
-            "tool_name": approval.tool,
+            "tool_name": approval_display.0,
             "reason": "Requires approval",
             "call_id": approval.call_id,
-            "arguments": approval.args,
+            "arguments": approval_display.1,
         });
         global().upsert_interactive(sid, InteractiveItemView::permission(approval_id, payload));
     }
@@ -7184,17 +7295,33 @@ where
 ///
 /// The first frame is `{"type":"sync"}` so a connecting client performs one
 /// cold-start alignment; afterwards only real changes are pushed.
-async fn global_events_stream() -> axum::response::Response {
+async fn global_events_stream(
+    tokens: Option<axum::Extension<auth_token::WebuiTokenStore>>,
+) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures::StreamExt as _;
     use std::convert::Infallible;
 
     let mut rx = global_wire_frames().subscribe();
+    let mut token_gen_rx = tokens.map(|ext| ext.0.subscribe_generation());
     let (tx, out_rx) = mpsc::channel::<Arc<str>>(256);
     let _ = tx.try_send(Arc::<str>::from(r#"{"type":"sync"}"#));
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            let recv_result = if let Some(ref mut gen_rx) = token_gen_rx {
+                tokio::select! {
+                    changed = gen_rx.changed() => {
+                        if changed.is_ok() {
+                            tracing::info!("closing /events SSE subscriber after token rotation");
+                        }
+                        break;
+                    }
+                    msg = rx.recv() => msg,
+                }
+            } else {
+                rx.recv().await
+            };
+            match recv_result {
                 Ok(frame) => match tx.try_send(Arc::clone(&frame.event_json)) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -7387,6 +7514,43 @@ impl ReplayLog {
                     false
                 }
             }
+            ChatEvent::ToolCallStreaming {
+                index,
+                id,
+                name,
+                arg_chars,
+                hint,
+                message_id,
+            } => {
+                if let Some((
+                    prev_seq,
+                    ChatEvent::ToolCallStreaming {
+                        id: prev_id,
+                        name: prev_name,
+                        arg_chars: prev_chars,
+                        hint: prev_hint,
+                        ..
+                    },
+                )) = self.events.iter_mut().rev().find(|(_, candidate)| {
+                    matches!(
+                        candidate,
+                        ChatEvent::ToolCallStreaming {
+                            index: prev_idx,
+                            message_id: prev_msg,
+                            ..
+                        } if prev_idx == index && prev_msg == message_id
+                    )
+                }) {
+                    *prev_id = id.clone();
+                    *prev_name = name.clone();
+                    *prev_chars = *arg_chars;
+                    *prev_hint = hint.clone();
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
             // TextDelta / ReasoningDelta 允许跨越透明遥测帧向前合并；ToolOutputChunk 允许跨越遥测与其它工具输出向前合并
             ChatEvent::TextDelta {
                 content,
@@ -7459,6 +7623,30 @@ impl ReplayLog {
             _ => false,
         };
         if !coalesced {
+            match &event {
+                ChatEvent::ToolBatchStarted { .. }
+                | ChatEvent::ModelRequestStarted { .. }
+                | ChatEvent::Done { .. }
+                | ChatEvent::Stopped
+                | ChatEvent::Error { .. } => {
+                    self.events
+                        .retain(|(_, ev)| !matches!(ev, ChatEvent::ToolCallStreaming { .. }));
+                }
+                ChatEvent::ToolCallStarted { id, name, .. } => {
+                    self.events.retain(|(_, ev)| match ev {
+                        ChatEvent::ToolCallStreaming {
+                            id: prev_id,
+                            name: prev_name,
+                            ..
+                        } => {
+                            prev_id.as_deref() != Some(id.as_str())
+                                && prev_name.as_deref() != Some(name.as_str())
+                        }
+                        _ => true,
+                    });
+                }
+                _ => {}
+            }
             self.events.push((seq, event));
         }
         seq
@@ -7470,6 +7658,7 @@ impl ReplayLog {
             ChatEvent::ModelPerfUpdate { .. }
                 | ChatEvent::ModelFirstToken { .. }
                 | ChatEvent::ToolProgress { .. }
+                | ChatEvent::ToolCallStreaming { .. }
         )
     }
 
@@ -7744,8 +7933,14 @@ pub(crate) fn fanout_chat_events_for_session(
                     deferred_upsert_sid = Some(session_id.clone());
                 }
                 ChatEvent::Stopped | ChatEvent::Error { .. } => {
-                    if matches!(event, ChatEvent::Stopped) {
-                        tracing::info!("chat: turn stopped");
+                    match event {
+                        ChatEvent::Stopped => tracing::info!("chat: turn stopped"),
+                        ChatEvent::Error { ref message, .. } => tracing::warn!(
+                            session_id = ?current_sid,
+                            error = %message,
+                            "chat: turn error"
+                        ),
+                        _ => {}
                     }
                     if let Some(sid) = current_sid.clone() {
                         jeikcode_capabilities::session::view::global()
@@ -7850,32 +8045,17 @@ pub(crate) fn fanout_chat_events_for_session(
 }
 
 fn mirror_chat_event_to_registry(session_id: &str, event: &ChatEvent) {
-    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
+    let activity = match event {
+        ChatEvent::PermissionRequest { .. } => RuntimeActivity::WaitingApproval,
+        ChatEvent::UserInputRequest { .. } => RuntimeActivity::WaitingUserInput,
+        _ => return,
+    };
     let reg = SessionRuntimeRegistry::global();
-    let working_dir = reg
-        .lookup(&session_id.to_string())
-        .map(|e| e.working_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let _ = reg.open_or_attach(session_id.to_string(), working_dir);
-    // Runtime observations are mirrored at the raw CodingRuntimeEvent boundary
-    // (owned /chat runtimes in run_chat_turn_v2, or the owning TUI / observer
-    // for shared runtimes). Only set interactive activity here as a fallback
-    // for callers that synthesized ChatEvents without a raw runtime event;
-    // never mirror deltas / user echoes / terminals twice.
-    match event {
-        ChatEvent::PermissionRequest { .. } => {
-            let _ = reg.set_activity(
-                &session_id.to_string(),
-                jeikcode_coding::session_runtime_registry::RuntimeActivity::WaitingApproval,
-            );
-        }
-        ChatEvent::UserInputRequest { .. } => {
-            let _ = reg.set_activity(
-                &session_id.to_string(),
-                jeikcode_coding::session_runtime_registry::RuntimeActivity::WaitingUserInput,
-            );
-        }
-        _ => {}
+    let key = session_id.to_string();
+    // 仅更新已登记会话的交互态，避免在失败/普通事件上制造无句柄空壳条目。
+    if reg.lookup(&key).is_some() {
+        let _ = reg.set_activity(&key, activity);
     }
 }
 impl Drop for SseConnectionGuard {
@@ -8158,7 +8338,7 @@ impl AppState {
         drop(writer);
         if let Some(path) = session_queue_file_path(&sid) {
             if let Ok(json_str) = serde_json::to_string_pretty(&cloned_list) {
-                let _ = tokio::fs::write(path, json_str).await;
+                write_queue_file_atomic(&path, &json_str).await;
             }
         }
         let revision = bump_queue_revision(&sid).await;
@@ -8716,12 +8896,16 @@ impl MessageInfo {
         let tool_calls = (!msg.tool_calls.is_empty()).then(|| {
             msg.tool_calls
                 .iter()
-                .map(|call| ToolCallInfo {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                    display: format_tool_args(&call.name, &call.arguments),
-                    ..Default::default()
+                .map(|call| {
+                    let mut call = call.clone();
+                    jeikcode_capabilities::mcp::unwrap_mcp_call_for_display(&mut call);
+                    ToolCallInfo {
+                        id: call.id,
+                        display: format_tool_args(&call.name, &call.arguments),
+                        name: call.name,
+                        arguments: call.arguments,
+                        ..Default::default()
+                    }
                 })
                 .collect()
         });
@@ -8784,7 +8968,10 @@ impl MessageInfo {
                 && msg.system_event.is_none()
                 && !matches!(
                     msg.internal_origin.as_deref(),
-                    Some("transcript_archive") | Some("presentation") | Some("pending_input")
+                    Some("transcript_archive")
+                        | Some("display_only")
+                        | Some("presentation")
+                        | Some("pending_input")
                 )
         });
         Self {
@@ -10361,18 +10548,543 @@ pub struct HealthResponse {
     pub service: &'static str,
     pub binary_hash: &'static str,
     pub instance_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub perf_trace_enabled: bool,
 }
 
 fn executable_sha256() -> &'static str {
     static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HASH.get_or_init(|| {
         use sha2::{Digest, Sha256};
+        use std::io::Read;
 
-        std::env::current_exe()
-            .and_then(std::fs::read)
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-            .unwrap_or_else(|_| "unknown".to_string())
+        let Ok(path) = std::env::current_exe() else {
+            return "unknown".to_string();
+        };
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return "unknown".to_string();
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return "unknown".to_string(),
+            }
+        }
+        format!("{:x}", hasher.finalize())
     })
+}
+
+const PERF_BACKEND_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const PERF_FRONTEND_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PERF_CRASH_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const PERF_CLIENT_BODY_MAX_BYTES: usize = 64 * 1024;
+const PERF_RSS_SPIKE_DELTA_BYTES: u64 = 50 * 1024 * 1024;
+static PERF_RSS_PEAK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PERF_LAST_RSS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone)]
+struct PerfRuntimeRefs {
+    active_chats: ActiveChatRegistry,
+    session_bash_runtimes: kernel_runtime::SharedSessionBashRuntimes,
+    mcp_pool: Arc<jeikcode_capabilities::mcp::ProjectMcpPool>,
+}
+
+fn rotate_perf_log_if_large(path: &std::path::Path, max_bytes: u64) {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > max_bytes {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".old");
+        let _ = std::fs::rename(path, PathBuf::from(old));
+    }
+}
+
+fn process_memory_stats() -> serde_json::Value {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid_u32 = std::process::id();
+    let pid = Pid::from_u32(pid_u32);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory().with_cpu(),
+    );
+    let (rss_bytes, virtual_bytes, cpu_pct) = sys
+        .process(pid)
+        .map(|p| (p.memory(), p.virtual_memory(), p.cpu_usage()))
+        .unwrap_or((0, 0, 0.0));
+    let prev_rss = PERF_LAST_RSS_BYTES.swap(rss_bytes, std::sync::atomic::Ordering::Relaxed);
+    let rss_peak = PERF_RSS_PEAK_BYTES
+        .fetch_max(rss_bytes, std::sync::atomic::Ordering::Relaxed)
+        .max(rss_bytes);
+    let rss_spike =
+        prev_rss > 0 && rss_bytes.saturating_sub(prev_rss) >= PERF_RSS_SPIKE_DELTA_BYTES;
+    serde_json::json!({
+        "pid": pid_u32,
+        "rss_bytes": rss_bytes,
+        "rss_peak_bytes": rss_peak,
+        "rss_delta_bytes": rss_bytes as i64 - prev_rss as i64,
+        "rss_spike": rss_spike,
+        "virtual_bytes": virtual_bytes,
+        "cpu_pct": (cpu_pct as f64 * 100.0).round() / 100.0,
+    })
+}
+
+fn display_cache_memory_stats() -> serde_json::Value {
+    let mut entries: usize = 0;
+    let mut total_records: usize = 0;
+    let mut total_estimated_bytes: u64 = 0;
+    let mut total_cap_bytes: u64 = 0;
+    let mut total_images_bytes: u64 = 0;
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    for shard in display_log_cache_shards() {
+        let Ok(guard) = shard.try_lock() else {
+            continue;
+        };
+        entries = entries.saturating_add(guard.entries.len());
+        for entry in guard.entries.values() {
+            let mut cap_bytes: u64 = (entry.records.capacity()
+                * std::mem::size_of::<jeikcode_capabilities::session::DisplayRecord>())
+                as u64;
+            let mut img_bytes: u64 = 0;
+            let mut tool_calls: usize = 0;
+            for rec in entry.records.iter() {
+                cap_bytes = cap_bytes
+                    .saturating_add(rec.role.capacity() as u64)
+                    .saturating_add(rec.id.as_ref().map_or(0, String::capacity) as u64)
+                    .saturating_add(rec.content.capacity() as u64)
+                    .saturating_add(rec.reasoning.as_ref().map_or(0, String::capacity) as u64)
+                    .saturating_add(
+                        (rec.tool_calls.capacity()
+                            * std::mem::size_of_val(rec.tool_calls.as_slice()))
+                        .min(rec.tool_calls.capacity() * 128) as u64,
+                    );
+                tool_calls = tool_calls.saturating_add(rec.tool_calls.len());
+                for tc in &rec.tool_calls {
+                    cap_bytes = cap_bytes
+                        .saturating_add(tc.id.capacity() as u64)
+                        .saturating_add(tc.name.capacity() as u64)
+                        .saturating_add(tc.arguments.capacity() as u64);
+                }
+                for img in &rec.images {
+                    let b = (img.data.capacity() + img.media_type.capacity()) as u64;
+                    cap_bytes = cap_bytes.saturating_add(b);
+                    img_bytes = img_bytes.saturating_add(b);
+                }
+            }
+            total_records = total_records.saturating_add(entry.records.len());
+            total_estimated_bytes = total_estimated_bytes.saturating_add(entry.mem_bytes);
+            total_cap_bytes = total_cap_bytes.saturating_add(cap_bytes);
+            total_images_bytes = total_images_bytes.saturating_add(img_bytes);
+            let session_prefix: String = entry
+                .key
+                .rsplit(['/', '\\', ':'])
+                .next()
+                .unwrap_or(&entry.key)
+                .chars()
+                .take(8)
+                .collect();
+            items.push(serde_json::json!({
+                "session": session_prefix,
+                "records": entry.records.len(),
+                "tool_calls": tool_calls,
+                "estimated_bytes": entry.mem_bytes,
+                "raw_size_bytes": entry.rev.meta.size_bytes,
+                "capacity_bytes": cap_bytes,
+                "images_bytes": img_bytes,
+            }));
+        }
+    }
+    items.sort_by_key(|v| {
+        std::cmp::Reverse(
+            v.get("capacity_bytes")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+        )
+    });
+    items.truncate(8);
+    serde_json::json!({
+        "entries": entries,
+        "global_bytes": GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        "total_records": total_records,
+        "total_estimated_bytes": total_estimated_bytes,
+        "total_capacity_bytes": total_cap_bytes,
+        "total_images_bytes": total_images_bytes,
+        "top_entries": items,
+    })
+}
+
+fn active_chats_memory_stats(chats: &ActiveChatRegistry) -> serde_json::Value {
+    let mut aliases: usize = 0;
+    let mut operations: usize = 0;
+    let mut terminal_ops: usize = 0;
+    let mut standby_sessions: usize = 0;
+    let mut standby_watchers: usize = 0;
+    let mut session_seq_entries: usize = 0;
+    let mut session_terminal_entries: usize = 0;
+    let mut replay_events_total: usize = 0;
+    let mut replay_max_events: usize = 0;
+    let mut wire_cache_entries: usize = 0;
+    let mut wire_cache_bytes: u64 = 0;
+    let mut per_op: Vec<serde_json::Value> = Vec::new();
+
+    for shard in &chats.shards.aliases {
+        if let Ok(g) = shard.try_read() {
+            aliases = aliases.saturating_add(g.len());
+        }
+    }
+    for shard in &chats.shards.operations {
+        if let Ok(g) = shard.try_read() {
+            operations = operations.saturating_add(g.len());
+            for op in g.values() {
+                if op.terminal_reached {
+                    terminal_ops = terminal_ops.saturating_add(1);
+                }
+                let ev_len = op
+                    .replay
+                    .try_lock()
+                    .ok()
+                    .map(|r| r.events.len())
+                    .unwrap_or(0);
+                replay_events_total = replay_events_total.saturating_add(ev_len);
+                if ev_len > replay_max_events {
+                    replay_max_events = ev_len;
+                }
+                let (wc_len, wc_bytes) = op
+                    .wire_cache
+                    .try_lock()
+                    .ok()
+                    .map(|wc| {
+                        let bytes: u64 = wc
+                            .entries
+                            .iter()
+                            .map(|(_, _, wj, wf)| (wj.len() + wf.len()) as u64)
+                            .sum();
+                        (wc.entries.len(), bytes)
+                    })
+                    .unwrap_or((0, 0));
+                wire_cache_entries = wire_cache_entries.saturating_add(wc_len);
+                wire_cache_bytes = wire_cache_bytes.saturating_add(wc_bytes);
+                let sid_prefix: String = op
+                    .session_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(8)
+                    .collect();
+                per_op.push(serde_json::json!({
+                    "session": sid_prefix,
+                    "terminal": op.terminal_reached,
+                    "stopped": op.stopped,
+                    "replay_events": ev_len,
+                    "wire_entries": wc_len,
+                    "wire_bytes": wc_bytes,
+                }));
+            }
+        }
+    }
+    for shard in &chats.shards.sessions {
+        if let Ok(g) = shard.try_read() {
+            standby_sessions = standby_sessions.saturating_add(g.standby_watchers.len());
+            for watchers in g.standby_watchers.values() {
+                standby_watchers = standby_watchers.saturating_add(watchers.len());
+            }
+            session_seq_entries = session_seq_entries.saturating_add(g.session_seq.len());
+            session_terminal_entries =
+                session_terminal_entries.saturating_add(g.session_terminal.len());
+        }
+    }
+    per_op.sort_by_key(|v| {
+        std::cmp::Reverse(v.get("wire_bytes").and_then(|x| x.as_u64()).unwrap_or(0))
+    });
+    per_op.truncate(8);
+    serde_json::json!({
+        "active_count": chats.shards.active_count.load(std::sync::atomic::Ordering::Relaxed),
+        "aliases": aliases,
+        "operations": operations,
+        "terminal_ops": terminal_ops,
+        "standby_sessions": standby_sessions,
+        "standby_watchers": standby_watchers,
+        "session_seq_entries": session_seq_entries,
+        "session_terminal_entries": session_terminal_entries,
+        "replay_events_total": replay_events_total,
+        "replay_max_events": replay_max_events,
+        "wire_cache_entries": wire_cache_entries,
+        "wire_cache_bytes": wire_cache_bytes,
+        "top_ops": per_op,
+    })
+}
+
+/// Build live perf snapshot combining `perf_trace` read/HTTP counters and memory probes.
+fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Value {
+    let display_stats = display_cache_memory_stats();
+    let display_cache_bytes = GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let display_cache_entries = display_stats
+        .get("entries")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut snap = jeikcode_capabilities::session::perf_trace::snapshot_json();
+    let daemon_caches = if let Some(r) = refs {
+        let bash_runtimes =
+            kernel_runtime::session_bash_runtime_stats_json(&r.session_bash_runtimes);
+        let reg_stats = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+            .memory_stats();
+        let (mcp_project_slots, mcp_has_global) = r.mcp_pool.slot_count_try();
+        serde_json::json!({
+            "active_chats": active_chats_memory_stats(&r.active_chats),
+            "runtime_registry": {
+                "live_entries": reg_stats.live_entries,
+                "with_handle_count": reg_stats.with_handle_count,
+                "snapshot_count": reg_stats.snapshot_count,
+                "snapshot_messages_total": reg_stats.snapshot_messages_total,
+                "snapshot_approx_bytes": reg_stats.snapshot_approx_bytes,
+                "journal_events_total": reg_stats.journal_events_total,
+            },
+            "session_bash_runtimes": bash_runtimes,
+            "mcp_project_slots": mcp_project_slots,
+            "mcp_has_global": mcp_has_global,
+            "git": api_git::cache_stats_json(),
+            "upstream_models": api_provider::cache_stats_json(),
+            "models_dev_catalog": jeikcode_capabilities::provider::models_dev_cache_stats_json(),
+        })
+    } else {
+        let reg_stats = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+            .memory_stats();
+        serde_json::json!({
+            "runtime_registry": {
+                "live_entries": reg_stats.live_entries,
+                "with_handle_count": reg_stats.with_handle_count,
+                "snapshot_count": reg_stats.snapshot_count,
+                "snapshot_messages_total": reg_stats.snapshot_messages_total,
+                "snapshot_approx_bytes": reg_stats.snapshot_approx_bytes,
+                "journal_events_total": reg_stats.journal_events_total,
+            },
+            "git": api_git::cache_stats_json(),
+            "upstream_models": api_provider::cache_stats_json(),
+            "models_dev_catalog": jeikcode_capabilities::provider::models_dev_cache_stats_json(),
+        })
+    };
+    let process_stats = process_memory_stats();
+    let os_stats = perf_os::os_memory_and_threads_json();
+    let allocator_stats = perf_os::allocator_stats_json();
+    let alloc_profile = perf_os::alloc_profile_json();
+    let heap_walk = perf_os::heap_walk_json();
+    let ci_stats = jeikcode_capabilities::codeintel::memory_stats_json();
+    let rss_bytes = process_stats
+        .get("rss_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let priv_commit = os_stats
+        .get("private_commit_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let img_commit = os_stats
+        .get("image_commit_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let map_commit = os_stats
+        .get("mapped_commit_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let thread_count = os_stats
+        .get("thread_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let ci_bytes = perf_os::estimate_codeintel_live_bytes(&ci_stats);
+    let deltas = perf_os::compute_memory_deltas(
+        rss_bytes,
+        priv_commit,
+        img_commit,
+        map_commit,
+        thread_count,
+        display_cache_bytes,
+        ci_bytes,
+    );
+    let mut memory = serde_json::json!({
+        "process": process_stats,
+        "os": os_stats,
+        "allocator": allocator_stats,
+        "alloc_profile": alloc_profile,
+        "deltas": deltas,
+        "display_cache": display_stats,
+        "display_transcript_cache": display_transcript_cache_memory_stats(),
+        "session_caches": jeikcode_capabilities::session::memory_stats_json(),
+        "codeintel": ci_stats,
+        "daemon_caches": daemon_caches,
+    });
+    if let (Some(obj), Some(hw)) = (memory.as_object_mut(), heap_walk) {
+        obj.insert("heap_walk".into(), hw);
+    }
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert(
+            "display_cache_bytes".into(),
+            serde_json::json!(display_cache_bytes),
+        );
+        obj.insert(
+            "display_cache_entries".into(),
+            serde_json::json!(display_cache_entries),
+        );
+        obj.insert("memory".into(), memory);
+        obj.insert(
+            "ts_ms".into(),
+            serde_json::json!(jeikcode_capabilities::session::now_ms()),
+        );
+    }
+    snap
+}
+
+/// GET /debug/perf — opt-in read/HTTP/memory telemetry, 404 unless `JEIKCODE_PERF_TRACE=1`.
+async fn debug_perf_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
+        );
+    }
+    let refs = PerfRuntimeRefs {
+        active_chats: state.active_chats.clone(),
+        session_bash_runtimes: state.session_bash_runtimes.clone(),
+        mcp_pool: state.mcp_pool.clone(),
+    };
+    (StatusCode::OK, Json(build_perf_trace_snapshot(Some(&refs))))
+}
+
+/// POST /debug/perf/client — append one frontend perf/memory snapshot (404 unless enabled).
+async fn debug_perf_client_handler(body: axum::body::Bytes) -> impl IntoResponse {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
+        );
+    }
+    if body.len() > PERF_CLIENT_BODY_MAX_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "payload too large" })),
+        );
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid json" })),
+        );
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "server_ts_ms".into(),
+            serde_json::json!(jeikcode_capabilities::session::now_ms()),
+        );
+    }
+    let line = format!("{val}\n");
+    if let Some(log_path) = NativeSessionManager::sessions_root()
+        .parent()
+        .map(|h| h.join("data").join("perf-frontend.jsonl"))
+    {
+        if log_path.parent().is_some_and(|p| p.is_dir()) {
+            rotate_perf_log_if_large(&log_path, PERF_FRONTEND_LOG_MAX_BYTES);
+            if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .await
+            {
+                use tokio::io::AsyncWriteExt;
+                let _ = f.write_all(line.as_bytes()).await;
+            }
+        }
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+/// POST /debug/perf/crash — append one frontend crash/anomaly snapshot (404 unless enabled).
+async fn debug_perf_crash_handler(body: axum::body::Bytes) -> impl IntoResponse {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
+        );
+    }
+    if body.len() > PERF_CLIENT_BODY_MAX_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "payload too large" })),
+        );
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid json" })),
+        );
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "server_ts_ms".into(),
+            serde_json::json!(jeikcode_capabilities::session::now_ms()),
+        );
+    }
+    let line = format!("{val}\n");
+    if let Some(log_path) = NativeSessionManager::sessions_root()
+        .parent()
+        .map(|h| h.join("data").join("perf-crash.jsonl"))
+    {
+        if log_path.parent().is_some_and(|p| p.is_dir()) {
+            rotate_perf_log_if_large(&log_path, PERF_CRASH_LOG_MAX_BYTES);
+            if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .await
+            {
+                use tokio::io::AsyncWriteExt;
+                let _ = f.write_all(line.as_bytes()).await;
+            }
+        }
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+/// Opt-in HTTP route latency/size capture middleware (never logs query strings or tokens).
+async fn perf_http_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return next.run(req).await;
+    }
+    let method = req.method().as_str().to_string();
+    let route = jeikcode_capabilities::session::perf_trace::normalize_route_label(req.uri().path());
+    let mem_before = jeikcode_capabilities::session::perf_trace::sample_phase_mem()
+        .map(|(_, commit)| commit)
+        .unwrap_or(0);
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let bytes = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if !route.starts_with("/debug/perf") {
+        jeikcode_capabilities::session::perf_trace::record_http(
+            &method,
+            &route,
+            status,
+            bytes,
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
+        if let Some((_, mem_after)) = jeikcode_capabilities::session::perf_trace::sample_phase_mem()
+        {
+            jeikcode_capabilities::session::perf_trace::record_phase_mem_delta(
+                &format!("http:{method} {route}"),
+                mem_before,
+                mem_after,
+                8 * 1024 * 1024,
+            );
+        }
+    }
+    resp
 }
 
 /// GET /health - Health check endpoint
@@ -10383,6 +11095,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         service: "jeikcode-daemon",
         binary_hash: executable_sha256(),
         instance_id: state.daemon_instance_id.to_string(),
+        perf_trace_enabled: jeikcode_capabilities::session::perf_trace::perf_trace_enabled(),
     })
 }
 
@@ -10426,17 +11139,10 @@ async fn serve_webui_index(
                     // SameSite=Lax: set on top-level navigations (QR / shared
                     // link / chat app open) and sent on same-site fetches.
                     // Strict blocked some in-app WebView → LAN flows.
-                    let cookie = if is_tls {
-                        format!(
-                            "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure",
-                            state.webui_cookie_name, token
-                        )
-                    } else {
-                        format!(
-                            "{}={}; Path=/; HttpOnly; SameSite=Lax",
-                            state.webui_cookie_name, token
-                        )
-                    };
+                    // Issue an opaque TTL-scoped browser session ID (separate from
+                    // the raw `--token`); `ttl == 0` disables persistent cookies so
+                    // refreshing behaves like opening in incognito.
+                    let cookie = auth_token::build_browser_session_cookie(&state, &token, is_tls);
                     let mut response = webui::serve_webui(uri).await;
                     if let Ok(value) = HeaderValue::from_str(&cookie) {
                         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -10479,7 +11185,22 @@ async fn robots_txt() -> impl IntoResponse {
 }
 
 /// SPA 静态资源回退：同时纠正用户误输入的 `/token=<value>` 路径，重定向为 `/?token=<value>` 触发正常交接鉴权。
-async fn serve_webui_fallback(uri: axum::http::Uri) -> axum::response::Response {
+async fn serve_webui_fallback(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({
+                "error": {
+                    "message": format!("No route for {method} {}", uri.path()),
+                    "type": "not_found_error"
+                }
+            })),
+        )
+            .into_response();
+    }
     if let Some(raw_token) = uri.path().strip_prefix("/token=") {
         let trimmed = raw_token.trim().trim_matches('/');
         if !trimmed.is_empty()
@@ -10700,8 +11421,27 @@ async fn get_projects() -> impl IntoResponse {
 
 /// GET /projects/:hash/sessions - List sessions for a project
 async fn get_project_sessions(Path(hash): Path<String>, headers: HeaderMap) -> impl IntoResponse {
+    let trace_start = jeikcode_capabilities::session::perf_trace::perf_trace_enabled()
+        .then(std::time::Instant::now);
     match run_session_catalog_io(move || list_sessions(&hash)).await {
-        Ok(sessions) => json_response_with_etag(&headers, &sessions),
+        Ok(sessions) => {
+            let count = sessions.len() as u64;
+            let resp = json_response_with_etag(&headers, &sessions);
+            if let Some(start) = trace_start {
+                let label = if resp.status() == StatusCode::NOT_MODIFIED {
+                    "http:project_sessions:304"
+                } else {
+                    "http:project_sessions"
+                };
+                jeikcode_capabilities::session::perf_trace::record_op(
+                    label,
+                    None,
+                    count,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            resp
+        }
         Err(e) => {
             let msg = format!("Failed to list sessions: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
@@ -11056,6 +11796,43 @@ fn lookup_persisted_task_log_path(
         return None;
     }
     let sessions_root = NativeSessionManager::sessions_root();
+    if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_data_dir_for_sessions_root(&sessions_root)
+    {
+        if let Ok(store) =
+            jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
+        {
+            if let Ok(metas) = store.list_all_catalog_metas() {
+                let mut rows = Vec::with_capacity(metas.len());
+                for (bucket, meta_json) in metas {
+                    let Ok(meta) = serde_json::from_str::<
+                        jeikcode_capabilities::session::SessionMeta,
+                    >(&meta_json) else {
+                        continue;
+                    };
+                    if let Ok(Some(bytes)) = store.load_session_doc(&meta.id, "tasks") {
+                        if let Ok(ledger) = serde_json::from_slice::<
+                            jeikcode_capabilities::session::SessionTaskLedger,
+                        >(&bytes)
+                        {
+                            if let Some(path) = lookup_task_log_in_ledger(&ledger, task_id) {
+                                return Some((meta.id, path));
+                            }
+                        }
+                    }
+                    rows.push((bucket, meta.id));
+                }
+                for (bucket, sid) in rows {
+                    let manager = NativeSessionManager::with_root(sessions_root.join(bucket));
+                    if let Some(path) = lookup_task_log_in_session_history(&manager, &sid, task_id)
+                    {
+                        return Some((sid, path));
+                    }
+                }
+                return None;
+            }
+        }
+    }
     let Ok(buckets) = std::fs::read_dir(&sessions_root) else {
         return None;
     };
@@ -11283,22 +12060,13 @@ fn session_view_disk_sig(
     session_id: &str,
     manager: Option<&NativeSessionManager>,
 ) -> ((u64, u64), (u64, u64)) {
-    let stat = |path: Option<std::path::PathBuf>| -> (u64, u64) {
-        let Some(path) = path else { return (0, 0) };
-        let Ok(meta) = std::fs::metadata(path) else {
-            return (0, 0);
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-            .unwrap_or(0);
-        (mtime, meta.len())
+    use jeikcode_capabilities::session::SessionRepo;
+    let Some(manager) = manager else {
+        return ((0, 0), (0, 0));
     };
     (
-        stat(manager.and_then(|m| m.meta_path(session_id).ok())),
-        stat(manager.and_then(|m| m.telemetry_path(session_id).ok())),
+        manager.meta_revision(session_id).as_ms_len_pair(),
+        manager.telemetry_revision(session_id).as_ms_len_pair(),
     )
 }
 
@@ -11400,6 +12168,7 @@ async fn session_view_stream(
     let (snapshot, mut rx) = auth.subscribe_with_snapshot(&session_id);
     let snapshot_json = format_session_view_frame_json("view_snapshot", &snapshot);
     let (sse_tx, sse_rx) = mpsc::channel::<Arc<str>>(256);
+    let mut token_gen_rx = state.webui_tokens.subscribe_generation();
     let watch_session_id = session_id.clone();
     tokio::spawn(async move {
         let (watcher_manager, mut watcher_sig) =
@@ -11408,6 +12177,12 @@ async fn session_view_stream(
         telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                changed = token_gen_rx.changed() => {
+                    if changed.is_ok() {
+                        tracing::info!(%session_id, "closing session view SSE after token rotation");
+                    }
+                    break;
+                }
                 delta = rx.recv() => match delta {
                     Ok(delta) => {
                         if delta.session_id != session_id {
@@ -11622,6 +12397,19 @@ async fn post_session_task_input_owner(
                     .into_response();
             }
         };
+    if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+        db.record_named_event(
+            &session_id,
+            "task_ctl",
+            "input_owner",
+            &owner,
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "task_id": trimmed, "input_owner": owner }),
+        );
+    }
     if let (Some(event), Some(coord)) = (return_event, rt.coordinator()) {
         coord.push_task_update(vec![event]).await;
     }
@@ -11661,6 +12449,19 @@ async fn kill_session_task(
     let killed = rt.cancel_tasks(jeikcode_kernel::task_coordinator::CancelScope::SingleTask(
         trimmed.clone(),
     ));
+    if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+        db.record_named_event(
+            &session_id,
+            "task_ctl",
+            "kill",
+            if killed > 0 { "killed" } else { "noop" },
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "task_id": trimmed, "killed": killed }),
+        );
+    }
     publish_tasks_changed(&session_id);
     Json(serde_json::json!({
         "ok": killed > 0,
@@ -11910,42 +12711,15 @@ struct SessionFreshness {
     running: bool,
 }
 
-fn stat_session_file(path: &std::path::Path, bytes: &mut u64, mtime_ms: &mut u64) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    *bytes = bytes.saturating_add(meta.len());
-    let Ok(modified) = meta.modified() else {
-        return;
-    };
-    let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) else {
-        return;
-    };
-    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    *mtime_ms = (*mtime_ms).max(ms);
-}
-
-/// Stat the transcript files only. Does not read or parse message bodies.
+/// Stat the transcript files via `SessionRepo`. Does not read or parse message bodies.
 fn session_disk_freshness(project_hash: &str, session_id: &str) -> SessionFreshness {
+    use jeikcode_capabilities::session::SessionRepo;
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
-    let mut bytes = 0u64;
-    let mut mtime_ms = 0u64;
-    for path in [
-        manager.snapshot_path(session_id),
-        manager.jsonl_path(session_id),
-        manager.presentation_path(session_id),
-        manager.meta_path(session_id),
-        manager.telemetry_path(session_id),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        stat_session_file(&path, &mut bytes, &mut mtime_ms);
-    }
+    let stamp = manager.disk_freshness(session_id);
     SessionFreshness {
-        bytes,
-        mtime_ms,
+        bytes: stamp.bytes,
+        mtime_ms: stamp.mtime_ms,
         running: false,
     }
 }
@@ -12307,79 +13081,130 @@ fn build_session_detail_response(
                         t
                     }));
 
-                    let mut full_messages = prefix;
-                    full_messages.extend(records.iter().enumerate().map(|(index, record)| {
-                        let mut message = display_record_to_message_info(record);
-                        if let Some(duration) = elapsed.get(&index) {
-                            message.elapsed_ms = Some(*duration);
-                        }
-                        message
-                    }));
+                    let can_slice_before_convert = already_prefixed
+                        && display_is_v4
+                        && !turn_running
+                        && current_operation.is_none()
+                        && query.after_seq.is_none()
+                        && query.before_seq.is_none()
+                        && query.around.is_none()
+                        && (query.tail.is_some_and(|n| n > 0) || query.limit.is_some())
+                        && !snapshot_has_unflushed_tail(
+                            records.as_slice(),
+                            &session.snapshot.messages,
+                        );
                     let snapshot_ids: std::collections::HashSet<&str> = session
                         .snapshot
                         .messages
                         .iter()
                         .filter_map(|message| message.id.as_deref())
                         .collect();
-                    mark_display_only_archive_rows(
+                    let has_compaction = session_has_compaction_evidence(
+                        &session.snapshot,
+                        &meta,
                         records.as_slice(),
-                        &mut full_messages[prefix_len..],
-                        &snapshot_ids,
-                        snapshot_last_turn,
-                        !turn_running && meta.last_turn_id <= snapshot_last_turn,
                     );
-                    // 展示日志在 turn_complete 才落盘。运行中/刚停止/硬杀死的尾巴只存在于
-                    // inflight 快照：按最后一条共享 id 之后整段投影，画布与大纲共用
-                    // 同一套绝对下标，刷新后与直播看到的完全一致。
-                    // The append is idempotent (only rows after the last shared id), so
-                    // a fully settled v4 log is untouched; an idle crashed turn (no
-                    // completed `turn_stat`, so `v4_display_covers...` cannot see it)
-                    // still gets its checkpointed tail back.
-                    append_snapshot_tail(
-                        &mut full_messages,
-                        &mut turns,
-                        &session.snapshot.messages,
-                        std::path::Path::new(&session.meta.working_dir),
-                    );
-                    if !display_is_v4 && !turn_running && !full_messages.is_empty() {
-                        // Lazy v3 -> v4 migration: the current merged projection is
-                        // complete enough to become the v4 source of truth. The next
-                        // read never re-enters this branch.
-                        let records: Vec<_> = full_messages
-                            .iter()
-                            .enumerate()
-                            .map(|(index, message)| {
-                                display_record_from_message_info(&session.meta.id, index, message)
-                            })
-                            .collect();
-                        let _ = display_manager.write_display_backfill(
+                    if can_slice_before_convert {
+                        let (message_count, offset, mut window, pinned) =
+                            build_settled_display_page(
+                                records.as_slice(),
+                                &elapsed,
+                                &snapshot_ids,
+                                snapshot_last_turn,
+                                meta.last_turn_id <= snapshot_last_turn,
+                                has_compaction,
+                                query,
+                            );
+                        append_streaming_before_pending(
+                            &mut window,
+                            &mut turns,
                             &session.meta.id,
-                            &records,
-                            snapshot_last_turn,
+                            current_operation.as_deref(),
+                            std::path::Path::new(&session.meta.working_dir),
+                            offset,
                         );
+                        annotate_client_input_ids(&mut window, &session.meta.id);
+                        attach_display_images(
+                            &mut window,
+                            std::path::Path::new(&session.meta.working_dir),
+                            &session.meta.id,
+                        );
+                        repair_display_clock(&mut window);
+                        (turns, message_count, offset, window, pinned)
+                    } else {
+                        let mut full_messages = prefix;
+                        full_messages.extend(records.iter().enumerate().map(|(index, record)| {
+                            let mut message = display_record_to_message_info(record);
+                            if let Some(duration) = elapsed.get(&index) {
+                                message.elapsed_ms = Some(*duration);
+                            }
+                            message
+                        }));
+                        mark_display_only_archive_rows(
+                            records.as_slice(),
+                            &mut full_messages[prefix_len..],
+                            &snapshot_ids,
+                            snapshot_last_turn,
+                            !turn_running && meta.last_turn_id <= snapshot_last_turn,
+                            has_compaction,
+                        );
+                        // 展示日志在 turn_complete 才落盘。运行中/刚停止/硬杀死的尾巴只存在于
+                        // inflight 快照：按最后一条共享 id 之后整段投影，画布与大纲共用
+                        // 同一套绝对下标，刷新后与直播看到的完全一致。
+                        // The append is idempotent (only rows after the last shared id), so
+                        // a fully settled v4 log is untouched; an idle crashed turn (no
+                        // completed `turn_stat`, so `v4_display_covers...` cannot see it)
+                        // still gets its checkpointed tail back.
+                        append_snapshot_tail(
+                            &mut full_messages,
+                            &mut turns,
+                            &session.snapshot.messages,
+                            std::path::Path::new(&session.meta.working_dir),
+                        );
+                        if !display_is_v4 && !turn_running && !full_messages.is_empty() {
+                            // Lazy v3 -> v4 migration: the current merged projection is
+                            // complete enough to become the v4 source of truth. The next
+                            // read never re-enters this branch.
+                            let records: Vec<_> = full_messages
+                                .iter()
+                                .enumerate()
+                                .map(|(index, message)| {
+                                    display_record_from_message_info(
+                                        &session.meta.id,
+                                        index,
+                                        message,
+                                    )
+                                })
+                                .collect();
+                            let _ = display_manager.write_display_backfill(
+                                &session.meta.id,
+                                &records,
+                                snapshot_last_turn,
+                            );
+                        }
+                        append_streaming_before_pending(
+                            &mut full_messages,
+                            &mut turns,
+                            &session.meta.id,
+                            current_operation.as_deref(),
+                            std::path::Path::new(&session.meta.working_dir),
+                            0,
+                        );
+                        annotate_client_input_ids(&mut full_messages, &session.meta.id);
+                        attach_display_images(
+                            &mut full_messages,
+                            std::path::Path::new(&session.meta.working_dir),
+                            &session.meta.id,
+                        );
+                        repair_display_clock(&mut full_messages);
+                        let (message_count, offset, window, pinned) =
+                            if let Some(after_seq) = query.after_seq {
+                                take_session_after(full_messages, after_seq)
+                            } else {
+                                take_session_page(full_messages, &query)
+                            };
+                        (turns, message_count, offset, window, pinned)
                     }
-                    append_streaming_before_pending(
-                        &mut full_messages,
-                        &mut turns,
-                        &session.meta.id,
-                        current_operation.as_deref(),
-                        std::path::Path::new(&session.meta.working_dir),
-                        0,
-                    );
-                    annotate_client_input_ids(&mut full_messages, &session.meta.id);
-                    attach_display_images(
-                        &mut full_messages,
-                        std::path::Path::new(&session.meta.working_dir),
-                        &session.meta.id,
-                    );
-                    repair_display_clock(&mut full_messages);
-                    let (message_count, offset, window, pinned) =
-                        if let Some(after_seq) = query.after_seq {
-                            take_session_after(full_messages, after_seq)
-                        } else {
-                            take_session_page(full_messages, &query)
-                        };
-                    (turns, message_count, offset, window, pinned)
                 } else {
                     // v4 missing/incomplete: one-time migration or explicit-mutation
                     // rebuild. This branch writes v4 before returning; a normal
@@ -12438,15 +13263,13 @@ fn build_session_detail_response(
                     // turn is never frozen into the log half-way. If an existing log
                     // is already beyond the readable ceiling, do not rewrite it on
                     // every read (the next read would fail the same way).
-                    let display_too_large = display_manager
-                        .display_path(&session.meta.id)
-                        .ok()
-                        .and_then(|path| std::fs::metadata(path).ok())
-                        .is_some_and(|metadata| {
-                            metadata.len()
-                                > jeikcode_capabilities::session::display::MAX_DISPLAY_READ_BYTES
-                                    as u64
-                        });
+                    let display_too_large = {
+                        use jeikcode_capabilities::session::TimelineReader;
+                        display_manager.display_exceeds_bytes(
+                            &session.meta.id,
+                            jeikcode_capabilities::session::display::MAX_DISPLAY_READ_BYTES,
+                        )
+                    };
                     if !turn_running && !messages.is_empty() && !display_too_large {
                         let records: Vec<_> = messages
                             .iter()
@@ -12648,46 +13471,92 @@ pub(crate) struct ImageSidecar {
     pub sets: Vec<Vec<ImageData>>,
 }
 
-fn image_sidecar_path(working_dir: &std::path::Path, session_id: &str) -> PathBuf {
-    jeikcode_capabilities::session::SessionManager::for_project(working_dir)
-        .root()
-        .join(format!("{session_id}.images.json"))
-}
-
 /// Append a VL-preprocessed message's ORIGINAL images to the session's display-only
-/// sidecar. Best-effort: a failure just means the image later shows as the "missing"
-/// placeholder — it never blocks the turn and never touches the model context.
+/// sidecar, deduplicating image payloads into `data/blobs/` when available. Best-effort:
+/// a failure just means the image later shows as the "missing" placeholder — it never
+/// blocks the turn and never touches the model context.
 pub(crate) fn append_display_images(
     working_dir: &std::path::Path,
     session_id: &str,
     images: Vec<ImageData>,
 ) {
+    use base64::Engine as _;
+    use jeikcode_capabilities::session::{
+        BlobKind, GlobalBlobStore, SessionRepo, IMAGE_BLOB_REF_PREFIX,
+    };
     if images.is_empty() {
         return;
     }
-    let path = image_sidecar_path(working_dir, session_id);
-    let mut sidecar: ImageSidecar = std::fs::read(&path)
-        .ok()
+    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+    let blob_store = GlobalBlobStore::for_sessions_root(manager.root()).ok();
+    let stored_images: Vec<ImageData> = images
+        .into_iter()
+        .map(|mut img| {
+            if img.missing || img.data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                return img;
+            }
+            if let Some(store) = &blob_store {
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&img.data) {
+                    if let Ok(sha) =
+                        store.put_typed_pinned(&raw, BlobKind::Image, Some(&img.media_type), true)
+                    {
+                        store.record_refs("session", session_id, std::slice::from_ref(&sha));
+                        img.data = format!("{IMAGE_BLOB_REF_PREFIX}{sha}");
+                    }
+                }
+            }
+            img
+        })
+        .collect();
+    let mut sidecar: ImageSidecar = manager
+        .read_images_sidecar_bytes(session_id)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    sidecar.sets.push(images);
+    sidecar.sets.push(stored_images);
     if let Ok(bytes) = serde_json::to_vec(&sidecar) {
-        let _ = std::fs::write(&path, bytes);
+        let _ = manager.write_images_sidecar_bytes(session_id, &bytes);
     }
 }
 
 /// Re-attach display-only sidecar images to the VL-preprocessed user messages that
-/// currently render the "missing image" placeholder, IN ORDER. Real (vision-model)
-/// images and non-user messages are left untouched.
+/// currently render the "missing image" placeholder, IN ORDER. Transparently hydrates
+/// `blob:<sha256>` entries from `data/blobs/` while keeping legacy inline base64 intact.
 pub(crate) fn attach_display_images(
     messages: &mut [MessageInfo],
     working_dir: &std::path::Path,
     session_id: &str,
 ) {
-    let sets = std::fs::read(image_sidecar_path(working_dir, session_id))
-        .ok()
+    use base64::Engine as _;
+    use jeikcode_capabilities::session::{GlobalBlobStore, SessionRepo, IMAGE_BLOB_REF_PREFIX};
+    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+    let blob_store = GlobalBlobStore::for_sessions_root(manager.root()).ok();
+    let sets: Vec<Vec<ImageData>> = manager
+        .read_images_sidecar_bytes(session_id)
         .and_then(|bytes| serde_json::from_slice::<ImageSidecar>(&bytes).ok())
-        .map(|sidecar| sidecar.sets)
+        .map(|sidecar| {
+            sidecar
+                .sets
+                .into_iter()
+                .map(|set| {
+                    set.into_iter()
+                        .map(|mut img| {
+                            if let Some(sha) = img.data.strip_prefix(IMAGE_BLOB_REF_PREFIX) {
+                                if let Some(raw) = blob_store
+                                    .as_ref()
+                                    .and_then(|s| s.get_bytes(sha).ok().flatten())
+                                {
+                                    img.data =
+                                        base64::engine::general_purpose::STANDARD.encode(raw);
+                                } else {
+                                    img = ImageData::missing_placeholder();
+                                }
+                            }
+                            img
+                        })
+                        .collect()
+                })
+                .collect()
+        })
         .unwrap_or_default();
     attach_image_sets(messages, sets);
 }
@@ -13042,16 +13911,66 @@ fn attach_image_sets(messages: &mut [MessageInfo], sets: Vec<Vec<ImageData>>) {
 /// The display log is also read on every history page. Keep a small LRU across
 /// sessions so warm-switching does not re-read + re-parse a multi-megabyte JSONL
 /// per page. Both the per-entry and total budgets are bounded.
-const MAX_CACHED_DISPLAY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHED_DISPLAY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CACHED_DISPLAY_ENTRIES: usize = 8;
-const MAX_CACHED_DISPLAY_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CACHED_DISPLAY_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
+
+static GLOBAL_DISPLAY_CACHE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn add_global_display_bytes(bytes: u64) {
+    GLOBAL_DISPLAY_CACHE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn sub_global_display_bytes(bytes: u64) {
+    let _ = GLOBAL_DISPLAY_CACHE_BYTES.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| Some(current.saturating_sub(bytes)),
+    );
+}
+
+fn estimate_display_cache_bytes(
+    rev: jeikcode_capabilities::session::DisplayRevision,
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+) -> u64 {
+    let mut mem = rev.meta.size_bytes;
+    for rec in records {
+        mem = mem
+            .saturating_add(rec.role.len() as u64)
+            .saturating_add(rec.id.as_deref().map_or(0, str::len) as u64)
+            .saturating_add(rec.content.len() as u64)
+            .saturating_add(rec.reasoning.as_deref().map_or(0, str::len) as u64)
+            .saturating_add(
+                rec.tool_calls
+                    .iter()
+                    .map(|tc| tc.id.len() + tc.name.len() + tc.arguments.len())
+                    .sum::<usize>() as u64,
+            )
+            .saturating_add(
+                rec.images
+                    .iter()
+                    .map(|img| img.data.len() + img.media_type.len())
+                    .sum::<usize>() as u64,
+            )
+            .saturating_add(256);
+    }
+    mem.max(rev.total_bytes())
+}
+
+static DISPLAY_CACHE_ACCESS_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_display_cache_access_seq() -> u64 {
+    DISPLAY_CACHE_ACCESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 struct DisplayLogCacheEntry {
     key: String,
-    log_mtime: Option<std::time::SystemTime>,
-    log_len: u64,
-    meta_mtime: Option<std::time::SystemTime>,
-    meta_len: u64,
+    rev: jeikcode_capabilities::session::DisplayRevision,
+    mem_bytes: u64,
+    last_access_seq: u64,
+    last_access: std::time::Instant,
     meta: jeikcode_capabilities::session::DisplayMeta,
     records: Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 }
@@ -13061,28 +13980,31 @@ struct DisplayLogCache {
     entries: HashMap<String, DisplayLogCacheEntry>,
     order: std::collections::VecDeque<String>,
     total_bytes: u64,
+    track_global: bool,
 }
 
 impl DisplayLogCache {
+    fn sharded() -> Self {
+        Self {
+            track_global: true,
+            ..Self::default()
+        }
+    }
+
     fn get(
         &mut self,
         key: &str,
-        log_mtime: Option<std::time::SystemTime>,
-        log_len: u64,
-        meta_mtime: Option<std::time::SystemTime>,
-        meta_len: u64,
+        rev: jeikcode_capabilities::session::DisplayRevision,
     ) -> Option<(
         jeikcode_capabilities::session::DisplayMeta,
         Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
     )> {
-        let entry = self.entries.get(key)?;
-        if entry.log_mtime != log_mtime
-            || entry.log_len != log_len
-            || entry.meta_mtime != meta_mtime
-            || entry.meta_len != meta_len
-        {
+        let entry = self.entries.get_mut(key)?;
+        if entry.rev != rev {
             return None;
         }
+        entry.last_access_seq = next_display_cache_access_seq();
+        entry.last_access = std::time::Instant::now();
         let meta = entry.meta.clone();
         let records = entry.records.clone();
         self.order.retain(|item| item != key);
@@ -13090,44 +14012,106 @@ impl DisplayLogCache {
         Some((meta, records))
     }
 
-    fn insert(&mut self, entry: DisplayLogCacheEntry) {
+    fn insert(&mut self, mut entry: DisplayLogCacheEntry) {
+        if entry.mem_bytes == 0 {
+            entry.mem_bytes = estimate_display_cache_bytes(entry.rev, &entry.records);
+        }
+        if entry.last_access_seq == 0 {
+            entry.last_access_seq = next_display_cache_access_seq();
+            entry.last_access = std::time::Instant::now();
+        }
         let key = entry.key.clone();
-        let bytes = entry.log_len.saturating_add(entry.meta_len);
+        let bytes = entry.mem_bytes;
         if let Some(previous) = self.entries.remove(&key) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(previous.log_len.saturating_add(previous.meta_len));
+            let prev_bytes = previous.mem_bytes;
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+            if self.track_global {
+                sub_global_display_bytes(prev_bytes);
+            }
         }
         self.order.retain(|item| item != &key);
         self.order.push_back(key.clone());
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if self.track_global {
+            add_global_display_bytes(bytes);
+        }
         self.entries.insert(key, entry);
         while self.entries.len() > MAX_CACHED_DISPLAY_ENTRIES
             || self.total_bytes > MAX_CACHED_DISPLAY_TOTAL_BYTES
+            || (self.track_global
+                && GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+                    > MAX_CACHED_DISPLAY_TOTAL_BYTES)
         {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(evicted.log_len.saturating_add(evicted.meta_len));
+                let evicted_bytes = evicted.mem_bytes;
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+                if self.track_global {
+                    sub_global_display_bytes(evicted_bytes);
+                }
             }
         }
+    }
+
+    fn evict_oldest_one(&mut self) -> Option<u64> {
+        let oldest = self.order.pop_front()?;
+        let evicted = self.entries.remove(&oldest)?;
+        let evicted_bytes = evicted.mem_bytes;
+        self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        if self.track_global {
+            sub_global_display_bytes(evicted_bytes);
+        }
+        Some(evicted_bytes)
+    }
+
+    fn oldest_access_seq(&self) -> Option<u64> {
+        let oldest = self.order.front()?;
+        self.entries.get(oldest).map(|e| e.last_access_seq)
+    }
+
+    fn sweep_idle(&mut self, ttl: std::time::Duration) -> usize {
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now.duration_since(e.last_access) >= ttl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = 0usize;
+        for key in expired {
+            if let Some(removed) = self.entries.remove(&key) {
+                let removed_bytes = removed.mem_bytes;
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+                if self.track_global {
+                    sub_global_display_bytes(removed_bytes);
+                }
+                evicted += 1;
+            }
+            self.order.retain(|item| item != &key);
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+        evicted
     }
 
     fn invalidate_session(&mut self, session_id: &str) {
         let keys: Vec<String> = self
             .entries
             .keys()
-            .filter(|k| k.contains(session_id))
+            .filter(|k| k.rsplit('\u{1f}').next() == Some(session_id))
             .cloned()
             .collect();
         for key in keys {
             if let Some(removed) = self.entries.remove(&key) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(removed.log_len.saturating_add(removed.meta_len));
+                let removed_bytes = removed.mem_bytes;
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+                if self.track_global {
+                    sub_global_display_bytes(removed_bytes);
+                }
             }
             self.order.retain(|item| item != &key);
         }
@@ -13159,18 +14143,69 @@ fn display_log_cache() -> &'static std::sync::Mutex<DisplayLogCache> {
     CACHE.get_or_init(|| std::sync::Mutex::new(DisplayLogCache::default()))
 }
 
-fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCache> {
+fn display_log_cache_shards() -> &'static Vec<std::sync::Mutex<DisplayLogCache>> {
     static SHARDS: std::sync::OnceLock<Vec<std::sync::Mutex<DisplayLogCache>>> =
         std::sync::OnceLock::new();
-    let shards = SHARDS.get_or_init(|| {
+    SHARDS.get_or_init(|| {
         (0..DISPLAY_CACHE_SHARDS)
-            .map(|_| std::sync::Mutex::new(DisplayLogCache::default()))
+            .map(|_| std::sync::Mutex::new(DisplayLogCache::sharded()))
             .collect()
-    });
-    &shards[display_cache_shard_idx(id)]
+    })
 }
 
-/// 只读探测 `DisplayLogCache` 命中（先查内存分片再校验文件戳，冷未命中零磁盘 stat）。
+fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCache> {
+    &display_log_cache_shards()[display_cache_shard_idx(id)]
+}
+
+const DISPLAY_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn sweep_idle_display_cache() -> usize {
+    let mut evicted = 0usize;
+    for shard in display_log_cache_shards() {
+        if let Ok(mut guard) = shard.try_lock() {
+            evicted += guard.sweep_idle(DISPLAY_CACHE_IDLE_TTL);
+        }
+    }
+    evicted
+}
+
+/// Evict globally oldest entries across all shards after releasing the inserting shard lock
+/// so one heavy shard never monopolizes the 48 MiB budget and no two shard locks overlap.
+fn evict_global_display_cache_overflow(exclude_idx: usize) {
+    let shards = display_log_cache_shards();
+    for _ in 0..(DISPLAY_CACHE_SHARDS * MAX_CACHED_DISPLAY_ENTRIES) {
+        if GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+            <= MAX_CACHED_DISPLAY_TOTAL_BYTES
+        {
+            break;
+        }
+        let mut victim: Option<(usize, u64)> = None;
+        for (idx, shard) in shards.iter().enumerate() {
+            if let Ok(guard) = shard.try_lock() {
+                if let Some(seq) = guard.oldest_access_seq() {
+                    if victim.map_or(true, |(_, best)| seq < best) {
+                        victim = Some((idx, seq));
+                    }
+                }
+            }
+        }
+        let Some((victim_idx, _)) = victim.or(Some((exclude_idx, 0))) else {
+            break;
+        };
+        let evicted = shards[victim_idx]
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.evict_oldest_one());
+        if evicted.is_none() && victim_idx == exclude_idx {
+            break;
+        }
+        if evicted.is_none() {
+            continue;
+        }
+    }
+}
+
+/// 只读探测 `DisplayLogCache` 命中（先查内存分片再校验 opaque revision，冷未命中零磁盘 stat）。
 pub(crate) fn peek_display_cached(
     manager: &NativeSessionManager,
     id: &str,
@@ -13178,8 +14213,8 @@ pub(crate) fn peek_display_cached(
     jeikcode_capabilities::session::DisplayMeta,
     Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 )> {
-    let log_path = manager.display_path(id).ok()?;
-    let key = log_path.to_string_lossy().into_owned();
+    use jeikcode_capabilities::session::TimelineReader;
+    let key = manager.display_cache_key(id);
     let cache = display_log_cache_shard(id);
     // 先仅持分片锁确认 key 是否存在，绝大部分冷会话可直接零 syscall 跳过。
     {
@@ -13188,32 +14223,15 @@ pub(crate) fn peek_display_cached(
             return None;
         }
     }
-    let meta_path = manager.display_meta_path(id).ok()?;
-    let log_metadata = std::fs::metadata(&log_path).ok()?;
-    let meta_metadata = std::fs::metadata(&meta_path).ok()?;
-    let log_len = log_metadata.len();
-    if log_len > MAX_CACHED_DISPLAY_BYTES {
+    let rev = manager.display_revision(id)?;
+    if rev.log.size_bytes > MAX_CACHED_DISPLAY_BYTES {
         return None;
     }
-    let log_mtime = log_metadata.modified().ok();
-    let meta_mtime = meta_metadata.modified().ok();
-    let meta_len = meta_metadata.len();
-    let guard = cache.lock().ok()?;
-    let entry = guard.entries.get(&key)?;
-    if entry.log_mtime == log_mtime
-        && entry.log_len == log_len
-        && entry.meta_mtime == meta_mtime
-        && entry.meta_len == meta_len
-    {
-        Some((entry.meta.clone(), entry.records.clone()))
-    } else {
-        None
-    }
+    let mut guard = cache.lock().ok()?;
+    guard.get(&key, rev)
 }
 
-/// Read a complete display log with an mtime+length guarded cache. The log is
-/// append-only; both the log and its meta sidecar are part of the fingerprint,
-/// so a new turn (or a backfill/invalidation) misses the cache immediately.
+/// Read a complete display log with an opaque revision-guarded cache.
 fn read_display_cached(
     manager: &NativeSessionManager,
     id: &str,
@@ -13232,100 +14250,230 @@ fn read_display_with_cache(
     jeikcode_capabilities::session::DisplayMeta,
     Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 )> {
-    let log_path = manager.display_path(id).ok()?;
-    let meta_path = manager.display_meta_path(id).ok()?;
-    let log_metadata = std::fs::metadata(&log_path).ok()?;
-    let meta_metadata = std::fs::metadata(&meta_path).ok()?;
-    let log_mtime = log_metadata.modified().ok();
-    let meta_mtime = meta_metadata.modified().ok();
-    let log_len = log_metadata.len();
-    let meta_len = meta_metadata.len();
-    let key = log_path.to_string_lossy().into_owned();
+    use jeikcode_capabilities::session::TimelineReader;
+    let rev = manager.display_revision(id)?;
+    let key = manager.display_cache_key(id);
 
     // Do not cache an oversized log: the read itself is the memory risk.
-    if log_len > MAX_CACHED_DISPLAY_BYTES {
+    if rev.log.size_bytes > MAX_CACHED_DISPLAY_BYTES {
+        jeikcode_capabilities::session::perf_trace::record_op(
+            "display_cache:oversized",
+            Some(id),
+            rev.log.size_bytes,
+            0.0,
+        );
         return manager
-            .read_display(id)
+            .read_display_all(id)
             .ok()
             .flatten()
             .map(|(meta, records)| (meta, Arc::new(records)));
     }
 
     if let Ok(mut guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key, log_mtime, log_len, meta_mtime, meta_len) {
+        if let Some(hit) = guard.get(&key, rev) {
+            jeikcode_capabilities::session::perf_trace::record_op(
+                "display_cache:hit",
+                Some(id),
+                rev.log.size_bytes,
+                0.0,
+            );
             return Some(hit);
         }
     }
 
-    let (meta, records) = manager.read_display(id).ok().flatten()?;
+    jeikcode_capabilities::session::perf_trace::record_op(
+        "display_cache:miss",
+        Some(id),
+        rev.log.size_bytes,
+        0.0,
+    );
+    let (meta, records) = manager.read_display_all(id).ok().flatten()?;
     let records = Arc::new(records);
+    let mem_bytes = estimate_display_cache_bytes(rev, &records);
+    let shard_idx = display_cache_shard_idx(id);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(DisplayLogCacheEntry {
             key,
-            log_mtime,
-            log_len,
-            meta_mtime,
-            meta_len,
+            rev,
+            mem_bytes,
+            last_access_seq: next_display_cache_access_seq(),
+            last_access: std::time::Instant::now(),
             meta: meta.clone(),
             records: records.clone(),
         });
     }
+    if GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+        > MAX_CACHED_DISPLAY_TOTAL_BYTES
+    {
+        evict_global_display_cache_overflow(shard_idx);
+    }
     Some((meta, records))
 }
 
-/// Single-entry cache for the parsed raw transcript. `getSession` is called on
-/// every history page (48 rows) and by background reconciliation, so re-reading
-/// a multi-megabyte JSONL each time would stall the timeline. The fingerprint
-/// (mtime + length) invalidates the entry as soon as a turn is flushed.
+const MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const DISPLAY_TRANSCRIPT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn next_transcript_cache_access_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn transcript_turns_mem_bytes(turns: &[jeikcode_capabilities::session::TurnRecord]) -> u64 {
+    let mut bytes = 0u64;
+    for t in turns {
+        bytes = bytes.saturating_add(t.user.capacity() as u64);
+        bytes = bytes.saturating_add(t.assistant.capacity() as u64);
+        bytes = bytes.saturating_add(t.reasoning.capacity() as u64);
+        for tool in &t.tools {
+            bytes = bytes.saturating_add(tool.args.capacity() as u64);
+            bytes = bytes.saturating_add(tool.result.capacity() as u64);
+        }
+    }
+    bytes
+}
+
+/// Single-entry cache for the parsed raw transcript guarded by opaque `RevisionToken`.
 struct DisplayTranscriptCache {
     key: String,
-    mtime: Option<std::time::SystemTime>,
-    len: u64,
+    rev: Option<jeikcode_capabilities::session::RevisionToken>,
+    mem_bytes: u64,
+    last_access: std::time::Instant,
+    last_access_seq: u64,
     turns: Arc<Vec<jeikcode_capabilities::session::TurnRecord>>,
 }
 
-fn display_transcript_cache_shard(
-    key: &str,
-) -> &'static std::sync::Mutex<Option<DisplayTranscriptCache>> {
+fn display_transcript_cache_shards(
+) -> &'static Vec<std::sync::Mutex<Option<DisplayTranscriptCache>>> {
     static SHARDS: std::sync::OnceLock<Vec<std::sync::Mutex<Option<DisplayTranscriptCache>>>> =
         std::sync::OnceLock::new();
-    let shards = SHARDS.get_or_init(|| {
+    SHARDS.get_or_init(|| {
         (0..DISPLAY_CACHE_SHARDS)
             .map(|_| std::sync::Mutex::new(None))
             .collect()
-    });
-    &shards[display_cache_shard_idx(key)]
+    })
+}
+
+fn sweep_idle_display_transcript_cache() -> usize {
+    let mut evicted = 0usize;
+    let now = std::time::Instant::now();
+    for shard in display_transcript_cache_shards() {
+        if let Ok(mut guard) = shard.try_lock() {
+            if let Some(cache) = guard.as_ref() {
+                if now.duration_since(cache.last_access) >= DISPLAY_TRANSCRIPT_CACHE_TTL {
+                    *guard = None;
+                    evicted += 1;
+                }
+            }
+        }
+    }
+    evicted
+}
+
+fn evict_display_transcript_cache_overflow(keep_shard_idx: usize) {
+    let shards = display_transcript_cache_shards();
+    loop {
+        let mut total = 0u64;
+        let mut oldest: Option<(usize, u64)> = None;
+        for (idx, shard) in shards.iter().enumerate() {
+            if let Ok(guard) = shard.try_lock() {
+                if let Some(cache) = guard.as_ref() {
+                    total = total.saturating_add(cache.mem_bytes);
+                    if idx != keep_shard_idx
+                        && oldest.map_or(true, |(_, seq)| cache.last_access_seq < seq)
+                    {
+                        oldest = Some((idx, cache.last_access_seq));
+                    }
+                }
+            }
+        }
+        if total <= MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES {
+            break;
+        }
+        let Some((victim_idx, _)) = oldest else {
+            break;
+        };
+        if let Ok(mut guard) = shards[victim_idx].try_lock() {
+            if guard.take().is_none() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn display_transcript_cache_memory_stats() -> serde_json::Value {
+    let mut entries = 0usize;
+    let mut turns_total = 0usize;
+    let mut text_bytes = 0u64;
+    let mut top = Vec::new();
+    for shard in display_transcript_cache_shards() {
+        if let Ok(guard) = shard.try_lock() {
+            if let Some(cache) = guard.as_ref() {
+                entries += 1;
+                let turns = cache.turns.len();
+                turns_total += turns;
+                let bytes = cache.mem_bytes;
+                text_bytes = text_bytes.saturating_add(bytes);
+                top.push(serde_json::json!({
+                    "key": cache.key.chars().take(16).collect::<String>(),
+                    "turns": turns,
+                    "text_bytes": bytes,
+                }));
+            }
+        }
+    }
+    serde_json::json!({
+        "entries": entries,
+        "turns_total": turns_total,
+        "text_bytes": text_bytes,
+        "cap_bytes": MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES,
+        "ttl_secs": DISPLAY_TRANSCRIPT_CACHE_TTL.as_secs(),
+        "top_entries": top,
+    })
 }
 
 /// Read the append-only transcript for display reconstruction, with a
-/// fingerprint-guarded per-shard cache. `None` means the transcript cannot
-/// be read (no file / corrupt); callers then keep the snapshot-only projection.
+/// fingerprint-guarded per-shard cache (capped at 16 MiB globally with 5-minute
+/// idle eviction). `None` means the transcript cannot be read (no file / corrupt);
+/// callers then keep the snapshot-only projection.
 fn load_display_transcript(
     project_hash: &str,
     id: &str,
 ) -> Option<Arc<Vec<jeikcode_capabilities::session::TurnRecord>>> {
+    use jeikcode_capabilities::session::TimelineReader;
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
-    let path = manager.jsonl_path(id).ok()?;
-    let metadata = std::fs::metadata(&path).ok();
-    let mtime = metadata.as_ref().and_then(|m| m.modified().ok());
-    let len = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-    let key = format!("{project_hash}/{id}");
-    let cache_shard = display_transcript_cache_shard(&key);
+    let rev = manager.transcript_revision(id);
+    let key = manager.transcript_cache_key(id);
+    let shard_idx = display_cache_shard_idx(&key);
+    let cache_shard = &display_transcript_cache_shards()[shard_idx];
 
     let mut guard = cache_shard.lock().ok()?;
-    if let Some(cache) = guard.as_ref() {
-        if cache.key == key && cache.mtime == mtime && cache.len == len {
+    if let Some(cache) = guard.as_mut() {
+        if cache.key == key && cache.rev == rev {
+            cache.last_access = std::time::Instant::now();
+            cache.last_access_seq = next_transcript_cache_access_seq();
             return Some(cache.turns.clone());
         }
     }
-    let turns = Arc::new(manager.read_transcript_turns(id).ok()?);
-    *guard = Some(DisplayTranscriptCache {
-        key,
-        mtime,
-        len,
-        turns: turns.clone(),
-    });
+    let turns = Arc::new(manager.read_transcript_turns_all(id).ok()?);
+    let mem_bytes = transcript_turns_mem_bytes(&turns);
+    if mem_bytes <= MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES {
+        *guard = Some(DisplayTranscriptCache {
+            key,
+            rev,
+            mem_bytes,
+            last_access: std::time::Instant::now(),
+            last_access_seq: next_transcript_cache_access_seq(),
+            turns: turns.clone(),
+        });
+        drop(guard);
+        evict_display_transcript_cache_overflow(shard_idx);
+    } else {
+        // Oversized single transcript: serve it to the caller without pinning it in RAM.
+        *guard = None;
+    }
     Some(turns)
 }
 
@@ -14184,17 +15332,78 @@ fn annotate_client_input_ids(messages: &mut [MessageInfo], session_id: &str) {
     annotate_client_input_ids_with(messages, &by_message);
 }
 
+/// 判断当前会话是否存在真实的上下文压缩证据，避免把未压缩的孤儿展示行误标为「压缩前历史」。
+fn session_has_compaction_evidence(
+    snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    display_meta: &jeikcode_capabilities::session::DisplayMeta,
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+) -> bool {
+    display_meta.backfilled
+        || snapshot.compaction_baseline_tokens.is_some()
+        || snapshot.messages.iter().any(|message| {
+            message.synthetic
+                && jeikcode_capabilities::compaction::is_compaction_anchor_text(&message.text)
+        })
+        || records.iter().any(|record| {
+            record.notice_kind == Some(jeikcode_kernel::event::NoticeKind::Compaction)
+                || record
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("compact:"))
+        })
+}
+
+/// 删除/截断/回写消息后保持 `turn_counter` 单调不回绕，避免后续回合与只增展示账本 `turn_id` 撞车。
+fn clamped_mutation_turn_counter_from(
+    derived_turn: u64,
+    prev_turn_counter: u64,
+    prev_meta_high_turn: u64,
+    display_last_turn: u64,
+) -> u64 {
+    derived_turn
+        .max(prev_turn_counter)
+        .max(prev_meta_high_turn)
+        .max(display_last_turn)
+}
+
+fn clamped_mutation_turn_counter(
+    derived_turn: u64,
+    prev_turn_counter: u64,
+    prev_meta_high_turn: u64,
+    manager: &NativeSessionManager,
+    session_id: &str,
+) -> u64 {
+    let display_last_turn = manager
+        .read_display_meta(session_id)
+        .ok()
+        .flatten()
+        .map(|meta| meta.last_turn_id)
+        .unwrap_or(0);
+    clamped_mutation_turn_counter_from(
+        derived_turn,
+        prev_turn_counter,
+        prev_meta_high_turn,
+        display_last_turn,
+    )
+}
+
 /// Mark display-log rows that no longer exist in the kernel snapshot as
-/// display-only/read-only. Compaction drains model context while the display
-/// log stays append-only; editing such a row by id would return "message not
-/// found". The WebUI already renders `transcript_archive` rows as read-only.
+/// display-only/read-only. Genuine compaction drains model context while the
+/// display log stays append-only (`transcript_archive`); non-compacted orphan
+/// rows are labeled `display_only` so the UI does not falsely claim compaction.
 fn mark_display_only_archive_rows(
     records: &[jeikcode_capabilities::session::DisplayRecord],
     messages: &mut [MessageInfo],
     snapshot_ids: &std::collections::HashSet<&str>,
     persisted_last_turn: u64,
     mark_latest: bool,
+    has_compaction: bool,
 ) {
+    let origin = if has_compaction {
+        "transcript_archive"
+    } else {
+        "display_only"
+    };
     for (record, message) in records.iter().zip(messages.iter_mut()) {
         // A turn beyond the persisted boundary is ahead of the snapshot; the
         // latest turn may also race a snapshot save. Only mark it when the
@@ -14212,7 +15421,7 @@ fn mark_display_only_archive_rows(
             continue;
         };
         if !snapshot_ids.contains(id) {
-            message.internal_origin = Some("transcript_archive".to_string());
+            message.internal_origin = Some(origin.to_string());
             message.editable = Some(false);
         }
     }
@@ -14784,6 +15993,7 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
             service: "jeikcode-daemon",
             binary_hash,
             instance_id: state.daemon_instance_id.to_string(),
+            perf_trace_enabled: jeikcode_capabilities::session::perf_trace::perf_trace_enabled(),
         },
     })
 }
@@ -15059,21 +16269,37 @@ async fn release_session_for_delete_or_error(
 
 /// 清理已删除或已迁出源会话的全局 sidecar 状态、后台任务、MCP 会话池与临时日志。
 async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
-    // Global sidecars are session-id keyed and are not under the
-    // project bucket; delete them with the session.
-    jeikcode_capabilities::session::inputs::clear_global(session_id);
-    jeikcode_capabilities::session::partial::clear_global(session_id);
+    // 先作废后端展示缓存并异步清理队列文件与全部全局 sidecar（含 archived partial）。
+    invalidate_display_log_cache(session_id);
+    clear_session_queue_completely(session_id).await;
+    let sid_sidecars = session_id.to_string();
+    let _ = spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::inputs::clear_global(&sid_sidecars);
+        jeikcode_capabilities::session::partial::clear_global(&sid_sidecars);
+        jeikcode_capabilities::session::partial::clear_archived_global(&sid_sidecars);
+        let data_dir = Config::config_dir().join("data");
+        if data_dir.join("telemetry.db").exists() {
+            if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                db.delete_session(&sid_sidecars);
+            }
+        }
+        if data_dir.join("blobs").join("meta.db").exists() {
+            if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
+                blobs.release_session_refs(&sid_sidecars);
+            }
+        }
+    })
+    .await;
     let working_dir = state.project.read().await.working_dir.clone();
     let id_for_cleanup = session_id.to_string();
     let active_chats_cleanup = state.active_chats.clone();
-    // Session files are already gone. Reap MCP, kill session background tasks,
-    // and clean up session background log files asynchronously.
+    // Session files are already gone. Reap MCP and ephemeral session logs asynchronously.
     tokio::spawn(async move {
         let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
         pool.retire_session(&working_dir, &id_for_cleanup).await;
         pool.retire_session_id(&id_for_cleanup).await;
 
-        // Cascade terminate all background services owned by this session
+        // Idempotent backstop in case caller invoked cleanup without pre-cancelling.
         jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&id_for_cleanup);
         jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
         crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&id_for_cleanup);
@@ -15202,16 +16428,8 @@ pub struct RepairSessionResponse {
 }
 
 fn transcript_state(manager: &NativeSessionManager, id: &str) -> &'static str {
-    let Ok(path) = manager.jsonl_path(id) else {
-        return "invalid";
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => "unsafe",
-        Ok(metadata) if metadata.len() == 0 => "empty",
-        Ok(_) => "present",
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
-        Err(_) => "unreadable",
-    }
+    use jeikcode_capabilities::session::SessionRepo;
+    manager.transcript_state(id).as_str()
 }
 
 fn repair_session_file(
@@ -15448,6 +16666,11 @@ async fn delete_session(
     if let Err(resp) = release_session_for_delete_or_error(&hash, &id).await {
         return resp;
     }
+    // 删盘前先同步取消预压缩、子代理与后台 bash，阻断删除后并发回写复活 sidecar。
+    jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&id);
+    jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id);
+    crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&id);
+    jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id);
 
     let delete_hash = hash.clone();
     let delete_id = id.clone();
@@ -15514,52 +16737,38 @@ fn collect_project_bucket_session_ids_in_root(
     project_bucket: &str,
 ) -> Vec<String> {
     let mut ids = std::collections::BTreeSet::new();
-    let bucket_dir = sessions_root.join(project_bucket);
-    let Ok(entries) = std::fs::read_dir(&bucket_dir) else {
-        return Vec::new();
-    };
-    const KNOWN_EXTS: &[&str] = &[
-        ".display.idx.jsonl",
-        ".display.meta.json",
-        ".display.jsonl",
-        ".toolmetrics.jsonl",
-        ".model-switches.jsonl",
-        ".trace.jsonl.old",
-        ".trace.jsonl",
-        ".pending_permission.json",
-        ".precompact.json",
-        ".presentation.json",
-        ".ui.json",
-        ".tasks.json",
-        ".request.json",
-        ".images.json",
-        ".rewind.txn",
-        ".snapshot",
-        ".inflight",
-        ".rewind",
-        ".jsonl",
-        ".meta",
-        ".json",
-    ];
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".lock") {
-            continue;
-        }
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            // `artifacts/<id>` or subdirs named by session id
-            if uuid::Uuid::parse_str(&name).is_ok() {
-                ids.insert(name);
+    if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+            sessions_root,
+        )
+    {
+        if let Ok(store) =
+            jeikcode_capabilities::session::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+        {
+            if let Ok(sqlite_ids) = store.list_bucket_session_ids(project_bucket) {
+                ids.extend(sqlite_ids);
             }
-            continue;
         }
-        for ext in KNOWN_EXTS {
-            if let Some(stem) = name.strip_suffix(ext) {
+    }
+    let bucket_dir = sessions_root.join(project_bucket);
+    if let Ok(entries) = std::fs::read_dir(&bucket_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".lock") {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                // `artifacts/<id>` or subdirs named by session id
+                if uuid::Uuid::parse_str(&name).is_ok() {
+                    ids.insert(name);
+                }
+                continue;
+            }
+            if let Some((stem, _)) = jeikcode_capabilities::session::strip_session_suffix(&name) {
                 let clean = stem.trim();
                 if !clean.is_empty() {
                     ids.insert(clean.to_string());
                 }
-                break;
             }
         }
     }
@@ -15637,6 +16846,10 @@ async fn clear_session_queue_completely(session_id: &str) {
     claims.write().await.remove(session_id);
     let revisions = get_session_queue_revisions_map().await;
     revisions.write().await.remove(session_id);
+    if let Some(store) = sqlite_queue_store() {
+        let _ = store.delete_session_doc(session_id, "queue");
+        let _ = store.delete_session_doc(session_id, "queue_claimed");
+    }
     if let Some(path) = session_queue_file_path(session_id) {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -15818,10 +17031,29 @@ async fn purge_sidebar_project(
                     .active_chats
                     .stop_and_wait(sid.clone(), Some(std::time::Duration::from_millis(1200)))
                     .await;
-                crate::native_live::force_release_session_for_purge(&sid).await;
+                if !crate::native_live::force_release_session_for_purge(&sid).await {
+                    tracing::warn!(
+                        session_id = %sid,
+                        "purge session: runtime shutdown did not finish before timeout"
+                    );
+                }
                 jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&sid);
                 jeikcode_capabilities::session::inputs::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_global(&sid);
+                jeikcode_capabilities::session::partial::clear_archived_global(&sid);
+                let data_dir = Config::config_dir().join("data");
+                if data_dir.join("telemetry.db").exists() {
+                    if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                        db.delete_session(&sid);
+                    }
+                }
+                if data_dir.join("blobs").join("meta.db").exists() {
+                    if let Ok(blobs) =
+                        jeikcode_capabilities::session::GlobalBlobStore::open_default()
+                    {
+                        blobs.release_session_refs(&sid);
+                    }
+                }
                 let _ = jeikcode_capabilities::tools::task::cancel_subagents_for_session(&sid);
                 crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&sid);
                 let _ = jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&sid);
@@ -16065,6 +17297,15 @@ fn target_compacted_in_display(
     let Some(tid) = target_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return false;
     };
+    if let Some((_meta, index)) = manager.read_display_index(session_id).ok().flatten() {
+        return index.iter().any(|row| row.id.as_deref() == Some(tid));
+    }
+    jeikcode_capabilities::session::perf_trace::record_op(
+        "read_display_caller:target_compacted_fallback",
+        Some(session_id),
+        0,
+        0.0,
+    );
     manager
         .read_display(session_id)
         .ok()
@@ -16271,6 +17512,132 @@ async fn get_session_inputs(
     }))
 }
 
+pub(crate) fn daemon_telemetry_db_for_cwd(
+    cwd: Option<&str>,
+) -> std::io::Result<std::sync::Arc<jeikcode_capabilities::session::telemetry_db::TelemetryDb>> {
+    let root = match cwd.filter(|s| !s.trim().is_empty()) {
+        Some(path) => NativeSessionManager::for_project(std::path::Path::new(path))
+            .root()
+            .to_path_buf(),
+        None => NativeSessionManager::sessions_root().join("_daemon"),
+    };
+    jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root)
+}
+
+pub(crate) fn redact_pty_input(input: &str, output_tail: &str) -> String {
+    if jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(input, output_tail) {
+        "[REDACTED]".to_string()
+    } else {
+        input.chars().take(500).collect()
+    }
+}
+
+pub(crate) fn mark_session_telemetry_rewound(
+    sessions_root: &std::path::Path,
+    session_id: &str,
+    from_turn_id: u64,
+) {
+    let tpath = jeikcode_capabilities::session::default_telemetry_db_path_for(sessions_root);
+    if tpath.exists() {
+        if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_shared(tpath) {
+            db.mark_rewound(session_id, from_turn_id);
+        }
+    }
+}
+
+/// Acquire a cross-process `SessionLease` when no idle embedded runtime in this process
+/// already owns the session; fail closed with 409 if another runtime or process is active.
+fn acquire_mutation_lease_if_unowned(
+    manager: &NativeSessionManager,
+    id: &str,
+) -> Result<Option<jeikcode_capabilities::session::SessionLease>, axum::response::Response> {
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let key = id.to_string();
+    // 仅当注册表持有活跃且未停止的 handle 时才跳过 OS 锁检查，避免空壳条目屏蔽未释放租约。
+    if reg.handle(&key).is_some_and(|h| !h.is_stopped()) {
+        if reg.activity(&key).as_ref().is_some_and(|a| a.is_busy()) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "session turn is still running; retry shortly",
+                })),
+            )
+                .into_response());
+        }
+        return Ok(None);
+    }
+    match manager.acquire_lease(id) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(SessionStoreError::SessionInUse { .. }) => Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session is busy in another process; retry shortly",
+            })),
+        )
+            .into_response()),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+        )
+            .into_response()),
+    }
+}
+
+/// 在历史改写/回溯/删除前有界等待当前回合退出，并提前释放空闲非嵌入式 runtime；超时一律返回 409。
+async fn stop_and_wait_for_mutation(
+    state: &AppState,
+    id: &str,
+) -> Result<(), axum::response::Response> {
+    let stopped = state
+        .active_chats
+        .stop_and_wait(id.to_string(), Some(std::time::Duration::from_millis(1500)))
+        .await;
+    let stopped_reg = crate::native_live::cancel_via_registry(id).is_ok();
+    if !stopped {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still stopping; retry shortly",
+            })),
+        )
+            .into_response());
+    }
+    if stopped_reg {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        while crate::native_live::live_turn_running(id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": "session turn is still stopping; retry shortly",
+                    })),
+                )
+                    .into_response());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    if crate::native_live::live_turn_running(id)
+        || crate::native_live::release_idle_registry_runtime_for_mutation(id)
+            .await
+            .is_err()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still running; retry shortly",
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 /// PATCH /projects/:hash/sessions/:id/messages/:index - Mutate message in place
 async fn patch_session_message(
     State(state): State<AppState>,
@@ -16278,193 +17645,302 @@ async fn patch_session_message(
     Json(req): Json<PatchMessageRequest>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let _ = state_clone
-        .active_chats
-        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-        .await;
-    let _ = crate::native_live::cancel_via_registry(&id);
+    if let Err(resp) = stop_and_wait_for_mutation(&state_clone, &id).await {
+        return resp;
+    }
 
-    let sessions_root = NativeSessionManager::sessions_root();
-    let bucket = if valid_project_bucket(&hash) {
-        hash.clone()
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-        resolved.project_hash
-    } else {
-        hash.clone()
-    };
-    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-    let (manager, mut snapshot, mut meta) =
-        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
-            (Ok(s), Ok(m)) => (manager, s, m),
-            _ => {
-                if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr =
-                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                    if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
-                        (mgr, s, m)
-                    } else {
-                        return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                    }
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                }
-            }
+    enum PatchOutcome {
+        Early(axum::response::Response),
+        Done {
+            bucket: String,
+            revision: u64,
+            real_index: usize,
+            message_count: usize,
+            truncate_after: bool,
+            expected_message_id: Option<String>,
+            text: String,
+            images: Option<Vec<ImageInput>>,
+        },
+    }
+
+    let hash_bg = hash.clone();
+    let id_bg = id.clone();
+    let outcome = spawn_blocking_isolated(move || {
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = if valid_project_bucket(&hash_bg) {
+            hash_bg.clone()
+        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+            resolved.project_hash
+        } else {
+            hash_bg.clone()
         };
+        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+        let (manager, mut snapshot, mut meta) =
+            match (manager.load_snapshot(&id_bg), manager.read_meta(&id_bg)) {
+                (Ok(s), Ok(m)) => (manager, s, m),
+                _ => {
+                    if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+                        let mgr = NativeSessionManager::with_root(
+                            sessions_root.join(&resolved.project_hash),
+                        );
+                        if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id_bg), mgr.read_meta(&id_bg)) {
+                            (mgr, s, m)
+                        } else {
+                            return PatchOutcome::Early(
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                                )
+                                    .into_response(),
+                            );
+                        }
+                    } else {
+                        return PatchOutcome::Early(
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                            )
+                                .into_response(),
+                        );
+                    }
+                }
+            };
 
-    let target_idx = resolve_target_message_index(
-        &snapshot.messages,
-        index,
-        req.expected_text.as_deref(),
-        req.expected_role.as_deref(),
-        req.expected_message_id.as_deref(),
-    );
-    let Some(real_index) = target_idx else {
-        // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
-        // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
-        if target_compacted_in_display(&manager, &id, req.expected_message_id.as_deref()) {
+        let _mutation_lease = match acquire_mutation_lease_if_unowned(&manager, &id_bg) {
+            Ok(lease) => lease,
+            Err(resp) => return PatchOutcome::Early(resp),
+        };
+        let target_idx = resolve_target_message_index(
+            &snapshot.messages,
+            index,
+            req.expected_text.as_deref(),
+            req.expected_role.as_deref(),
+            req.expected_message_id.as_deref(),
+        );
+        let Some(real_index) = target_idx else {
+            // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
+            // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
+            if target_compacted_in_display(&manager, &id_bg, req.expected_message_id.as_deref()) {
+                return PatchOutcome::Early(
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "success": false,
+                            "compacted": true,
+                            "error": "target message was compacted out of context"
+                        })),
+                    )
+                        .into_response(),
+                );
+            }
+            return PatchOutcome::Early(
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "success": false, "error": "message not found" })),
+                )
+                    .into_response(),
+            );
+        };
+        let display_target_id = snapshot.messages[real_index]
+            .id
+            .clone()
+            .or_else(|| req.expected_message_id.clone());
+        snapshot.messages[real_index].text = req.text.clone();
+        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
+            snapshot.messages[real_index].display_text = Some(req.text.clone());
+        }
+        if let Some(imgs) = req.images.as_ref() {
+            snapshot.messages[real_index].images = imgs
+                .iter()
+                .map(|img| {
+                    jeikcode_kernel::message::ImageContent::user(
+                        img.media_type.clone(),
+                        img.data.clone(),
+                    )
+                })
+                .collect();
+        }
+        let truncate_after = req.truncate_after.unwrap_or(false);
+        let prev_turn_counter = snapshot.turn_counter;
+        let prev_request_counter = snapshot.request_counter;
+        let prev_meta_high_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
+        if truncate_after {
+            let keep_count = real_index + 1;
+            snapshot.messages.truncate(keep_count);
+            let (turn_c, req_c) =
+                jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+            snapshot.turn_counter = clamped_mutation_turn_counter(
+                turn_c,
+                prev_turn_counter,
+                prev_meta_high_turn,
+                &manager,
+                &id_bg,
+            );
+            snapshot.request_counter = req_c.max(prev_request_counter);
+            derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
+        }
+        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+        meta.compacted_context_tokens = None;
+        meta.mutation_revision = meta.mutation_revision.saturating_add(1);
+        meta.updated_at = jeikcode_capabilities::session::now_ms();
+        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+        if truncate_after {
+            resync_todo_board_after_rewind(&id_bg, &snapshot.messages);
+        }
+        if let Err(e) = manager.save_snapshot(&id_bg, &snapshot) {
+            return PatchOutcome::Early(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            );
+        }
+        manager.clear_inflight_snapshot(&id_bg);
+        invalidate_session_precompute_after_mutation(&manager, &id_bg, &snapshot.messages);
+        if truncate_after {
+            let surviving_ids: std::collections::HashSet<String> = snapshot
+                .messages
+                .iter()
+                .filter_map(|message| message.id.clone())
+                .collect();
+            let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+                &id_bg,
+                &surviving_ids,
+            );
+            let surviving_last_turn = meta
+                .turn_stats
+                .iter()
+                .filter(|stat| stat.position_valid && stat.turn_id != 0)
+                .map(|stat| stat.turn_id)
+                .max()
+                .unwrap_or(0);
+            if surviving_last_turn < prev_turn_counter {
+                mark_session_telemetry_rewound(
+                    manager.root(),
+                    &id_bg,
+                    surviving_last_turn.saturating_add(1),
+                );
+            }
+        }
+        jeikcode_capabilities::session::partial::clear_global(&id_bg);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        if let Err(error) = manager.write_meta(&meta) {
+            tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after patch");
+        }
+        clear_session_telemetry_on_mutation(&manager, &id_bg);
+        if let Some(surviving) = derived_turns.as_ref() {
+            prune_derived_turns(&manager, &id_bg, surviving);
+        }
+        let display_images: Vec<ImageData> = req
+            .images
+            .as_ref()
+            .map(|images| {
+                images
+                    .iter()
+                    .map(|image| ImageData {
+                        media_type: image.media_type.clone(),
+                        data: image.data.clone(),
+                        missing: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let display_last_turn = clamped_mutation_turn_counter(
+            snapshot.turn_counter,
+            prev_turn_counter,
+            prev_meta_high_turn,
+            &manager,
+            &id_bg,
+        );
+        let completed_turns: Vec<u64> = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .collect();
+        let rewritten = rewrite_display_for_mutation(
+            &manager,
+            &id_bg,
+            DisplayMutation::Patch {
+                target_id: display_target_id.as_deref(),
+                text: &req.text,
+                images: &display_images,
+                truncate_after,
+            },
+            display_last_turn,
+            &completed_turns,
+        );
+        if !rewritten {
+            let _ = manager.invalidate_display(&id_bg);
+        }
+        invalidate_display_log_cache(&id_bg);
+        PatchOutcome::Done {
+            bucket,
+            revision: meta.mutation_revision,
+            real_index,
+            message_count: snapshot.messages.len(),
+            truncate_after,
+            expected_message_id: req.expected_message_id,
+            text: req.text,
+            images: req.images,
+        }
+    })
+    .await;
+
+    let (
+        bucket,
+        revision,
+        real_index,
+        message_count,
+        truncate_after,
+        expected_message_id,
+        text,
+        images,
+    ) = match outcome {
+        Ok(PatchOutcome::Early(resp)) => return resp,
+        Ok(PatchOutcome::Done {
+            bucket,
+            revision,
+            real_index,
+            message_count,
+            truncate_after,
+            expected_message_id,
+            text,
+            images,
+        }) => (
+            bucket,
+            revision,
+            real_index,
+            message_count,
+            truncate_after,
+            expected_message_id,
+            text,
+            images,
+        ),
+        Err(error) => {
             return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "success": false,
-                    "compacted": true,
-                    "error": "target message was compacted out of context"
-                })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": error.to_string() })),
             )
                 .into_response();
         }
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "success": false, "error": "message not found" })),
-        )
-            .into_response();
     };
-    let display_target_id = snapshot.messages[real_index]
-        .id
-        .clone()
-        .or_else(|| req.expected_message_id.clone());
-    snapshot.messages[real_index].text = req.text.clone();
-    if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
-        snapshot.messages[real_index].display_text = Some(req.text.clone());
+
+    if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await {
+        tracing::warn!(
+            session_id = %id,
+            error = ?error,
+            "patch_session_message: failed to refresh runtime snapshot after mutation"
+        );
     }
-    if let Some(imgs) = req.images.as_ref() {
-        snapshot.messages[real_index].images = imgs
-            .iter()
-            .map(|img| {
-                jeikcode_kernel::message::ImageContent::user(
-                    img.media_type.clone(),
-                    img.data.clone(),
-                )
-            })
-            .collect();
-    }
-    let truncate_after = req.truncate_after.unwrap_or(false);
-    let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
-    if truncate_after {
-        // Edit = rewrite: the edited prompt is now the tail of the model
-        // context. Every later message, stat, display-only row, transcript
-        // turn and presentation anchor must disappear with it.
-        let keep_count = real_index + 1;
-        snapshot.messages.truncate(keep_count);
-        let (turn_c, req_c) =
-            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-        snapshot.turn_counter = turn_c;
-        snapshot.request_counter = req_c;
-        derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
-    }
-    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
-    meta.compacted_context_tokens = None;
-    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
-    meta.updated_at = jeikcode_capabilities::session::now_ms();
-    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-    if truncate_after {
-        resync_todo_board_after_rewind(&id, &snapshot.messages);
-    }
-    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-    manager.clear_inflight_snapshot(&id);
-    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-    if truncate_after {
-        // Identity, not timestamp: any durable input whose user row is not
-        // in the surviving snapshot belongs to a removed branch. This also
-        // cleans a stale branch left by an EARLIER rewind whose rows can be
-        // older than the current target.
-        let surviving_ids: std::collections::HashSet<String> = snapshot
-            .messages
-            .iter()
-            .filter_map(|message| message.id.clone())
-            .collect();
-        let _ =
-            jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
-        jeikcode_capabilities::session::partial::clear_global(&id);
-        jeikcode_capabilities::session::partial::clear_archived_global(&id);
-    }
-    let _ = manager.write_meta(&meta);
-    clear_session_telemetry_on_mutation(&manager, &id);
-    if let Some(surviving) = derived_turns.as_ref() {
-        prune_derived_turns(&manager, &id, surviving);
-    }
-    // In-place v4 mutation: preserve every row before the edit (including
-    // display-only/presentation rows), drop the downstream tail, refresh the
-    // edited row. Only fall back to invalidation when the log/target id is
-    // unavailable (legacy/missing v4).
-    let display_images: Vec<ImageData> = req
-        .images
-        .as_ref()
-        .map(|images| {
-            images
-                .iter()
-                .map(|image| ImageData {
-                    media_type: image.media_type.clone(),
-                    data: image.data.clone(),
-                    missing: false,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let surviving_last_turn = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid)
-        .map(|stat| stat.turn_id)
-        .max()
-        .unwrap_or(0);
-    let completed_turns: Vec<u64> = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid && stat.turn_id != 0)
-        .map(|stat| stat.turn_id)
-        .collect();
-    let rewritten = rewrite_display_for_mutation(
-        &manager,
-        &id,
-        DisplayMutation::Patch {
-            target_id: display_target_id.as_deref(),
-            text: &req.text,
-            images: &display_images,
-            truncate_after,
-        },
-        surviving_last_turn,
-        &completed_turns,
-    );
-    if !rewritten {
-        let _ = manager.invalidate_display(&id);
-    }
-    invalidate_display_log_cache(&id);
-    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -16473,12 +17949,12 @@ async fn patch_session_message(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
         action: "patch".into(),
-        message_id: req.expected_message_id,
+        message_id: expected_message_id,
         source_index: Some(real_index),
-        text: Some(req.text),
-        images: req.images,
+        text: Some(text),
+        images,
         delete_turn: None,
         target_index: None,
         target_message_id: None,
@@ -16489,21 +17965,38 @@ async fn patch_session_message(
         .active_chats
         .broadcast_to_session(&id, event)
         .await;
-    // 跨实例：没有活跃订阅者的标签页也必须作废本地缓存，因此除会话总线外
-    // 再走一条全局失效总线（只带 revision，不背 payload）。
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&bucket),
+    ) {
+        db.record_named_event(
+            &id,
+            "session_action",
+            "edit",
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "source_index": real_index,
+                "truncated": truncate_after,
+                "revision": revision,
+            }),
+        );
+    }
 
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "success": true,
-            "revision": meta.mutation_revision,
+            "revision": revision,
             "source_index": real_index,
-            "message_count": snapshot.messages.len(),
+            "message_count": message_count,
             "truncated": truncate_after,
         })),
     )
@@ -16517,82 +18010,102 @@ async fn delete_session_message(
     Query(query): Query<DeleteMessageQuery>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let _ = state_clone
-        .active_chats
-        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-        .await;
-    let _ = crate::native_live::cancel_via_registry(&id);
+    if let Err(resp) = stop_and_wait_for_mutation(&state_clone, &id).await {
+        return resp;
+    }
 
-    let sessions_root = NativeSessionManager::sessions_root();
-    let bucket = if valid_project_bucket(&hash) {
-        hash.clone()
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-        resolved.project_hash
-    } else {
-        hash.clone()
-    };
-    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-    let (manager, mut snapshot, mut meta) =
-        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
-            (Ok(s), Ok(m)) => (manager, s, m),
-            _ => {
-                if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr =
-                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                    if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
-                        (mgr, s, m)
-                    } else {
-                        return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                    }
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                }
-            }
+    enum DeleteOutcome {
+        Early(axum::response::Response),
+        Done {
+            bucket: String,
+            revision: u64,
+            mutation_start_idx: usize,
+            delete_turn: bool,
+            expected_message_id: Option<String>,
+        },
+    }
+
+    let hash_bg = hash.clone();
+    let id_bg = id.clone();
+    let outcome = spawn_blocking_isolated(move || {
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = if valid_project_bucket(&hash_bg) {
+            hash_bg.clone()
+        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+            resolved.project_hash
+        } else {
+            hash_bg.clone()
         };
+        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+        let (manager, mut snapshot, mut meta) =
+            match (manager.load_snapshot(&id_bg), manager.read_meta(&id_bg)) {
+                (Ok(s), Ok(m)) => (manager, s, m),
+                _ => {
+                    if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+                        let mgr = NativeSessionManager::with_root(
+                            sessions_root.join(&resolved.project_hash),
+                        );
+                        if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id_bg), mgr.read_meta(&id_bg)) {
+                            (mgr, s, m)
+                        } else {
+                            return DeleteOutcome::Early(
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                                )
+                                    .into_response(),
+                            );
+                        }
+                    } else {
+                        return DeleteOutcome::Early(
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                            )
+                                .into_response(),
+                        );
+                    }
+                }
+            };
 
-    let target_idx = resolve_target_message_index(
-        &snapshot.messages,
-        index,
-        query.expected_text.as_deref(),
-        query.expected_role.as_deref(),
-        query.expected_message_id.as_deref(),
-    );
-    let Some(real_index) = target_idx else {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "notFound": true })),
-        )
-            .into_response();
-    };
-    let display_target_id = snapshot.messages[real_index]
-        .id
-        .clone()
-        .or_else(|| query.expected_message_id.clone());
+        let _mutation_lease = match acquire_mutation_lease_if_unowned(&manager, &id_bg) {
+            Ok(lease) => lease,
+            Err(resp) => return DeleteOutcome::Early(resp),
+        };
+        let target_idx = resolve_target_message_index(
+            &snapshot.messages,
+            index,
+            query.expected_text.as_deref(),
+            query.expected_role.as_deref(),
+            query.expected_message_id.as_deref(),
+        );
+        let Some(real_index) = target_idx else {
+            return DeleteOutcome::Early(
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": true, "notFound": true })),
+                )
+                    .into_response(),
+            );
+        };
+        let display_target_id = snapshot.messages[real_index]
+            .id
+            .clone()
+            .or_else(|| query.expected_message_id.clone());
 
-    let delete_turn = query.delete_turn.unwrap_or(false);
-    let before_len = snapshot.messages.len();
-    let mutation_start_idx;
-    if delete_turn {
-        // 用户消息删除（整回合删除：删除该用户消息以及随后的整轮 Agent 中间输出和回答）
-        mutation_start_idx = real_index;
-        let mut end = real_index + 1;
-        while end < snapshot.messages.len()
-            && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
-        {
-            end += 1;
-        }
-        snapshot.messages.drain(real_index..end);
-    } else {
-        // Agent 消息删除（删除当轮 Agent 的所有中间输出、工具调用和最终回答，保留前置 User 消息）
-        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Assistant
+        let delete_turn = query.delete_turn.unwrap_or(false);
+        let before_len = snapshot.messages.len();
+        let mutation_start_idx;
+        if delete_turn {
+            mutation_start_idx = real_index;
+            let mut end = real_index + 1;
+            while end < snapshot.messages.len()
+                && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
+            {
+                end += 1;
+            }
+            snapshot.messages.drain(real_index..end);
+        } else if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Assistant
             || snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Tool
         {
             let mut start = real_index;
@@ -16613,74 +18126,135 @@ async fn delete_session_message(
             mutation_start_idx = real_index;
             snapshot.messages.remove(real_index);
         }
-    }
 
-    let removed_count = before_len.saturating_sub(snapshot.messages.len());
-    let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
-    let (turn_c, req_c) =
-        jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-    snapshot.turn_counter = turn_c;
-    snapshot.request_counter = req_c;
-    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
-    meta.compacted_context_tokens = None;
-    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
-    meta.updated_at = jeikcode_capabilities::session::now_ms();
-    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-    resync_todo_board_after_rewind(&id, &snapshot.messages);
-    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-    manager.clear_inflight_snapshot(&id);
-    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-    // Deleting a user turn removes its input identity; deleting a model run
-    // keeps the user prompt. In both cases only inputs represented in the
-    // surviving snapshot may remain projectable.
-    let surviving_ids: std::collections::HashSet<String> = snapshot
-        .messages
-        .iter()
-        .filter_map(|message| message.id.clone())
-        .collect();
-    let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
-    jeikcode_capabilities::session::partial::clear_global(&id);
-    jeikcode_capabilities::session::partial::clear_archived_global(&id);
-    let _ = manager.write_meta(&meta);
-    clear_session_telemetry_on_mutation(&manager, &id);
-    if let Some(surviving) = derived_turns.as_ref() {
-        prune_derived_turns(&manager, &id, surviving);
-    }
-    let surviving_last_turn = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid)
-        .map(|stat| stat.turn_id)
-        .max()
-        .unwrap_or(0);
-    let completed_turns: Vec<u64> = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid && stat.turn_id != 0)
-        .map(|stat| stat.turn_id)
-        .collect();
-    let rewritten = rewrite_display_for_mutation(
-        &manager,
-        &id,
-        DisplayMutation::Delete {
-            target_id: display_target_id.as_deref(),
+        let prev_turn_counter = snapshot.turn_counter;
+        let prev_request_counter = snapshot.request_counter;
+        let prev_meta_high_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        let removed_count = before_len.saturating_sub(snapshot.messages.len());
+        let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
+        let (turn_c, req_c) =
+            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+        snapshot.turn_counter = clamped_mutation_turn_counter(
+            turn_c,
+            prev_turn_counter,
+            prev_meta_high_turn,
+            &manager,
+            &id_bg,
+        );
+        snapshot.request_counter = req_c.max(prev_request_counter);
+        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+        meta.compacted_context_tokens = None;
+        meta.mutation_revision = meta.mutation_revision.saturating_add(1);
+        meta.updated_at = jeikcode_capabilities::session::now_ms();
+        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+        resync_todo_board_after_rewind(&id_bg, &snapshot.messages);
+        if let Err(e) = manager.save_snapshot(&id_bg, &snapshot) {
+            return DeleteOutcome::Early(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            );
+        }
+        manager.clear_inflight_snapshot(&id_bg);
+        invalidate_session_precompute_after_mutation(&manager, &id_bg, &snapshot.messages);
+        let surviving_ids: std::collections::HashSet<String> = snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+            &id_bg,
+            &surviving_ids,
+        );
+        jeikcode_capabilities::session::partial::clear_global(&id_bg);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        if surviving_last_turn < prev_turn_counter || delete_turn {
+            mark_session_telemetry_rewound(
+                manager.root(),
+                &id_bg,
+                surviving_last_turn.saturating_add(1),
+            );
+        }
+        clear_session_telemetry_on_mutation(&manager, &id_bg);
+        if let Some(surviving) = derived_turns.as_ref() {
+            prune_derived_turns(&manager, &id_bg, surviving);
+        }
+        let completed_turns: Vec<u64> = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .collect();
+        let rewritten = rewrite_display_for_mutation(
+            &manager,
+            &id_bg,
+            DisplayMutation::Delete {
+                target_id: display_target_id.as_deref(),
+                delete_turn,
+            },
+            snapshot.turn_counter,
+            &completed_turns,
+        );
+        if !rewritten {
+            let _ = manager.invalidate_display(&id_bg);
+        }
+        invalidate_display_log_cache(&id_bg);
+        DeleteOutcome::Done {
+            bucket,
+            revision: meta.mutation_revision,
+            mutation_start_idx,
             delete_turn,
-        },
-        surviving_last_turn,
-        &completed_turns,
-    );
-    if !rewritten {
-        let _ = manager.invalidate_display(&id);
+            expected_message_id: query.expected_message_id,
+        }
+    })
+    .await;
+
+    let (bucket, revision, mutation_start_idx, delete_turn, expected_message_id) = match outcome {
+        Ok(DeleteOutcome::Early(resp)) => return resp,
+        Ok(DeleteOutcome::Done {
+            bucket,
+            revision,
+            mutation_start_idx,
+            delete_turn,
+            expected_message_id,
+        }) => (
+            bucket,
+            revision,
+            mutation_start_idx,
+            delete_turn,
+            expected_message_id,
+        ),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await {
+        tracing::warn!(
+            session_id = %id,
+            error = ?error,
+            "delete_session_message: failed to refresh runtime snapshot after mutation"
+        );
     }
-    invalidate_display_log_cache(&id);
-    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -16689,9 +18263,9 @@ async fn delete_session_message(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
         action: "delete".into(),
-        message_id: query.expected_message_id,
+        message_id: expected_message_id,
         source_index: Some(mutation_start_idx),
         text: None,
         images: None,
@@ -16707,15 +18281,34 @@ async fn delete_session_message(
         .await;
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&bucket),
+    ) {
+        db.record_named_event(
+            &id,
+            "session_action",
+            "delete",
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "source_index": mutation_start_idx,
+                "delete_turn": delete_turn,
+                "revision": revision,
+            }),
+        );
+    }
 
     (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "revision": meta.mutation_revision, "source_index": mutation_start_idx })),
-        )
-            .into_response()
+        StatusCode::OK,
+        Json(serde_json::json!({ "success": true, "revision": revision, "source_index": mutation_start_idx })),
+    )
+        .into_response()
 }
 
 /// POST /projects/:hash/sessions/:id/truncate - Truncate session history
@@ -16725,159 +18318,238 @@ async fn truncate_session(
     Json(req): Json<TruncateSessionRequest>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let _ = state_clone
-        .active_chats
-        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-        .await;
-    let _ = crate::native_live::cancel_via_registry(&id);
+    if let Err(resp) = stop_and_wait_for_mutation(&state_clone, &id).await {
+        return resp;
+    }
 
-    let sessions_root = NativeSessionManager::sessions_root();
-    let bucket = if valid_project_bucket(&hash) {
-        hash.clone()
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-        resolved.project_hash
-    } else {
-        hash.clone()
-    };
-    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-    let (manager, mut snapshot, mut meta) =
-        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
-            (Ok(s), Ok(m)) => (manager, s, m),
-            _ => {
-                if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr =
-                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                    if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
-                        (mgr, s, m)
+    enum TruncateOutcome {
+        Early(axum::response::Response),
+        Done {
+            bucket: String,
+            revision: u64,
+            keep_count: usize,
+            target_message_id: Option<String>,
+        },
+    }
+
+    let hash_bg = hash.clone();
+    let id_bg = id.clone();
+    let outcome = spawn_blocking_isolated(move || {
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = if valid_project_bucket(&hash_bg) {
+            hash_bg.clone()
+        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+            resolved.project_hash
+        } else {
+            hash_bg.clone()
+        };
+        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+        let (manager, mut snapshot, mut meta) =
+            match (manager.load_snapshot(&id_bg), manager.read_meta(&id_bg)) {
+                (Ok(s), Ok(m)) => (manager, s, m),
+                _ => {
+                    if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+                        let mgr = NativeSessionManager::with_root(
+                            sessions_root.join(&resolved.project_hash),
+                        );
+                        if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id_bg), mgr.read_meta(&id_bg)) {
+                            (mgr, s, m)
+                        } else {
+                            return TruncateOutcome::Early(
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                                )
+                                    .into_response(),
+                            );
+                        }
                     } else {
-                        return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
+                        return TruncateOutcome::Early(
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                            )
+                                .into_response(),
+                        );
                     }
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
                 }
+            };
+
+        let _mutation_lease = match acquire_mutation_lease_if_unowned(&manager, &id_bg) {
+            Ok(lease) => lease,
+            Err(resp) => return TruncateOutcome::Early(resp),
+        };
+        let target_idx = resolve_target_message_index(
+            &snapshot.messages,
+            req.target_index,
+            req.expected_text.as_deref(),
+            req.expected_role.as_deref(),
+            req.target_message_id.as_deref(),
+        );
+        let (real_index, display_target_id, keep_count) = match target_idx {
+            Some(idx) => {
+                let display_id = snapshot.messages[idx]
+                    .id
+                    .clone()
+                    .or_else(|| req.target_message_id.clone());
+                let keep = if req.inclusive.unwrap_or(false) {
+                    (idx + 1).min(snapshot.messages.len())
+                } else {
+                    idx.min(snapshot.messages.len())
+                };
+                (Some(idx), display_id, keep)
+            }
+            None => {
+                let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
+                    && req.target_message_id.as_deref().is_some_and(|tid| {
+                        is_unpersisted_tail_prompt(&manager, &id_bg, &snapshot.messages, tid)
+                    });
+                if !can_clean_unpersisted_tail {
+                    let compacted = target_compacted_in_display(
+                        &manager,
+                        &id_bg,
+                        req.target_message_id.as_deref(),
+                    );
+                    return TruncateOutcome::Early(
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "success": true,
+                                "notFound": true,
+                                "compacted": compacted
+                            })),
+                        )
+                            .into_response(),
+                    );
+                }
+                (None, req.target_message_id.clone(), snapshot.messages.len())
             }
         };
 
-    let target_idx = resolve_target_message_index(
-        &snapshot.messages,
-        req.target_index,
-        req.expected_text.as_deref(),
-        req.expected_role.as_deref(),
-        req.target_message_id.as_deref(),
-    );
-    let (real_index, display_target_id, keep_count) = match target_idx {
-        Some(idx) => {
-            let display_id = snapshot.messages[idx]
-                .id
-                .clone()
-                .or_else(|| req.target_message_id.clone());
-            let keep = if req.inclusive.unwrap_or(false) {
-                (idx + 1).min(snapshot.messages.len())
-            } else {
-                idx.min(snapshot.messages.len())
-            };
-            (Some(idx), display_id, keep)
-        }
-        None => {
-            // 仅允许对“尚未落盘 snapshot 的最新尾部用户提问”做排他回滚（早停 / Esc 撤回场景）；
-            // 已被压缩移出 snapshot 的历史消息严禁伪造尾插或单独截断 display.jsonl，
-            // 必须直接返回 `notFound: true` 保护 `snapshot` 与 `display.jsonl` 强一致。
-            let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
-                && req.target_message_id.as_deref().is_some_and(|tid| {
-                    is_unpersisted_tail_prompt(&manager, &id, &snapshot.messages, tid)
-                });
-            if !can_clean_unpersisted_tail {
-                let compacted =
-                    target_compacted_in_display(&manager, &id, req.target_message_id.as_deref());
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "success": true,
-                        "notFound": true,
-                        "compacted": compacted
-                    })),
+        let _ = real_index;
+        let prev_turn_counter = snapshot.turn_counter;
+        let prev_request_counter = snapshot.request_counter;
+        let prev_meta_high_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        snapshot.messages.truncate(keep_count);
+        let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
+        let (turn_c, req_c) =
+            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+        snapshot.turn_counter = clamped_mutation_turn_counter(
+            turn_c,
+            prev_turn_counter,
+            prev_meta_high_turn,
+            &manager,
+            &id_bg,
+        );
+        snapshot.request_counter = req_c.max(prev_request_counter);
+        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+        meta.compacted_context_tokens = None;
+        meta.mutation_revision = meta.mutation_revision.saturating_add(1);
+        meta.updated_at = jeikcode_capabilities::session::now_ms();
+        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+        resync_todo_board_after_rewind(&id_bg, &snapshot.messages);
+        if let Err(e) = manager.save_snapshot(&id_bg, &snapshot) {
+            return TruncateOutcome::Early(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
                 )
-                    .into_response();
-            }
-            (None, req.target_message_id.clone(), snapshot.messages.len())
+                    .into_response(),
+            );
+        }
+        manager.clear_inflight_snapshot(&id_bg);
+        invalidate_session_precompute_after_mutation(&manager, &id_bg, &snapshot.messages);
+        let surviving_ids: std::collections::HashSet<String> = snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+            &id_bg,
+            &surviving_ids,
+        );
+        jeikcode_capabilities::session::partial::clear_global(&id_bg);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        if surviving_last_turn < prev_turn_counter {
+            mark_session_telemetry_rewound(
+                manager.root(),
+                &id_bg,
+                surviving_last_turn.saturating_add(1),
+            );
+        }
+        if let Err(error) = manager.write_meta(&meta) {
+            tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after truncate");
+        }
+        clear_session_telemetry_on_mutation(&manager, &id_bg);
+        if let Some(surviving) = derived_turns.as_ref() {
+            prune_derived_turns(&manager, &id_bg, surviving);
+        }
+        let completed_turns: Vec<u64> = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .collect();
+        let rewritten = rewrite_display_for_mutation(
+            &manager,
+            &id_bg,
+            DisplayMutation::Truncate {
+                target_id: display_target_id.as_deref(),
+                inclusive: req.inclusive.unwrap_or(false),
+            },
+            snapshot.turn_counter,
+            &completed_turns,
+        );
+        if !rewritten {
+            let _ = manager.invalidate_display(&id_bg);
+        }
+        invalidate_display_log_cache(&id_bg);
+        TruncateOutcome::Done {
+            bucket,
+            revision: meta.mutation_revision,
+            keep_count,
+            target_message_id: req.target_message_id,
+        }
+    })
+    .await;
+
+    let (bucket, revision, keep_count, target_message_id) = match outcome {
+        Ok(TruncateOutcome::Early(resp)) => return resp,
+        Ok(TruncateOutcome::Done {
+            bucket,
+            revision,
+            keep_count,
+            target_message_id,
+        }) => (bucket, revision, keep_count, target_message_id),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+            )
+                .into_response();
         }
     };
 
-    let _ = real_index;
-    snapshot.messages.truncate(keep_count);
-    let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
-    let (turn_c, req_c) =
-        jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-    snapshot.turn_counter = turn_c;
-    snapshot.request_counter = req_c;
-    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
-    meta.compacted_context_tokens = None;
-    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
-    meta.updated_at = jeikcode_capabilities::session::now_ms();
-    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-    resync_todo_board_after_rewind(&id, &snapshot.messages);
-    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-        )
-            .into_response();
+    if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await {
+        tracing::warn!(
+            session_id = %id,
+            error = ?error,
+            "truncate_session: failed to refresh runtime snapshot after mutation"
+        );
     }
-    manager.clear_inflight_snapshot(&id);
-    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-    // Identity-based cleanup: the target survives or disappears according
-    // to `inclusive`; either way, only rows represented in the surviving
-    // snapshot may remain projectable.
-    let surviving_ids: std::collections::HashSet<String> = snapshot
-        .messages
-        .iter()
-        .filter_map(|message| message.id.clone())
-        .collect();
-    let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
-    jeikcode_capabilities::session::partial::clear_global(&id);
-    jeikcode_capabilities::session::partial::clear_archived_global(&id);
-    let _ = manager.write_meta(&meta);
-    clear_session_telemetry_on_mutation(&manager, &id);
-    if let Some(surviving) = derived_turns.as_ref() {
-        prune_derived_turns(&manager, &id, surviving);
-    }
-    let surviving_last_turn = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid)
-        .map(|stat| stat.turn_id)
-        .max()
-        .unwrap_or(0);
-    let completed_turns: Vec<u64> = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid && stat.turn_id != 0)
-        .map(|stat| stat.turn_id)
-        .collect();
-    let rewritten = rewrite_display_for_mutation(
-        &manager,
-        &id,
-        DisplayMutation::Truncate {
-            target_id: display_target_id.as_deref(),
-            inclusive: req.inclusive.unwrap_or(false),
-        },
-        surviving_last_turn,
-        &completed_turns,
-    );
-    if !rewritten {
-        let _ = manager.invalidate_display(&id);
-    }
-    invalidate_display_log_cache(&id);
-    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -16886,7 +18558,7 @@ async fn truncate_session(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
         action: "truncate".into(),
         message_id: None,
         source_index: None,
@@ -16895,7 +18567,7 @@ async fn truncate_session(
         delete_turn: None,
         truncate_after: None,
         target_index: Some(keep_count),
-        target_message_id: req.target_message_id,
+        target_message_id,
         ts: Some(now),
     };
     state_clone
@@ -16904,15 +18576,33 @@ async fn truncate_session(
         .await;
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&bucket),
+    ) {
+        db.record_named_event(
+            &id,
+            "session_action",
+            "truncate",
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "target_index": keep_count,
+                "revision": revision,
+            }),
+        );
+    }
 
     (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "revision": meta.mutation_revision, "target_index": keep_count })),
-        )
-            .into_response()
+        StatusCode::OK,
+        Json(serde_json::json!({ "success": true, "revision": revision, "target_index": keep_count })),
+    )
+        .into_response()
 }
 
 /// 从只追加展示日志 `kept_display` 确定性重建内核消息列表，用于对已被压缩出工作集快照的早期只读历史执行原生分叉。
@@ -17357,6 +19047,7 @@ async fn fork_session(
             .into_response();
     }
     if is_move {
+        jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&source_id);
         let delete_hash = project_hash.clone();
         let delete_id = source_id.clone();
         let pin_dest_id = new_id.clone();
@@ -17425,19 +19116,38 @@ async fn fork_session(
 
     let response = ForkSessionResponse {
         success: true,
-        id: new_id,
+        id: new_id.clone(),
         name: forked.meta.name,
-        parent_id: source_id,
-        root_id,
+        parent_id: source_id.clone(),
+        root_id: root_id.clone(),
         working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
             &forked.meta.working_dir,
         )),
-        project_hash: dest_project_hash,
+        project_hash: dest_project_hash.clone(),
         message_count: forked.meta.message_count,
         turn_count: forked.meta.turn_count,
         created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
         source_deleted: is_move,
     };
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&dest_project_hash),
+    ) {
+        db.record_named_event(
+            &new_id,
+            "session_action",
+            if is_move { "move" } else { "fork" },
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "parent_id": source_id,
+                "root_id": root_id,
+                "source_deleted": is_move,
+            }),
+        );
+    }
 
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -17546,6 +19256,18 @@ pub struct ModelInfo {
     /// Explicit reasoning-model capability, when configured or inferred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_model: Option<bool>,
+    /// 显式配置的视觉输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    /// 显式配置的视频输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_video: Option<bool>,
+    /// 显式配置的音频输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
+    /// 显式配置的文档/富媒体输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_rich_media: Option<bool>,
     /// Model-level thinking-history policy; session overrides live separately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_history: Option<String>,
@@ -17564,6 +19286,9 @@ pub struct ModelInfo {
     /// 最近添加时间戳（毫秒，未记录时省略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    /// 累计使用次数（未记录时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
 }
 
 /// Build the `/models` list from the UNIFIED model catalog (`logical_models`)
@@ -17581,7 +19306,8 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
             let model_entry = logical_models.get(id);
             let account = model_entry.map(|m| m.account.clone());
             let display_name = model_entry.and_then(|m| m.display_name.clone());
-            let (last_used_at, created_at) = crate::provider_activity::model_times(&activity, id);
+            let (last_used_at, created_at, use_count) =
+                crate::provider_activity::model_activity(&activity, id);
             config.provider_config_for_selection(id).map(|p| ModelInfo {
                 provider: id.clone(),
                 display_name,
@@ -17607,25 +19333,38 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                     })
                     .unwrap_or_default(),
                 reasoning_model: Some(p.is_reasoning_model()),
+                supports_vision: p.supports_vision,
+                supports_video: p.supports_video,
+                supports_audio: p.supports_audio,
+                supports_rich_media: p.supports_rich_media,
                 reasoning_history: p.reasoning_history.clone(),
                 context_window: Some(p.context_window).filter(|w| *w > 0),
                 thinking_budget: p.thinking_budget,
                 max_tokens: p.max_tokens,
                 last_used_at,
                 created_at,
+                use_count,
             })
         })
         .collect();
+    let latest_used_ts = models
+        .iter()
+        .filter_map(|m| m.last_used_at)
+        .max()
+        .unwrap_or(0);
     models.sort_by(|a, b| {
         crate::provider_activity::compare_activity_order(
             a.is_default,
+            a.use_count,
             a.last_used_at,
             a.created_at,
             a.display_name.as_deref().unwrap_or(&a.provider),
             b.is_default,
+            b.use_count,
             b.last_used_at,
             b.created_at,
             b.display_name.as_deref().unwrap_or(&b.provider),
+            latest_used_ts,
         )
     });
     models
@@ -17794,10 +19533,11 @@ fn reference_context_in_root(
             }
             let project_dir = sessions_root.join(&reference.project_hash);
             let manager = NativeSessionManager::with_root(project_dir.clone());
-            let jsonl_path = manager.jsonl_path(id)?;
-            if !project_dir.starts_with(sessions_root) || !jsonl_path.starts_with(&project_dir) {
+            use jeikcode_capabilities::session::SessionRepo;
+            if !project_dir.starts_with(sessions_root) {
                 anyhow::bail!("referenced session path escapes sessions root: {id}");
             }
+            let _ = manager.transcript_exists_confined(id)?;
         }
     }
 
@@ -17839,15 +19579,9 @@ fn reference_context_in_root(
                 )
             })?;
             let project_dir = sessions_root.join(&reference.project_hash);
-            let manager = NativeSessionManager::with_root(project_dir.clone());
-            let jsonl_path = manager.jsonl_path(&view.meta.id)?;
-            if !jsonl_path.starts_with(&project_dir) {
-                anyhow::bail!(
-                    "referenced session path escapes project root: {}",
-                    view.meta.id
-                );
-            }
-            if !jsonl_path.is_file() {
+            let manager = NativeSessionManager::with_root(project_dir);
+            use jeikcode_capabilities::session::SessionRepo;
+            if !manager.transcript_exists_confined(&view.meta.id)? {
                 anyhow::bail!("complete transcript unavailable for referenced session {id}");
             }
 
@@ -18120,6 +19854,16 @@ pub struct SessionRequestParamSeed {
     pub reasoning_history: Option<String>,
 }
 
+/// 仅对当前回合生效的内存临时参数覆盖（不修改全局 `config.toml`，也不落盘到会话 meta）。
+#[derive(Debug, Clone, Default)]
+pub struct EphemeralTurnOverride {
+    pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
+    pub context_window: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_history: Option<String>,
+}
+
 /// Chat request body
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
@@ -18171,6 +19915,9 @@ pub struct ChatRequest {
     /// 落地页新建会话首轮携带的思考预算（配合 `reasoning_effort` 落盘为会话级 meta）
     #[serde(default)]
     pub thinking_budget: Option<u32>,
+    /// 仅对当前回合生效的临时覆盖参数（由兼容 API 注入，绝不落盘到全局或会话配置）。
+    #[serde(skip)]
+    pub ephemeral_override: Option<EphemeralTurnOverride>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -18333,6 +20080,12 @@ pub enum ChatEvent {
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_budget: Option<u32>,
         message_id: String,
         requested_at: u64,
         applied_at: u64,
@@ -18345,6 +20098,21 @@ pub enum ChatEvent {
     /// Used heavily by `task` subagents (per-child queued/running/done lines).
     #[serde(rename = "tool_progress")]
     ToolProgress { id: String, progress: String },
+    /// Ephemeral throttled progress while a model streams tool-call arguments
+    /// before the complete `tool_start` lands. Never persisted to disk.
+    #[serde(rename = "tool_call_streaming")]
+    ToolCallStreaming {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        arg_chars: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// One or more inputs folded into the active turn at a round boundary (steer).
     #[serde(rename = "steered")]
     Steered {
@@ -18366,6 +20134,8 @@ pub enum ChatEvent {
     ToolCallResult {
         id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
         output: String,
         success: bool,
         duration_ms: u64,
@@ -18429,6 +20199,10 @@ pub enum ChatEvent {
         prompt: usize,
         system_prompt: usize,
         user_prompt: usize,
+        #[serde(default)]
+        skills_prompt: usize,
+        #[serde(default)]
+        mcp_prompt: usize,
         tool_defs: usize,
         user_request: usize,
         model_output: usize,
@@ -19243,6 +21017,8 @@ mod session_token_usage_tests {
                 prompt: 659_934,
                 system_prompt: 3_019,
                 user_prompt: 2_720,
+                skills_prompt: 0,
+                mcp_prompt: 0,
                 tool_defs: 3_997,
                 user_request: 16_664,
                 model_output: 107_890,
@@ -19391,12 +21167,28 @@ async fn chat_steer_cancel(
 
     // 2. 若存在全局活跃 runner handle（Live / 共享会话模式），通过 handle 撤回
     if let Some(handle) = crate::native_live::existing_runner_handle(&req.session_id) {
-        if handle
+        let outcome = handle
             .cancel_steer(req.message.clone(), req.client_input_id.clone())
-            .await
-            .is_ok()
-        {
+            .await;
+        let ok = outcome.is_ok();
+        if ok {
             _cancelled = true;
+        }
+        if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+            db.record_named_event(
+                &resolved_sid,
+                "steer",
+                "cancel",
+                if ok { "cancelled" } else { "error" },
+                0,
+                0,
+                None,
+                outcome.err().map(|e| e.to_string()),
+                serde_json::json!({
+                    "source": "live_handle",
+                    "client_input_id": req.client_input_id,
+                }),
+            );
         }
     }
     publish_session_view(
@@ -19463,6 +21255,9 @@ mod chat_event_type_tests {
                 provider: "provider-b".into(),
                 model: "model-b".into(),
                 reasoning_effort: Some("high".into()),
+                context_window: Some(256_000),
+                max_tokens: Some(8_192),
+                thinking_budget: None,
                 requested_at: 10,
                 applied_at: 25,
             },
@@ -19487,6 +21282,7 @@ mod chat_event_type_tests {
             message_id,
             requested_at,
             applied_at,
+            ..
         } = events
             .iter()
             .find(|event| matches!(event, ChatEvent::ModelSwitch { .. }))
@@ -19520,6 +21316,9 @@ mod chat_event_type_tests {
                 provider: "provider-b".into(),
                 model: "model-b".into(),
                 reasoning_effort: None,
+                context_window: None,
+                max_tokens: None,
+                thinking_budget: None,
                 requested_at: 10,
                 applied_at: 20,
             },
@@ -19633,6 +21432,7 @@ mod chat_event_type_tests {
                     exit_status: None,
                     background_meta: None,
                 },
+                call: None,
             },
             "sess-timing",
         );
@@ -19647,6 +21447,56 @@ mod chat_event_type_tests {
         assert!(!result
             .iter()
             .any(|event| matches!(event, ChatEvent::ToolTiming { .. })));
+    }
+
+    #[test]
+    fn unstarted_blocked_tool_result_preserves_name_and_arguments() {
+        use jeikcode_kernel::{
+            event::AgentEvent,
+            tool::{ToolCall, ToolResult},
+        };
+        let mut projector = ChatRuntimeProjector::default();
+        let events = projector.project_agent(
+            AgentEvent::ToolResult {
+                result: ToolResult {
+                    call_id: "call-glob-1".into(),
+                    content: "blocked: searching a sensitive path with `glob` is not supported"
+                        .into(),
+                    is_error: true,
+                    images: Vec::new(),
+                    exit_status: None,
+                    background_meta: None,
+                },
+                call: Some(ToolCall {
+                    id: "call-glob-1".into(),
+                    name: "glob".into(),
+                    arguments: r#"{"path":"/root/.ssh","pattern":"*"}"#.into(),
+                }),
+            },
+            "sess-blocked",
+        );
+        let ChatEvent::ToolCallResult {
+            id,
+            name,
+            arguments,
+            success,
+            duration_ms,
+            ..
+        } = events
+            .iter()
+            .find(|event| matches!(event, ChatEvent::ToolCallResult { .. }))
+            .expect("tool result")
+        else {
+            unreachable!()
+        };
+        assert_eq!(id, "call-glob-1");
+        assert_eq!(name, "glob");
+        assert_eq!(
+            arguments.as_deref(),
+            Some(r#"{"path":"/root/.ssh","pattern":"*"}"#)
+        );
+        assert!(!success);
+        assert_eq!(*duration_ms, 0);
     }
 
     #[test]
@@ -21014,13 +22864,112 @@ struct PendingModelSwitch {
     provider: String,
     model: String,
     reasoning_effort: Option<String>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    thinking_budget: Option<u32>,
     requested_at: u64,
     applied_at: u64,
+}
+
+struct StreamingToolEmitState {
+    id: Option<String>,
+    name: Option<String>,
+    arg_bytes: usize,
+    had_hint: bool,
+    last_emit_at: std::time::Instant,
+}
+
+const STREAMING_TOOL_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(180);
+const STREAMING_TOOL_HINT_MAX_CHARS: usize = 80;
+const STREAMING_TOOL_HINT_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filePath",
+    "target_file",
+    "filename",
+    "file",
+    "target",
+    "dir",
+    "directory",
+    "command",
+    "summary",
+    "pattern",
+    "query",
+    "url",
+    "description",
+    "task_id",
+];
+
+fn extract_partial_json_string_value(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search = raw;
+    while let Some(pos) = search.find(&needle) {
+        let after_key = &search[pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if let Some(content) = val_start.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = content.chars();
+                let mut truncated = false;
+                while let Some(ch) = chars.next() {
+                    if ch == '"' {
+                        break;
+                    }
+                    let decoded = if ch == '\\' {
+                        match chars.next() {
+                            Some('n') | Some('r') | Some('t') => ' ',
+                            Some('"') => '"',
+                            Some('\\') => '\\',
+                            Some('/') => '/',
+                            Some(other) => other,
+                            None => break,
+                        }
+                    } else if ch.is_whitespace() {
+                        ' '
+                    } else {
+                        ch
+                    };
+                    if decoded == ' ' && (out.is_empty() || out.ends_with(' ')) {
+                        continue;
+                    }
+                    if out.chars().count() >= STREAMING_TOOL_HINT_MAX_CHARS {
+                        truncated = true;
+                        break;
+                    }
+                    out.push(decoded);
+                }
+                let cleaned = out.trim().to_string();
+                if !cleaned.is_empty() {
+                    return Some(if truncated {
+                        format!("{cleaned}…")
+                    } else {
+                        cleaned
+                    });
+                }
+            }
+        }
+        search = &search[pos + needle.len()..];
+    }
+    None
+}
+
+fn extract_streaming_tool_hint(arguments: &str) -> Option<String> {
+    if arguments.trim().is_empty() {
+        return None;
+    }
+    for key in STREAMING_TOOL_HINT_KEYS {
+        if let Some(val) = extract_partial_json_string_value(arguments, key) {
+            return Some(val);
+        }
+    }
+    None
 }
 
 struct ChatRuntimeProjector {
     artifacts: ArtifactDetector,
     live_tools: HashMap<String, LiveToolTiming>,
+    streaming_tools: HashMap<u32, StreamingToolEmitState>,
     /// Epoch ms of the last user-visible activity in this turn (user echo,
     /// text/reasoning delta, tool completion). Drives the per-tool `switch`
     /// latency: how long the agent took to move from that edge to the next tool.
@@ -21078,6 +23027,7 @@ impl Default for ChatRuntimeProjector {
         Self {
             artifacts: ArtifactDetector::new(),
             live_tools: HashMap::new(),
+            streaming_tools: HashMap::new(),
             last_activity_at_ms: ChatRuntimeProjector::now_ms(),
             pending_model_switch: None,
             total_tokens: 0,
@@ -21121,7 +23071,28 @@ pub(crate) fn ensure_v4_display_for_session(
         .map(|stat| stat.turn_id)
         .max()
         .unwrap_or(0);
+    // Fast path: check v5 coverage from the ~0.7 MiB sidecar index instead of
+    // reading, parsing, and hydrating the entire 22+ MiB display transcript.
+    if let Some((meta, index)) = manager.read_display_index(&loaded.meta.id).ok().flatten() {
+        let ids: std::collections::HashSet<String> =
+            index.iter().filter_map(|row| row.id.clone()).collect();
+        if v4_display_covers_completed_user_turns(
+            &meta,
+            &ids,
+            &loaded.snapshot.messages,
+            &loaded.meta.turn_stats,
+            snapshot_last_turn,
+        ) {
+            return;
+        }
+    }
     if let Some((meta, records)) = manager.read_display(&loaded.meta.id).ok().flatten() {
+        jeikcode_capabilities::session::perf_trace::record_op(
+            "read_display_caller:ensure_v4_fallback",
+            Some(&loaded.meta.id),
+            0,
+            0.0,
+        );
         let covered = meta.complete
             && if matches!(meta.v, 4 | jeikcode_capabilities::session::DISPLAY_VERSION) {
                 v4_display_covers_completed_user_turns(
@@ -21296,11 +23267,15 @@ impl ChatRuntimeProjector {
         if uuid::Uuid::parse_str(&session_id).is_err() {
             return;
         }
+        if self.partial_bytes_since_save == 0 {
+            return;
+        }
         let now = std::time::Instant::now();
         let due = self.partial_last_save.map_or(true, |last| {
-            now.duration_since(last) >= std::time::Duration::from_millis(100)
+            now.duration_since(last) >= std::time::Duration::from_millis(500)
         });
-        if !due && self.partial_bytes_since_save < 4096 {
+        // 控制流式中断恢复副表的落盘频率，避免双会话流式期间每秒十余次 write_immediate 全量覆写。
+        if !due && self.partial_bytes_since_save < 32 * 1024 {
             return;
         }
         self.partial_last_save = Some(now);
@@ -21365,6 +23340,8 @@ impl ChatRuntimeProjector {
                             "prompt": breakdown.prompt,
                             "system_prompt": breakdown.system_prompt,
                             "user_prompt": breakdown.user_prompt,
+                            "skills_prompt": breakdown.skills_prompt,
+                            "mcp_prompt": breakdown.mcp_prompt,
                             "tool_defs": breakdown.tool_defs,
                             "user_request": breakdown.user_request,
                             "model_output": breakdown.model_output,
@@ -21378,6 +23355,8 @@ impl ChatRuntimeProjector {
                     prompt: breakdown.prompt,
                     system_prompt: breakdown.system_prompt,
                     user_prompt: breakdown.user_prompt,
+                    skills_prompt: breakdown.skills_prompt,
+                    mcp_prompt: breakdown.mcp_prompt,
                     tool_defs: breakdown.tool_defs,
                     user_request: breakdown.user_request,
                     model_output: breakdown.model_output,
@@ -21391,6 +23370,9 @@ impl ChatRuntimeProjector {
                 provider,
                 model,
                 reasoning_effort,
+                context_window,
+                max_tokens,
+                thinking_budget,
                 requested_at,
                 applied_at,
             } => {
@@ -21400,6 +23382,9 @@ impl ChatRuntimeProjector {
                     provider,
                     model,
                     reasoning_effort,
+                    context_window,
+                    max_tokens,
+                    thinking_budget,
                     requested_at,
                     applied_at,
                 });
@@ -21418,6 +23403,15 @@ impl ChatRuntimeProjector {
                     permission_session_id,
                     crate::COMPACTION_OWNER_TURN,
                     true,
+                );
+                tracing::info!(
+                    session_id = %permission_session_id,
+                    epoch = outcome.epoch,
+                    fold_reason = ?outcome.fold_reason,
+                    tokens_after = outcome.estimated_tokens_after,
+                    lifecycle = "compaction_projected",
+                    path = "chat_turn",
+                    "projected ContextCompacted and SessionStatus after CompactionFinished"
                 );
                 vec![
                     ChatEvent::ContextCompacted {
@@ -21444,17 +23438,7 @@ impl ChatRuntimeProjector {
                     outcome.estimated_tokens_after,
                     outcome.summary_would_grow(),
                 );
-                let mut events = if self.keep_raw_markdown {
-                    vec![ChatEvent::TextDelta {
-                        content: text,
-                        message_id: None,
-                        part_id: None,
-                        part_seq: None,
-                        part_rev: None,
-                    }]
-                } else {
-                    self.artifacts.process(&text)
-                };
+                let mut events = self.project_stamped_text(text, false);
                 events.push(ChatEvent::SessionStatus {
                     session_id: permission_session_id.to_string(),
                     status: crate::running_status_for_session(permission_session_id).to_string(),
@@ -21529,6 +23513,7 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.pending_model_switch = None;
+                self.streaming_tools.clear();
                 // 回合已到达终态，清理本回合登记的压缩与休眠阶段，避免 /chat/runtime 在 complete() 之前继续报告 running。
                 let _ = crate::note_compaction_finished_for_prefix(
                     permission_session_id,
@@ -21579,6 +23564,7 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.pending_model_switch = None;
+                self.streaming_tools.clear();
                 // 异常终态同样需要清理本回合登记的压缩与休眠阶段。
                 let _ = crate::note_compaction_finished_for_prefix(
                     permission_session_id,
@@ -21737,6 +23723,62 @@ impl ChatRuntimeProjector {
         }
     }
 
+    /// 将文本统一按 `(message_id, part_id, part_seq, part_rev)` 盖戳并经过 `ArtifactDetector` 切分；
+    /// 仅在模型流式输出时记录 partial 检查点，避免手动提示文本污染恢复快照。
+    fn project_stamped_text(&mut self, text: String, record_partial: bool) -> Vec<ChatEvent> {
+        let (message_id, part_id, part_seq, part_rev) = self.next_part_stamp("text");
+        if record_partial {
+            self.note_partial_delta("text", &message_id, &part_id, &text);
+        }
+        let mut events = if self.keep_raw_markdown {
+            vec![ChatEvent::TextDelta {
+                content: text,
+                message_id: message_id.clone(),
+                part_id: part_id.clone(),
+                part_seq,
+                part_rev,
+            }]
+        } else {
+            self.artifacts.process(&text)
+        };
+        // ArtifactDetector 可能把单条增量拆成多个 TextDelta（如代码块围栏前后）；
+        // 每个发出的事件都必须拥有独立且递增的 part_rev，避免客户端丢弃后续片段。
+        let mut next_rev = part_rev;
+        for ev in events.iter_mut() {
+            if let ChatEvent::TextDelta {
+                message_id: m,
+                part_id: p,
+                part_seq: s,
+                part_rev: r,
+                ..
+            } = ev
+            {
+                if m.is_none() {
+                    *m = message_id.clone();
+                }
+                if p.is_none() {
+                    *p = part_id.clone();
+                }
+                if s.is_none() {
+                    *s = part_seq;
+                }
+                if let Some(rev) = next_rev {
+                    *r = Some(rev);
+                    next_rev = Some(rev.saturating_add(1));
+                }
+            }
+        }
+        if let Some(last) = next_rev {
+            if part_rev.is_some() {
+                self.part_rev = last.saturating_sub(1);
+            }
+        }
+        if Self::events_materialize_assistant_row(&events) {
+            self.mark_current_assistant_materialized();
+        }
+        events
+    }
+
     /// Project an agent event and, when a provider switch just applied, append
     /// the display-only `ModelSwitch` marker after the first visible part of the
     /// new round. The marker is bound to that round's stable assistant message id,
@@ -21766,6 +23808,9 @@ impl ChatRuntimeProjector {
                         provider: switch.provider,
                         model: switch.model,
                         reasoning_effort: switch.reasoning_effort,
+                        context_window: switch.context_window,
+                        max_tokens: switch.max_tokens,
+                        thinking_budget: switch.thinking_budget,
                         message_id,
                         requested_at: switch.requested_at,
                         applied_at: switch.applied_at,
@@ -21787,6 +23832,7 @@ impl ChatRuntimeProjector {
         self.partial_session_id = Some(session_id.to_string());
         match event {
             Agent::AssistantMessage { message_id } => {
+                self.streaming_tools.clear();
                 // Boundary marker: tag subsequent deltas with this identity.
                 // 不在此处刷新活动时间戳，与 `SessionTraceHook` 保持一致（仅在真实用户消息、
                 // 思考/文本增量与工具完成处记活动边沿），避免实时 `switch_ms` 与落盘口径不一致。
@@ -21828,57 +23874,7 @@ impl ChatRuntimeProjector {
             }
             Agent::TextDelta(text) => {
                 self.note_activity();
-                let (message_id, part_id, part_seq, part_rev) = self.next_part_stamp("text");
-                self.note_partial_delta("text", &message_id, &part_id, &text);
-                let mut events = if self.keep_raw_markdown {
-                    vec![ChatEvent::TextDelta {
-                        content: text,
-                        message_id: message_id.clone(),
-                        part_id: part_id.clone(),
-                        part_seq,
-                        part_rev,
-                    }]
-                } else {
-                    self.artifacts.process(&text)
-                };
-                // ArtifactDetector may split ONE model delta into several
-                // TextDelta events (prose before/after a code fence). Every
-                // emitted event must get its OWN part_rev; reusing the model
-                // delta's revision would make the client drop all but the first.
-                let mut next_rev = part_rev;
-                for ev in events.iter_mut() {
-                    if let ChatEvent::TextDelta {
-                        message_id: m,
-                        part_id: p,
-                        part_seq: s,
-                        part_rev: r,
-                        ..
-                    } = ev
-                    {
-                        if m.is_none() {
-                            *m = message_id.clone();
-                        }
-                        if p.is_none() {
-                            *p = part_id.clone();
-                        }
-                        if s.is_none() {
-                            *s = part_seq;
-                        }
-                        if let Some(rev) = next_rev {
-                            *r = Some(rev);
-                            next_rev = Some(rev.saturating_add(1));
-                        }
-                    }
-                }
-                if let Some(last) = next_rev {
-                    if part_rev.is_some() {
-                        self.part_rev = last.saturating_sub(1);
-                    }
-                }
-                if Self::events_materialize_assistant_row(&events) {
-                    self.mark_current_assistant_materialized();
-                }
-                events
+                self.project_stamped_text(text, true)
             }
             Agent::Reasoning(content) => {
                 self.note_activity();
@@ -21894,6 +23890,7 @@ impl ChatRuntimeProjector {
                 }]
             }
             Agent::ToolBatchStarted { calls, .. } => {
+                self.streaming_tools.clear();
                 // A tool batch closes the current prose run: the next delta must open a
                 // NEW part id. Sharing one part id across a tool boundary makes pre- and
                 // post-tool prose indistinguishable on replay, so the browser cannot
@@ -21916,6 +23913,25 @@ impl ChatRuntimeProjector {
                 vec![ChatEvent::ToolBatchStarted { calls }]
             }
             Agent::ToolStarted { call } => {
+                if let Some(matched_idx) = self
+                    .streaming_tools
+                    .iter()
+                    .find(|(_, st)| st.id.as_deref() == Some(call.id.as_str()))
+                    .map(|(&idx, _)| idx)
+                    .or_else(|| {
+                        self.streaming_tools
+                            .iter()
+                            .find(|(_, st)| st.name.as_deref() == Some(call.name.as_str()))
+                            .map(|(&idx, _)| idx)
+                    })
+                    .or_else(|| {
+                        (self.streaming_tools.len() == 1)
+                            .then(|| self.streaming_tools.keys().next().copied())
+                            .flatten()
+                    })
+                {
+                    self.streaming_tools.remove(&matched_idx);
+                }
                 if let Some(existing) = self
                     .partial_tools
                     .iter_mut()
@@ -21998,7 +24014,70 @@ impl ChatRuntimeProjector {
                 self.partial_bytes_since_save =
                     self.partial_bytes_since_save.saturating_add(argument_len);
                 self.maybe_save_partial();
-                Vec::new()
+
+                let (acc_id, acc_name, acc_bytes, acc_args) = self
+                    .partial_tools
+                    .iter()
+                    .find(|tool| tool.index == index)
+                    .map(|tool| {
+                        (
+                            tool.id.clone(),
+                            tool.name.clone(),
+                            tool.arguments.len(),
+                            tool.arguments.as_str(),
+                        )
+                    })
+                    .unwrap_or((None, None, 0, ""));
+                let now = std::time::Instant::now();
+                let mut precomputed_hint: Option<Option<String>> = None;
+                let should_emit = match self.streaming_tools.get(&index) {
+                    None => acc_name.is_some() || acc_bytes > 0 || acc_id.is_some(),
+                    Some(prev) => {
+                        let name_or_id_changed = (acc_name.is_some() && acc_name != prev.name)
+                            || (acc_id.is_some() && prev.id.is_none());
+                        let interval_elapsed = acc_bytes > prev.arg_bytes
+                            && now.duration_since(prev.last_emit_at)
+                                >= STREAMING_TOOL_EMIT_INTERVAL;
+                        // Emit immediately when the target path/hint first becomes available so
+                        // short calls like `read` do not sit empty behind the 180ms throttle.
+                        let hint_filled = if !prev.had_hint && acc_bytes > prev.arg_bytes {
+                            let h = extract_streaming_tool_hint(acc_args);
+                            let filled = h.is_some();
+                            precomputed_hint = Some(h);
+                            filled
+                        } else {
+                            false
+                        };
+                        name_or_id_changed || interval_elapsed || hint_filled
+                    }
+                };
+                if should_emit {
+                    let arg_chars = acc_args.chars().count();
+                    let hint =
+                        precomputed_hint.unwrap_or_else(|| extract_streaming_tool_hint(acc_args));
+                    let had_hint = hint.is_some();
+                    let message_id = self.current_message_id.clone();
+                    self.streaming_tools.insert(
+                        index,
+                        StreamingToolEmitState {
+                            id: acc_id.clone(),
+                            name: acc_name.clone(),
+                            arg_bytes: acc_bytes,
+                            had_hint,
+                            last_emit_at: now,
+                        },
+                    );
+                    vec![ChatEvent::ToolCallStreaming {
+                        index,
+                        id: acc_id,
+                        name: acc_name,
+                        arg_chars,
+                        hint,
+                        message_id,
+                    }]
+                } else {
+                    Vec::new()
+                }
             }
             Agent::ToolProgress { call_id, message } => {
                 if let Some(progress) = message.strip_prefix('\u{1e}') {
@@ -22059,20 +24138,23 @@ impl ChatRuntimeProjector {
                 }
                 events
             }
-            Agent::ToolResult { result } => {
+            Agent::ToolResult { result, call } => {
                 let metric = self.live_tools.remove(&result.call_id);
-                let (name, duration_ms) = match &metric {
-                    Some(metric) => (
+                let (name, arguments, duration_ms) = match (&metric, &call) {
+                    (Some(metric), _) => (
                         metric.name.clone(),
+                        None,
                         metric
                             .duration_ms
                             .unwrap_or_else(|| metric.started.elapsed().as_millis() as u64),
                     ),
-                    None => ("tool".into(), 0),
+                    (None, Some(call)) => (call.name.clone(), Some(call.arguments.clone()), 0),
+                    (None, None) => ("tool".into(), None, 0),
                 };
                 let mut events = vec![ChatEvent::ToolCallResult {
                     id: result.call_id.clone(),
                     name: name.clone(),
+                    arguments,
                     output: result.content,
                     success: !result.is_error,
                     duration_ms,
@@ -22475,19 +24557,8 @@ fn resolve_admitted_session_bucket(
         let candidate = NativeSessionManager::project_hash(dir);
         let candidate_mgr =
             NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(&candidate));
-        let exists_in_candidate = candidate_mgr
-            .meta_path(session_id)
-            .ok()
-            .is_some_and(|p| p.exists())
-            || candidate_mgr
-                .snapshot_path(session_id)
-                .ok()
-                .is_some_and(|p| p.exists())
-            || candidate_mgr
-                .legacy_path(session_id)
-                .ok()
-                .is_some_and(|p| p.exists());
-        if exists_in_candidate {
+        use jeikcode_capabilities::session::SessionRepo;
+        if candidate_mgr.has_existing_session(session_id) {
             return candidate;
         }
         if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
@@ -23155,17 +25226,126 @@ mod admission_identity_tests {
 /// Promote the model selected for a new/empty session to the global default once its
 /// first message has been admitted. Success and failure both apply — this replaces the
 /// old first-TTFT-only promotion, which skipped providers that errored before streaming.
+#[cfg(test)]
 fn promote_first_turn_default_model(provider_name: &str) {
-    let updated = jeikcode_config::ConfigStore::default_store()
-        .update(|cfg| {
-            if cfg.selection_exists(provider_name) {
-                cfg.default_model = Some(provider_name.to_string());
-                cfg.default_provider = provider_name.to_string();
+    promote_first_turn_defaults(provider_name, None, None);
+}
+
+/// Promote a new/empty session's model and any explicitly selected reasoning/request
+/// parameters into global defaults on first send, regardless of turn outcome.
+fn promote_first_turn_defaults(
+    provider_name: &str,
+    effort_override: Option<(Option<String>, Option<u32>)>,
+    request_override: Option<&SessionRequestParamSeed>,
+) {
+    let mut effort_wire: Option<ModelEffortWire> = None;
+    let changed = jeikcode_config::ConfigStore::default_store()
+        .update_if_changed(|cfg| {
+            if !cfg.selection_exists(provider_name) {
+                return Ok(false);
             }
-            Ok(())
+            let mut dirty = false;
+            let next_default_model = Some(provider_name.to_string());
+            if cfg.default_model != next_default_model {
+                cfg.default_model = next_default_model;
+                dirty = true;
+            }
+            if cfg.default_provider != provider_name {
+                cfg.default_provider = provider_name.to_string();
+                dirty = true;
+            }
+            if let Some((effort_opt, budget_opt)) = effort_override.as_ref() {
+                let raw = effort_opt.as_deref().map(str::trim);
+                let mut next_effort: Option<String> = None;
+                let mut next_budget: Option<u32> = None;
+                let mut reasoning_changed = false;
+                let updated_reasoning = cfg.update_selection_reasoning(provider_name, |r| {
+                    let before = (
+                        r.reasoning_effort.clone(),
+                        *r.thinking_enabled,
+                        r.thinking_type.clone(),
+                        *r.thinking_budget,
+                    );
+                    match raw {
+                        Some(v) if !v.is_empty() => {
+                            let lower = v.to_ascii_lowercase();
+                            if lower == "none" || lower == "off" {
+                                *r.reasoning_effort = Some("off".to_string());
+                                *r.thinking_enabled = Some(false);
+                                *r.thinking_type = Some("disabled".to_string());
+                                *r.thinking_budget = Some(0);
+                            } else if lower == "default" {
+                                *r.reasoning_effort = None;
+                                *r.thinking_enabled = None;
+                                *r.thinking_type = None;
+                                *r.thinking_budget = None;
+                            } else {
+                                *r.reasoning_effort = Some(v.to_string());
+                                *r.thinking_enabled = Some(true);
+                                *r.thinking_type = Some("enabled".to_string());
+                                if let Some(b) = *budget_opt {
+                                    *r.thinking_budget = Some(b);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(b) = *budget_opt {
+                                *r.thinking_budget = Some(b);
+                            }
+                        }
+                    }
+                    let after = (
+                        r.reasoning_effort.clone(),
+                        *r.thinking_enabled,
+                        r.thinking_type.clone(),
+                        *r.thinking_budget,
+                    );
+                    reasoning_changed = after != before;
+                    next_effort = r.reasoning_effort.clone();
+                    next_budget = *r.thinking_budget;
+                });
+                if updated_reasoning && reasoning_changed {
+                    dirty = true;
+                    effort_wire = Some(ModelEffortWire {
+                        reasoning_effort: next_effort,
+                        thinking_budget: next_budget,
+                    });
+                }
+            }
+            if let Some(seed) = request_override {
+                let context_window = seed.context_window.filter(|w| *w > 0);
+                let reasoning_history = seed
+                    .reasoning_history
+                    .as_deref()
+                    .filter(|v| matches!(*v, "include" | "exclude"))
+                    .map(str::to_string);
+                if context_window.is_some() || reasoning_history.is_some() {
+                    let mut request_changed = false;
+                    let updated_request =
+                        cfg.update_selection_request_params(provider_name, |cw, rh| {
+                            let before = (*cw, rh.clone());
+                            if let Some(w) = context_window {
+                                *cw = w as usize;
+                            }
+                            if let Some(h) = reasoning_history.clone() {
+                                *rh = Some(h);
+                            }
+                            request_changed = (*cw, rh.clone()) != before;
+                        });
+                    if updated_request && request_changed {
+                        dirty = true;
+                    }
+                }
+            }
+            Ok(dirty)
         })
-        .is_ok();
-    if updated {
+        .ok()
+        .flatten()
+        .is_some();
+    if changed {
+        if effort_wire.is_some() {
+            publish_model_config(None, Some(provider_name), effort_wire, false);
+        }
         publish_global(GlobalWireEvent::ConfigReloaded);
     }
 }
@@ -23303,6 +25483,32 @@ pub(crate) async fn process_chat_request(
     active_chats
         .bind_session(&operation_id, &session_id)
         .await?;
+    let promoted_effort = if is_first_turn_for_default && !req.is_scheduled {
+        if req.reasoning_effort.is_some() || req.thinking_budget.is_some() {
+            Some((req.reasoning_effort.clone(), req.thinking_budget))
+        } else {
+            crate::native_live::get_session_draft_effort(&session_id)
+        }
+    } else {
+        None
+    };
+    let promoted_request = if is_first_turn_for_default && !req.is_scheduled {
+        req.session_request_params
+            .get(&provider_name)
+            .cloned()
+            .or_else(|| {
+                NativeSessionManager::for_project(&working_dir)
+                    .read_session_request_params(&session_id)
+                    .ok()
+                    .and_then(|mut map| map.remove(&provider_name))
+                    .map(|ov| SessionRequestParamSeed {
+                        context_window: ov.context_window,
+                        reasoning_history: ov.reasoning_history,
+                    })
+            })
+    } else {
+        None
+    };
     if is_new_session && (req.reasoning_effort.is_some() || req.thinking_budget.is_some()) {
         // 落地页尚无 session id：首轮提交把选中的思考强度写入草稿槽，
         // 随 `publish_chat_session_assignment` 落盘为新会话 meta，避免发完消息后回退默认。
@@ -23313,8 +25519,9 @@ pub(crate) async fn process_chat_request(
         crate::native_live::set_session_draft_effort(session_id.clone(), effort, budget);
     }
     let initial_preferred = if is_new_session {
-        crate::native_live::take_session_draft_provider(&session_id)
-            .or_else(|| Some(provider_name.clone()))
+        // 以本轮实际解析出的 `provider_name` 为唯一真值，避免遗留草稿覆盖导致落盘与运行模型分叉。
+        let _ = crate::native_live::take_session_draft_provider(&session_id);
+        Some(provider_name.clone())
     } else {
         live_api::persist_session_preferred_model(&working_dir, &session_id, &provider_name);
         None
@@ -23331,10 +25538,9 @@ pub(crate) async fn process_chat_request(
         req.is_scheduled,
     )?;
     if is_first_turn_for_default && !req.is_scheduled {
-        // First message admitted: promote the selected model to the global default
-        // immediately — the promotion must not depend on the turn succeeding
-        // (provider/model errors and other early failures still count as sent).
-        promote_first_turn_default_model(&provider_name);
+        // 首条消息一旦受理即把模型与本次显式调整的思考强度/预算/上下文窗口/思考历史写入全局默认，
+        // 无论该轮最终成功或失败；仅新建不发送时不会触发此路径。
+        promote_first_turn_defaults(&provider_name, promoted_effort, promoted_request.as_ref());
     }
     if !is_new_session {
         if req.is_scheduled {
@@ -23597,6 +25803,9 @@ pub(crate) async fn process_chat_request(
         let shared_mcp_reg = Some(mcp_pool.registry(&working_dir).await);
         let mut runtime_cfg = live_api::chat_runtime_config(&config, &provider_name, &working_dir);
         live_api::apply_session_effort_override(&mut runtime_cfg, &working_dir, Some(&session_id));
+        if let Some(ov) = &req.ephemeral_override {
+            live_api::apply_ephemeral_turn_override(&mut runtime_cfg, ov);
+        }
         runtime_cfg.shared_mcp_registry = shared_mcp_reg;
         runtime_cfg.extra_system_append = req.extra_system_append.clone();
         runtime_cfg.session_display_name = (!req.is_scheduled)
@@ -23704,6 +25913,9 @@ pub(crate) async fn process_chat_request(
                 provider,
                 model,
                 reasoning_effort,
+                context_window,
+                max_tokens,
+                thinking_budget,
                 message_id,
                 requested_at,
                 applied_at,
@@ -23719,12 +25931,17 @@ pub(crate) async fn process_chat_request(
                     applied_at: Some(*applied_at),
                     message_id: Some(message_id.clone()),
                     wait_ms: Some(applied_at.saturating_sub(*requested_at)),
+                    context_window: *context_window,
+                    max_tokens: *max_tokens,
+                    thinking_budget: *thinking_budget,
                 };
                 if let Err(error) =
                     switch_metrics_manager.append_model_switch(&perm_session_key, &record)
                 {
-                    eprintln!(
-                        "[model-switch] failed to persist applied switch (session {perm_session_key}): {error}"
+                    tracing::warn!(
+                        session_id = %perm_session_key,
+                        %error,
+                        "failed to persist applied model switch"
                     );
                 } else {
                     tracing::info!(
@@ -24233,6 +26450,60 @@ mod chat_part_identity_tests {
     }
 
     #[test]
+    fn manual_compaction_noop_uses_part_stamp_when_round_is_active() {
+        use jeikcode_coding::runtime::{CompactionCompletion, CompactionOutcome};
+        use jeikcode_coding::CodingRuntimeEvent;
+        use jeikcode_kernel::event::AgentEvent as Agent;
+        use jeikcode_kernel::message::CompactTrigger;
+
+        let sid = "manual-compaction-noop-stamp-test";
+        let _ = finish_compaction_phase(sid, crate::COMPACTION_OWNER_TURN, false);
+        let mut projector = ChatRuntimeProjector::default();
+        projector.project_agent(
+            Agent::AssistantMessage {
+                message_id: "m-compact".into(),
+            },
+            sid,
+        );
+        let events = projector.project_runtime(
+            CodingRuntimeEvent::CompactionFinished {
+                completion: CompactionCompletion::Completed(CompactionOutcome {
+                    trigger: CompactTrigger::Manual { focus: None },
+                    epoch: 1,
+                    removed_messages: 0,
+                    bytes_before: 100,
+                    bytes_after: 100,
+                    committed: false,
+                    estimated_tokens_before: 30,
+                    estimated_tokens_after: 30,
+                    fold_reason: None,
+                    committed_snapshot: None,
+                }),
+            },
+            sid,
+        );
+        let text_event = events
+            .iter()
+            .find(|event| matches!(event, ChatEvent::TextDelta { .. }))
+            .expect("manual compaction noop should emit a stamped text delta");
+        match text_event {
+            ChatEvent::TextDelta {
+                message_id,
+                part_id,
+                part_seq,
+                part_rev,
+                ..
+            } => {
+                assert_eq!(message_id.as_deref(), Some("m-compact"));
+                assert_eq!(part_id.as_deref(), Some("m-compact:1:text"));
+                assert_eq!(*part_seq, Some(1));
+                assert_eq!(*part_rev, Some(1));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
     fn stalled_assistant_before_steer_anchors_to_materialized_prompt_not_phantom_id() {
         use jeikcode_kernel::event::{AgentEvent as Agent, SteeredInput};
         let mut projector = ChatRuntimeProjector::default();
@@ -24598,13 +26869,15 @@ fn project_runtime_request(
     let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload) else {
         return Vec::new();
     };
+    let display =
+        jeikcode_capabilities::mcp::approval_display_identity(&approval.tool, &approval.args);
     vec![ChatEvent::PermissionRequest {
         session_id: session_id.to_string(),
         approval_id,
-        tool_name: approval.tool,
+        tool_name: display.0,
         reason: "Requires approval".into(),
         call_id: approval.call_id,
-        arguments: approval.args,
+        arguments: display.1,
     }]
 }
 
@@ -25959,6 +28232,22 @@ async fn stop_chat(
         });
     let released = cleared_alias && !live_busy;
     if (had_active_op && cleared_alias) || stopped_reg {
+        if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+            db.record_named_event(
+                resolved_session_id.as_deref().unwrap_or(&req.session_id),
+                "cancel",
+                "turn_stop",
+                "cancelled",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "source": "POST /chat/stop",
+                    "released": released,
+                }),
+            );
+        }
         (
             axum::http::StatusCode::OK,
             Json(StopChatResponse {
@@ -26095,19 +28384,61 @@ fn decode_queue_file(content: &str) -> Option<(Vec<QueuedMessageItem>, u64)> {
 
 /// Must be called while holding [`queue_claim_lock_for_session`], so the first read cannot
 /// race a claim or whole-list update for this session.
+fn sqlite_queue_store() -> Option<jeikcode_capabilities::session::SqliteSessionStore> {
+    let home = jeikcode_config::Config::config_dir();
+    if jeikcode_capabilities::session::active_storage_engine_mode(&home)
+        != jeikcode_capabilities::session::StorageEngineMode::Sqlite
+    {
+        return None;
+    }
+    jeikcode_capabilities::session::SqliteSessionStore::open_shared(&home.join("data")).ok()
+}
+
 async fn ensure_session_queue_loaded(session_id: &str) {
     let map = get_session_queues_map().await;
     if map.read().await.contains_key(session_id) {
         return;
     }
 
-    let loaded = if let Some(path) = session_queue_file_path(session_id) {
-        match tokio::fs::read_to_string(path).await {
-            Ok(content) => decode_queue_file(&content),
-            Err(_) => None,
+    let sid_owned = session_id.to_string();
+    let loaded = spawn_blocking_isolated(move || {
+        if let Some(store) = sqlite_queue_store() {
+            if let Ok(Some(bytes)) = store.load_session_doc(&sid_owned, "queue") {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    return decode_queue_file(&text);
+                }
+            }
         }
-    } else {
         None
+    })
+    .await
+    .ok()
+    .flatten();
+    let loaded = match loaded {
+        Some(v) => Some(v),
+        None => {
+            if let Some(path) = session_queue_file_path(session_id) {
+                match tokio::fs::read_to_string(&path).await {
+                    Ok(content) => {
+                        let parsed = decode_queue_file(&content);
+                        if let (Some(ref q), Some(store)) = (&parsed, sqlite_queue_store()) {
+                            if let Ok(bytes) = serde_json::to_vec(&QueueFile {
+                                revision: q.1,
+                                items: q.0.clone(),
+                            }) {
+                                if store.save_session_doc(session_id, "queue", &bytes).is_ok() {
+                                    let _ = tokio::fs::remove_file(&path).await;
+                                }
+                            }
+                        }
+                        parsed
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        }
     };
     let (items, revision) = loaded.unwrap_or_default();
     map.write().await.insert(session_id.to_string(), items);
@@ -26172,26 +28503,59 @@ async fn get_session_queues_map(
 
 fn session_queue_file_path(session_id: &str) -> Option<PathBuf> {
     let clean = session_id.trim();
-    if clean.is_empty() {
-        return None;
-    }
-    let dir = jeikcode_config::Config::config_dir()
-        .join("state")
-        .join("queues");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join(format!("{clean}.json")))
+    jeikcode_capabilities::session::validate_session_id(clean).ok()?;
+    Some(
+        jeikcode_config::Config::config_dir()
+            .join("state")
+            .join("queues")
+            .join(format!("{clean}.json")),
+    )
 }
 
 fn session_queue_claims_path(session_id: &str) -> Option<PathBuf> {
     let clean = session_id.trim();
-    if clean.is_empty() {
-        return None;
+    jeikcode_capabilities::session::validate_session_id(clean).ok()?;
+    Some(
+        jeikcode_config::Config::config_dir()
+            .join("state")
+            .join("queues")
+            .join(format!("{clean}.claimed.json")),
+    )
+}
+
+async fn write_queue_file_atomic(path: &std::path::Path, body: &str) {
+    static QUEUE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if let Err(err) = tokio::fs::create_dir_all(parent).await {
+            tracing::warn!(path = %parent.display(), %err, "failed to create queue directory");
+            return;
+        }
     }
-    let dir = jeikcode_config::Config::config_dir()
-        .join("state")
-        .join("queues");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join(format!("{clean}.claimed.json")))
+    let seq = QUEUE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "queue".into());
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = tokio::fs::write(&tmp, body).await {
+        tracing::warn!(path = %tmp.display(), %err, "failed to write queue temp file");
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return;
+    }
+    #[cfg(windows)]
+    let rename_res = match tokio::fs::rename(&tmp, path).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(path).await;
+            tokio::fs::rename(&tmp, path).await
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = tokio::fs::rename(&tmp, path).await;
+    if let Err(err) = rename_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        tracing::warn!(path = %path.display(), %err, "failed to commit queue file");
+    }
 }
 
 async fn get_session_queue_claims_map() -> &'static tokio::sync::RwLock<HashMap<String, Vec<String>>>
@@ -26210,9 +28574,35 @@ async fn load_queue_claims(session_id: &str) -> Vec<String> {
         }
     }
     let mut claims = Vec::new();
-    if let Some(path) = session_queue_claims_path(session_id) {
+    let sid_owned = session_id.to_string();
+    let from_db = spawn_blocking_isolated(move || {
+        if let Some(store) = sqlite_queue_store() {
+            if let Ok(Some(bytes)) = store.load_session_doc(&sid_owned, "queue_claimed") {
+                return serde_json::from_slice::<Vec<String>>(&bytes).ok();
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(db_claims) = from_db {
+        claims = db_claims;
+    } else if let Some(path) = session_queue_claims_path(session_id) {
         if let Ok(text) = tokio::fs::read_to_string(&path).await {
             claims = serde_json::from_str::<Vec<String>>(&text).unwrap_or_default();
+            if !claims.is_empty() {
+                if let Some(store) = sqlite_queue_store() {
+                    if let Ok(bytes) = serde_json::to_vec(&claims) {
+                        if store
+                            .save_session_doc(session_id, "queue_claimed", &bytes)
+                            .is_ok()
+                        {
+                            let _ = tokio::fs::remove_file(&path).await;
+                        }
+                    }
+                }
+            }
         }
     }
     let mut writer = map.write().await;
@@ -26230,11 +28620,26 @@ async fn save_queue_claims(session_id: &str, claims: &[String]) {
             writer.insert(session_id.to_string(), claims.to_vec());
         }
     }
+    if let Some(store) = sqlite_queue_store() {
+        let res = if claims.is_empty() {
+            store.delete_session_doc(session_id, "queue_claimed")
+        } else if let Ok(bytes) = serde_json::to_vec(claims) {
+            store.save_session_doc(session_id, "queue_claimed", &bytes)
+        } else {
+            return;
+        };
+        if res.is_ok() {
+            if let Some(path) = session_queue_claims_path(session_id) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            return;
+        }
+    }
     if let Some(path) = session_queue_claims_path(session_id) {
         if claims.is_empty() {
             let _ = tokio::fs::remove_file(path).await;
         } else if let Ok(text) = serde_json::to_string(claims) {
-            let _ = tokio::fs::write(path, text).await;
+            write_queue_file_atomic(&path, &text).await;
         }
     }
 }
@@ -26267,7 +28672,13 @@ fn drop_claimed_queue_items(
 /// have already been promoted into the transcript (e.g. folded steers) or cancelled.
 async fn load_effective_queue_claims(session_id: &str) -> Vec<String> {
     let mut claims = load_queue_claims(session_id).await;
-    for input in jeikcode_capabilities::session::inputs::list_global(session_id) {
+    let sid_owned = session_id.to_string();
+    let inputs = spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::inputs::list_global(&sid_owned)
+    })
+    .await
+    .unwrap_or_default();
+    for input in inputs {
         if input.status == "promoted" || input.status == "cancelled" {
             if !input.id.is_empty() && !claims.iter().any(|c| c == &input.id) {
                 claims.push(input.id);
@@ -26761,9 +29172,29 @@ async fn persist_session_queue(session_id: &str) {
         .cloned()
         .unwrap_or_default();
     let revision = queue_revision(session_id).await;
+    if let Some(store) = sqlite_queue_store() {
+        let res = if items.is_empty() {
+            store.delete_session_doc(session_id, "queue")
+        } else if let Ok(bytes) = serde_json::to_vec(&QueueFile {
+            revision,
+            items: items.clone(),
+        }) {
+            store.save_session_doc(session_id, "queue", &bytes)
+        } else {
+            return;
+        };
+        if res.is_ok() {
+            if let Some(path) = session_queue_file_path(session_id) {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            return;
+        }
+    }
     if let Some(path) = session_queue_file_path(session_id) {
-        if let Ok(json_str) = serde_json::to_string_pretty(&QueueFile { revision, items }) {
-            let _ = tokio::fs::write(path, json_str).await;
+        if items.is_empty() {
+            let _ = tokio::fs::remove_file(&path).await;
+        } else if let Ok(json_str) = serde_json::to_string_pretty(&QueueFile { revision, items }) {
+            write_queue_file_atomic(&path, &json_str).await;
         }
     }
 }
@@ -28298,7 +30729,10 @@ async fn handle_terminal_socket(
     });
 
     let proc_input = proc.clone();
+    let term_id_input = term_id.clone();
+    let cwd_input = cwd.clone();
     let mut recv_task = tokio::spawn(async move {
+        let mut line_buf = String::new();
         while let Some(Ok(msg)) = ws_receiver.next().await {
             match msg {
                 Message::Text(text) => {
@@ -28307,6 +30741,51 @@ async fn handle_terminal_socket(
                         continue;
                     }
                     terminal_session::write_terminal_bytes(&proc_input, text.as_bytes());
+                    for ch in text.chars() {
+                        if ch == '\x03' {
+                            line_buf.clear();
+                            if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd_input)) {
+                                db.record_named_event(
+                                    &format!("terminal:{term_id_input}"),
+                                    "pty_input",
+                                    &term_id_input,
+                                    "interrupt",
+                                    0,
+                                    0,
+                                    None,
+                                    None,
+                                    serde_json::json!({ "source": "ws", "input": "^C", "raw_log_persisted": false }),
+                                );
+                            }
+                        } else if ch == '\r' || ch == '\n' {
+                            let cmd = std::mem::take(&mut line_buf);
+                            let trimmed = cmd.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd_input)) {
+                                    db.record_named_event(
+                                        &format!("terminal:{term_id_input}"),
+                                        "pty_input",
+                                        &term_id_input,
+                                        "sent",
+                                        0,
+                                        0,
+                                        None,
+                                        None,
+                                        serde_json::json!({
+                                            "source": "ws",
+                                            "input": redact_pty_input(trimmed, ""),
+                                            "input_bytes": trimmed.len(),
+                                            "raw_log_persisted": false,
+                                        }),
+                                    );
+                                }
+                            }
+                        } else if ch == '\x7f' || ch == '\x08' {
+                            line_buf.pop();
+                        } else if !ch.is_control() && line_buf.len() < 1024 {
+                            line_buf.push(ch);
+                        }
+                    }
                 }
                 Message::Binary(bin) => {
                     terminal_session::write_terminal_bytes(&proc_input, &bin);
@@ -28388,6 +30867,19 @@ async fn terminal_create(Json(req): Json<TerminalCreatePayload>) -> impl IntoRes
         timestamp: now.as_millis() as i64,
     };
     guard.insert(term_id.clone(), item);
+    if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd)) {
+        db.record_named_event(
+            &format!("terminal:{term_id}"),
+            "pty_lifecycle",
+            &term_id,
+            "created",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "cwd": cwd, "raw_log_persisted": false }),
+        );
+    }
     publish_global(GlobalWireEvent::TerminalUpdated { cwd: cwd.clone() });
     Json(serde_json::json!({
         "success": true,
@@ -28453,6 +30945,19 @@ async fn terminal_close(Json(req): Json<TerminalClosePayload>) -> impl IntoRespo
     let cwd = removed
         .map(|item| item.cwd)
         .unwrap_or_else(|| ".".to_string());
+    if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd)) {
+        db.record_named_event(
+            &format!("terminal:{}", req.terminal_id),
+            "pty_lifecycle",
+            &req.terminal_id,
+            "closed",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "cwd": cwd, "raw_log_persisted": false }),
+        );
+    }
     publish_global(GlobalWireEvent::TerminalUpdated { cwd });
     if let Some(proc) = terminal_session::take_live_terminal(&req.terminal_id) {
         tokio::task::spawn_blocking(move || {
@@ -28477,12 +30982,52 @@ async fn terminal_input(Json(req): Json<TerminalInputPayload>) -> impl IntoRespo
         if let Some(proc) = terminal_session::lookup_live_terminal(&req.terminal_id) {
             terminal_session::write_terminal_bytes(&proc, b"\x03");
         }
+        let term_cwd = daemon_terminals()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.terminal_id)
+            .map(|t| t.cwd.clone());
+        if let Ok(db) = daemon_telemetry_db_for_cwd(term_cwd.as_deref()) {
+            db.record_named_event(
+                &format!("terminal:{}", req.terminal_id),
+                "pty_input",
+                &req.terminal_id,
+                "interrupt",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({ "input": "^C", "raw_log_persisted": false }),
+            );
+        }
         return Json(serde_json::json!({ "success": true, "output": "^C\r\n" }));
     }
 
     // 交互式 PTY 用 `\r` 提交；不要再追加 `\n`，否则 bash 会连着执行两次。
     if let Some(proc) = terminal_session::lookup_live_terminal(&req.terminal_id) {
         terminal_session::write_terminal_command(&proc, &input);
+        let term_cwd = daemon_terminals()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.terminal_id)
+            .map(|t| t.cwd.clone());
+        if let Ok(db) = daemon_telemetry_db_for_cwd(term_cwd.as_deref()) {
+            db.record_named_event(
+                &format!("terminal:{}", req.terminal_id),
+                "pty_input",
+                &req.terminal_id,
+                "sent",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "input": redact_pty_input(&input, ""),
+                    "input_bytes": input.len(),
+                    "raw_log_persisted": false,
+                }),
+            );
+        }
         return Json(serde_json::json!({ "success": true, "output": "" }));
     }
 
@@ -28494,6 +31039,8 @@ async fn terminal_input(Json(req): Json<TerminalInputPayload>) -> impl IntoRespo
             .unwrap_or_else(|| ".".to_string())
     };
 
+    let input_for_telemetry = input.clone();
+    let cwd_for_telemetry = cwd.clone();
     let output_str = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         let output = std::process::Command::new("powershell")
@@ -28535,6 +31082,25 @@ async fn terminal_input(Json(req): Json<TerminalInputPayload>) -> impl IntoRespo
                 }
             }
         }
+    }
+    if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd_for_telemetry)) {
+        let input_preview = redact_pty_input(&input_for_telemetry, &output_str);
+        let output_preview: String = output_str.chars().take(240).collect();
+        db.record_named_event(
+            &format!("terminal:{}", req.terminal_id),
+            "pty_input",
+            &req.terminal_id,
+            "ran",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "input": input_preview,
+                "output_preview": output_preview,
+                "raw_log_persisted": false,
+            }),
+        );
     }
 
     Json(serde_json::json!({ "success": true, "output": output_str }))
@@ -28767,6 +31333,19 @@ async fn admit_chat_steer(
                 );
             }
             "cancelled" => {
+                if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+                    db.record_named_event(
+                        &req.session_id,
+                        "steer",
+                        "reject",
+                        "cancelled",
+                        0,
+                        0,
+                        None,
+                        Some("steer was cancelled".to_string()),
+                        serde_json::json!({ "client_input_id": req.client_input_id }),
+                    );
+                }
                 return (
                     StatusCode::CONFLICT,
                     Json(ChatSteerResponse {
@@ -29018,6 +31597,19 @@ async fn chat_steer(
                 }
             }
             "cancelled" => {
+                if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+                    db.record_named_event(
+                        &req.session_id,
+                        "steer",
+                        "reject",
+                        "cancelled",
+                        0,
+                        0,
+                        None,
+                        Some("steer was cancelled".to_string()),
+                        serde_json::json!({ "client_input_id": req.client_input_id }),
+                    );
+                }
                 return (
                     StatusCode::CONFLICT,
                     Json(ChatSteerResponse {
@@ -29080,6 +31672,27 @@ async fn chat_steer(
         };
         if !existing_admitted {
             let _ = append_session_input_async(input).await;
+            if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+                db.record_named_event(
+                    &req.session_id,
+                    "steer",
+                    if req.urgent {
+                        "promote_urgent"
+                    } else {
+                        "admit"
+                    },
+                    "admitted",
+                    0,
+                    0,
+                    None,
+                    None,
+                    serde_json::json!({
+                        "client_input_id": client_id,
+                        "urgent": req.urgent,
+                        "text_preview": req.message.chars().take(240).collect::<String>(),
+                    }),
+                );
+            }
         }
         Some(make_queue_item(client_id, "steering"))
     } else {
@@ -29615,14 +32228,21 @@ async fn collect_session_pending_interactive(
                 .replay_resolves_call(session_id, &pending.call_id)
                 .await;
             if !stale {
+                let raw_args =
+                    serde_json::to_string(&pending.arguments).unwrap_or_else(|_| "{}".to_string());
+                let display = jeikcode_capabilities::mcp::approval_display_identity(
+                    &pending.tool_name,
+                    &raw_args,
+                );
                 permission_json = Some(serde_json::json!({
                     "type": "permission_request",
                     "session_id": pending.session_id,
                     "approval_id": permission_bridge::approval_id_for_pending(&pending),
-                    "tool_name": pending.tool_name,
+                    "tool_name": display.0,
                     "reason": pending.reason,
                     "call_id": pending.call_id,
-                    "arguments": pending.arguments,
+                    "arguments": serde_json::from_str::<serde_json::Value>(&display.1)
+                        .unwrap_or(serde_json::Value::String(display.1)),
                 }));
             }
         }
@@ -30031,46 +32651,71 @@ async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&s
     }
     let daemon_dir = { state.project.read().await.working_dir.clone() };
     let target_dir = project_dir.unwrap_or(daemon_dir.as_path());
-    let _ = state.mcp_pool.reload_global().await;
-    let registry = state.mcp_pool.reload_all(target_dir).await;
+    let registry = state.mcp_pool.reconcile_all(target_dir, None).await;
     if target_dir == daemon_dir.as_path() {
         *state.mcp_registry.write().await = registry;
     }
+    let _ = sync_live_runtimes_for_capabilities(None).await;
 }
 
 /// 构建纯全局 MCP 状态快照（仅读取 `$JEIKCODE_HOME/mcp.json`，不绑定工作目录，
 /// 也不受任意工作区 `.mcp.json` / `.jeikcode/mcp.json` 的 `disabled`、同名覆盖或信任门控干扰）。
+/// 优先按 `(name, spawn_identity)` 复用已有项目槽位与 `by_identity` 探测缓存，避免重复拉起进程。
 pub(crate) async fn build_global_mcp_status(state: &AppState) -> McpStatusResponse {
     flush_pending_mcp_cache_reload(state, None).await;
-    let registry = state.mcp_pool.global_registry().await;
     let all_cfgs = jeikcode_capabilities::mcp::load_global_mcp_config().unwrap_or_default();
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
+    let mut statuses = Vec::new();
+    let mut tools = Vec::new();
+    let mut uncovered_non_session = Vec::new();
+    for cfg in &all_cfgs {
+        if cfg.scope == jeikcode_capabilities::mcp::McpScope::Session {
+            continue;
+        }
+        if let Some((status, server_tools)) = state
+            .mcp_pool
+            .find_cached_server_snapshot(Some(&daemon_dir), &cfg.name, &cfg.spawn_identity())
+            .await
+        {
+            statuses.push((cfg.name.clone(), status));
+            tools.extend(server_tools);
+        } else {
+            uncovered_non_session.push(cfg.clone());
+        }
+    }
+    if !uncovered_non_session.is_empty() {
+        let fallback_reg = state
+            .mcp_pool
+            .ensure_global_uncovered_registry(uncovered_non_session)
+            .await;
+        statuses.extend(fallback_reg.server_statuses().await);
+        tools.extend(fallback_reg.list_all_tools_cached().await);
+    }
     let has_session_servers = all_cfgs
         .iter()
         .any(|c| c.scope == jeikcode_capabilities::mcp::McpScope::Session);
-    let session_schema = match jeikcode_capabilities::mcp::cached_global_session_mcp_schema().await
-    {
-        Some(snapshot) => snapshot,
-        None => {
-            if has_session_servers {
-                tokio::spawn(async {
-                    let _ = jeikcode_capabilities::mcp::ensure_global_session_mcp_schema().await;
-                });
-            }
-            jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot::default()
+    let session_schema = if has_session_servers {
+        let (snapshot, complete) =
+            jeikcode_capabilities::mcp::cached_global_session_mcp_schema_status().await;
+        if !complete {
+            tokio::spawn(async {
+                let _ = jeikcode_capabilities::mcp::ensure_global_session_mcp_schema().await;
+            });
         }
+        snapshot
+    } else {
+        jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot::default()
     };
-    let mut statuses = registry.server_statuses().await;
     statuses.extend(session_schema.statuses.clone());
-    assemble_mcp_status_response(
-        registry,
-        None,
+    tools.extend(session_schema.tools.clone());
+    finalize_mcp_status_response(
         statuses,
+        tools,
         &all_cfgs,
         Vec::new(),
         true,
         &session_schema,
     )
-    .await
 }
 
 /// Build the full MCP status response for ONE project. Shared by `GET /mcp/status`
@@ -30085,7 +32730,14 @@ pub(crate) async fn build_mcp_status_for(
     // servers are about to be needed anyway).
     let registry = state.mcp_pool.registry(&working_dir).await;
 
-    let session_schema = jeikcode_capabilities::mcp::ensure_session_mcp_schema(&working_dir).await;
+    let (session_schema, session_complete) =
+        jeikcode_capabilities::mcp::cached_session_mcp_schema_status(&working_dir).await;
+    if !session_complete {
+        let wd = working_dir.clone();
+        tokio::spawn(async move {
+            let _ = jeikcode_capabilities::mcp::ensure_session_mcp_schema(&wd).await;
+        });
+    }
     let session_registry = if let Some(session_id) = crate::native_live::live_view_session_id() {
         jeikcode_capabilities::mcp::SessionMcpPool::global()
             .cached_registry(&working_dir, &session_id)
@@ -30135,6 +32787,24 @@ async fn assemble_mcp_status_response(
     trusted: bool,
     session_schema: &jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot,
 ) -> McpStatusResponse {
+    // Fetch the tool list once (was previously re-fetched per connected server).
+    let mut tools = registry.list_all_tools_cached().await;
+    if let Some(session_registry) = session_registry {
+        tools.extend(session_registry.list_all_tools_cached().await);
+    } else {
+        tools.extend(session_schema.tools.clone());
+    }
+    finalize_mcp_status_response(statuses, tools, all_cfgs, blocked, trusted, session_schema)
+}
+
+fn finalize_mcp_status_response(
+    statuses: Vec<(String, jeikcode_capabilities::mcp::ServerStatus)>,
+    tools: Vec<jeikcode_capabilities::mcp::McpToolInfo>,
+    all_cfgs: &[jeikcode_capabilities::mcp::McpServerConfig],
+    blocked: Vec<String>,
+    trusted: bool,
+    session_schema: &jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot,
+) -> McpStatusResponse {
     // Surface configured-but-not-yet-connected global/project servers as `connecting` so
     // a slow handshake (especially remote HTTP) renders as "connecting", not an empty
     // panel. Blocked (untrusted-project) servers are excluded because they already appear
@@ -30171,14 +32841,6 @@ async fn assemble_mcp_status_response(
         }
     }
     statuses.sort_by(|left, right| left.0.cmp(&right.0));
-
-    // Fetch the tool list once (was previously re-fetched per connected server).
-    let mut tools = registry.list_all_tools_cached().await;
-    if let Some(session_registry) = session_registry {
-        tools.extend(session_registry.list_all_tools_cached().await);
-    } else {
-        tools.extend(session_schema.tools.clone());
-    }
     let servers = build_mcp_server_rows(statuses, &tools);
     McpStatusResponse {
         servers,
@@ -30279,6 +32941,212 @@ async fn reload_mcp_and_live_runtime_status(
     reload_capabilities_and_live_runtime_status(state, true, all_projects, target).await
 }
 
+#[derive(Default)]
+struct CapabilityRevisionTracker {
+    next_seq: u64,
+    global_rev: u64,
+    project_revs: std::collections::HashMap<String, u64>,
+    runtime_revs: std::collections::HashMap<String, (String, u64)>,
+}
+
+fn capability_project_key(path: &std::path::Path) -> String {
+    let normalized = jeikcode_capabilities::pathnorm::canonicalize(path)
+        .unwrap_or_else(|_| jeikcode_capabilities::pathnorm::lexical_normalize(path));
+    let display = jeikcode_capabilities::pathnorm::to_display(&normalized);
+    let trimmed = if display.len() > 1 {
+        display.trim_end_matches('/')
+    } else {
+        display.as_str()
+    };
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+impl CapabilityRevisionTracker {
+    fn bump(&mut self, target: Option<&std::path::Path>) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        match target {
+            None => self.global_rev = self.next_seq,
+            Some(dir) => {
+                self.project_revs
+                    .insert(capability_project_key(dir), self.next_seq);
+            }
+        }
+        self.next_seq
+    }
+
+    fn effective_rev(&self, working_dir: &std::path::Path) -> u64 {
+        let project_rev = self
+            .project_revs
+            .get(&capability_project_key(working_dir))
+            .copied()
+            .unwrap_or(0);
+        self.global_rev.max(project_rev)
+    }
+
+    fn record_runtime(&mut self, session_id: &str, runtime_instance_id: &str, rev: u64) {
+        match self.runtime_revs.get_mut(session_id) {
+            Some((existing_id, existing_rev)) if existing_id == runtime_instance_id => {
+                *existing_rev = (*existing_rev).max(rev);
+            }
+            _ => {
+                self.runtime_revs.insert(
+                    session_id.to_string(),
+                    (runtime_instance_id.to_string(), rev),
+                );
+            }
+        }
+    }
+
+    fn stale_target_rev(
+        &self,
+        session_id: &str,
+        runtime_instance_id: &str,
+        working_dir: &std::path::Path,
+    ) -> Option<u64> {
+        let effective = self.effective_rev(working_dir);
+        let recorded = match self.runtime_revs.get(session_id) {
+            Some((existing_id, rev)) if existing_id == runtime_instance_id => *rev,
+            _ => 0,
+        };
+        (recorded < effective).then_some(effective)
+    }
+
+    fn prune_dead(&mut self, live_session_ids: &std::collections::HashSet<String>) {
+        if self.runtime_revs.len() > live_session_ids.len() {
+            self.runtime_revs
+                .retain(|session_id, _| live_session_ids.contains(session_id));
+        }
+    }
+}
+
+fn capability_revision_tracker() -> &'static std::sync::Mutex<CapabilityRevisionTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<CapabilityRevisionTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(CapabilityRevisionTracker::default()))
+}
+
+pub(crate) fn capabilities_revision_for(working_dir: &std::path::Path) -> u64 {
+    capability_revision_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .effective_rev(working_dir)
+}
+
+pub(crate) fn record_runtime_capabilities_revision(
+    session_id: &str,
+    runtime_instance_id: &str,
+    rev: u64,
+) {
+    capability_revision_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_runtime(session_id, runtime_instance_id, rev);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityReloadDeferred {
+    Deferred,
+    Failed,
+}
+
+/// 若保活运行时的能力版本落后且当前处于空闲态，执行与 TUI 一致的
+/// `reload_capabilities_with_plugin_skills`（不重启共享池里未受影响的健康 MCP 子进程）。
+pub(crate) async fn reload_runtime_capabilities_if_stale(
+    session_id: &str,
+    working_dir: &std::path::Path,
+    handle: &jeikcode_coding::CodingRuntimeHandle,
+) -> Result<bool, CapabilityReloadDeferred> {
+    let instance_id = handle.instance_id();
+    let target_rev = {
+        capability_revision_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stale_target_rev(session_id, instance_id, working_dir)
+    };
+    let Some(target_rev) = target_rev else {
+        return Ok(false);
+    };
+    match handle.status().phase {
+        jeikcode_coding::RuntimePhase::Ready => {}
+        jeikcode_coding::RuntimePhase::InTurn
+        | jeikcode_coding::RuntimePhase::WaitingApproval
+        | jeikcode_coding::RuntimePhase::Reconfiguring => {
+            return Err(CapabilityReloadDeferred::Deferred);
+        }
+        _ => return Ok(false),
+    }
+    let plugin_skill_dirs =
+        jeikcode_capabilities::plugin::loader::installed_plugin_skill_dirs(working_dir);
+    match handle
+        .reload_capabilities_with_plugin_skills(Some(plugin_skill_dirs))
+        .await
+    {
+        Ok(_) => {
+            record_runtime_capabilities_revision(session_id, instance_id, target_rev);
+            Ok(true)
+        }
+        Err(jeikcode_coding::RuntimeError::Busy) => Err(CapabilityReloadDeferred::Deferred),
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session_id,
+                working_dir = %working_dir.display(),
+                error = %error,
+                "live runtime capability reload failed"
+            );
+            Err(CapabilityReloadDeferred::Failed)
+        }
+    }
+}
+
+/// 递增全局或指定工作区能力版本，并立即刷新所有匹配的空闲保活运行时；
+/// 活跃回合中的运行时保持不打断，会在下一轮复用前自动补做重载。
+pub(crate) async fn sync_live_runtimes_for_capabilities(
+    target: Option<&std::path::Path>,
+) -> (bool, bool) {
+    let target_key = target.map(capability_project_key);
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let entries = reg.list_all();
+    let live_ids: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|entry| entry.session_id.clone())
+        .collect();
+    {
+        let mut tracker = capability_revision_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.bump(target);
+        tracker.prune_dead(&live_ids);
+    }
+
+    let mut deferred_any = false;
+    let mut failed_any = false;
+    for entry in entries {
+        if let Some(expected_key) = target_key.as_deref() {
+            if capability_project_key(&entry.working_dir) != expected_key {
+                continue;
+            }
+        }
+        let Some(handle) = reg.handle(&entry.session_id) else {
+            continue;
+        };
+        match reload_runtime_capabilities_if_stale(&entry.session_id, &entry.working_dir, &handle)
+            .await
+        {
+            Ok(_) => {}
+            Err(CapabilityReloadDeferred::Deferred) => deferred_any = true,
+            Err(CapabilityReloadDeferred::Failed) => failed_any = true,
+        }
+    }
+    (!deferred_any && !failed_any, deferred_any)
+}
+
 pub(crate) async fn reload_capabilities_and_live_runtime_status(
     state: &AppState,
     reload_mcp: bool,
@@ -30286,30 +33154,60 @@ pub(crate) async fn reload_capabilities_and_live_runtime_status(
     target: Option<PathBuf>,
 ) -> (bool, bool) {
     if reload_mcp {
-        let daemon_dir = { state.project.read().await.working_dir.clone() };
-        let project_dir = target
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(|| daemon_dir.clone());
-        let registry = if all_projects {
-            let _ = state.mcp_pool.reload_global().await;
-            state.mcp_pool.reload_all(&project_dir).await
-        } else {
-            state.mcp_pool.reload_full(&project_dir).await
-        };
-        // `state.mcp_registry` is the legacy fallback for the daemon's OWN project;
-        // never point it at a project the caller merely happens to be viewing (and do
-        // not rebuild the daemon project just to refresh a fallback nobody reads).
-        if project_dir == daemon_dir {
-            *state.mcp_registry.write().await = registry;
-        }
+        return reconcile_mcp_change_status(state, all_projects, target, None).await;
     }
-    (true, false)
+    let sync_target = (!all_projects).then_some(target.as_deref()).flatten();
+    sync_live_runtimes_for_capabilities(sync_target).await
 }
 
-pub(crate) async fn reload_skills_and_live_runtime(state: &AppState) -> bool {
-    reload_capabilities_and_live_runtime_status(state, false, false, None)
+pub(crate) async fn reconcile_mcp_change(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+    invalidate_server: Option<&str>,
+) -> bool {
+    reconcile_mcp_change_with_retry_status(state, all_projects, target, invalidate_server, false)
         .await
         .0
+}
+
+pub(crate) async fn reconcile_mcp_change_status(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+    invalidate_server: Option<&str>,
+) -> (bool, bool) {
+    reconcile_mcp_change_with_retry_status(state, all_projects, target, invalidate_server, false)
+        .await
+}
+
+pub(crate) async fn reconcile_mcp_change_with_retry_status(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+    invalidate_server: Option<&str>,
+    retry_failed: bool,
+) -> (bool, bool) {
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
+    let project_dir = target
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| daemon_dir.clone());
+    let registry = if all_projects {
+        state
+            .mcp_pool
+            .reconcile_all_with_options(&project_dir, invalidate_server, retry_failed)
+            .await
+    } else {
+        state
+            .mcp_pool
+            .reconcile_project_with_options(&project_dir, invalidate_server, retry_failed)
+            .await
+    };
+    if project_dir == daemon_dir {
+        *state.mcp_registry.write().await = registry;
+    }
+    let sync_target = (!all_projects).then_some(project_dir.as_path());
+    sync_live_runtimes_for_capabilities(sync_target).await
 }
 
 pub(crate) async fn reload_mcp_and_live_runtime(
@@ -30346,7 +33244,7 @@ async fn mcp_reload(
         .as_ref()
         .map(|p| jeikcode_capabilities::pathnorm::to_display(p));
     let (runtime_reloaded, deferred) =
-        reload_mcp_and_live_runtime_status(&state, all_projects, target).await;
+        reconcile_mcp_change_with_retry_status(&state, all_projects, target, None, true).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: working_dir_wire,
     });
@@ -30473,7 +33371,8 @@ async fn mcp_add(
     }
 
     let reload_project = (!is_global).then(|| project_dir.clone());
-    let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, reload_project).await;
+    let runtime_reloaded =
+        reconcile_mcp_change(&state, is_global, reload_project, Some(&name)).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: (!is_global)
             .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
@@ -30584,7 +33483,12 @@ async fn mcp_remove_internal(
     }
 
     let reload_project = (!touched_global).then(|| project_dir.clone());
-    let runtime_reloaded = reload_mcp_and_live_runtime(state, true, reload_project).await;
+    if touched_global {
+        let proj_path = jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir);
+        let _ = jeikcode_capabilities::mcp::remove_mcp_marker_if_orphan(&proj_path, name);
+    }
+    let runtime_reloaded =
+        reconcile_mcp_change(state, touched_global, reload_project, Some(name)).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: (!touched_global)
             .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
@@ -30629,6 +33533,7 @@ struct CapItemResponse {
     description: String,
     global_disabled: bool,
     project_disabled: bool,
+    project_override: Option<bool>,
     effective_disabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
@@ -30638,6 +33543,14 @@ struct CapItemResponse {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<u64>,
     /// Skills only: TRUE when the project's skill-state file IS the global one
     /// (the active project is the user's home directory, so
     /// `<project>/.jeikcode/skills/disabled.json` == `$JEIKCODE_HOME/skills/disabled.json`).
@@ -30686,54 +33599,104 @@ async fn capabilities(
 
     // MCP: disable state from mcp.json (global + project), enriched with live status.
     let mcp_status = build_mcp_status_for(&state, working_dir.clone()).await;
-    let mut items: Vec<CapItemResponse> = Vec::new();
+    let mcp_scope_shared = jeikcode_capabilities::mcp::mcp_project_scope_shared(&working_dir);
+    let mut mcp_rows: Vec<CapItemResponse> = Vec::new();
     for item in jeikcode_capabilities::control::mcp_items(&working_dir) {
         let row = mcp_status
             .servers
             .iter()
             .find(|s| s.name == item.id && !item.effective_disabled);
-        items.push(CapItemResponse {
+        mcp_rows.push(CapItemResponse {
             kind: "mcp",
             id: item.id,
             name: item.name,
             description: item.description,
             global_disabled: item.global_disabled,
             project_disabled: item.project_disabled,
+            project_override: item.project_override,
             effective_disabled: item.effective_disabled,
             status: row.map(|r| r.status.clone()),
             tool_count: row.and_then(|r| r.tool_count),
             error: row.and_then(|r| r.error.clone()),
             dir: None,
-            project_scope_shared: false,
+            skill_file: None,
+            source_scope: item.source_scope,
+            editable: Some(true),
+            updated_at: item.updated_at,
+            project_scope_shared: mcp_scope_shared,
         });
     }
+    mcp_rows.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    });
 
-    // Skills: disable state from skills.json (global + project).
+    // Skills: disable state from skills/disabled.json (global + project, local overrides global).
+    let home = jeikcode_config::Config::config_dir();
     let mut registry = jeikcode_capabilities::skills::SkillRegistry::new();
     jeikcode_capabilities::plugin::loader::reload_skill_registry(&mut registry, &working_dir);
-    let global = jeikcode_capabilities::skills::controls::load_global();
-    let project = jeikcode_capabilities::skills::controls::load_project(&working_dir);
+    let global = jeikcode_capabilities::skills::controls::load_global_state();
+    let project = jeikcode_capabilities::skills::controls::load_project_state(&working_dir);
     let project_scope_shared = skills_project_scope_shared(&working_dir);
+    let mut skill_rows: Vec<CapItemResponse> = Vec::new();
     for skill in registry.user_invocable() {
-        let global_disabled =
-            jeikcode_capabilities::skills::controls::is_skill_disabled(&global, &skill.name);
-        let project_disabled =
-            jeikcode_capabilities::skills::controls::is_skill_disabled(&project, &skill.name);
-        items.push(CapItemResponse {
+        let global_disabled = jeikcode_capabilities::skills::controls::is_skill_disabled(
+            &global.disabled,
+            &skill.name,
+        );
+        let project_override =
+            jeikcode_capabilities::skills::controls::skill_project_override(&project, &skill.name);
+        let project_disabled = project_override.unwrap_or(false);
+        let effective_disabled = project_override.unwrap_or(global_disabled);
+        let source_scope = crate::api_settings::classify_skill_source_scope(
+            &skill.name,
+            &skill.source_path,
+            &home,
+            Some(&working_dir),
+            project_scope_shared,
+        );
+        let updated_at =
+            crate::api_settings::skill_timestamp_ms(&skill.skill_dir, &skill.source_path);
+        skill_rows.push(CapItemResponse {
             kind: "skill",
             id: skill.name.clone(),
             name: bare_skill_name(&skill.name).to_string(),
             description: skill.description.clone(),
             global_disabled,
             project_disabled,
-            effective_disabled: global_disabled || project_disabled,
+            project_override,
+            effective_disabled,
             status: None,
             tool_count: None,
             error: None,
             dir: Some(skill.skill_dir.to_string_lossy().to_string()),
+            skill_file: Some(jeikcode_capabilities::pathnorm::to_display(
+                &skill.source_path,
+            )),
+            source_scope: Some(source_scope),
+            editable: Some(source_scope != "plugin"),
+            updated_at,
             project_scope_shared,
         });
     }
+    skill_rows.sort_by(|a, b| match (b.updated_at, a.updated_at) {
+        (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    });
+    let mut items = mcp_rows;
+    items.extend(skill_rows);
 
     Json(serde_json::json!({ "items": items }))
 }
@@ -30758,11 +33721,21 @@ async fn capabilities_toggle(
     Json(req): Json<CapToggleRequest>,
 ) -> axum::response::Response {
     let working_dir = resolve_capability_project(&state, req.working_dir.as_deref()).await;
+    // When the active project shares the global MCP file (e.g. `~/`), treat toggles
+    // as global so all project slots reconcile and broadcast consistently.
+    let effective_scope = match req.kind {
+        jeikcode_capabilities::control::CapKind::Mcp
+            if jeikcode_capabilities::mcp::mcp_project_scope_shared(&working_dir) =>
+        {
+            jeikcode_capabilities::control::CapScope::Global
+        }
+        _ => req.scope,
+    };
     if let Err(error) = jeikcode_capabilities::control::set_disabled(
         &working_dir,
         req.kind,
         &req.id,
-        req.scope,
+        effective_scope,
         req.disabled,
     ) {
         return (
@@ -30771,18 +33744,35 @@ async fn capabilities_toggle(
         )
             .into_response();
     }
-    let is_mcp = matches!(req.kind, jeikcode_capabilities::control::CapKind::Mcp);
-    let runtime_reloaded = reload_capabilities_and_live_runtime_status(
-        &state,
-        is_mcp,
-        is_mcp,
-        Some(working_dir.clone()),
-    )
-    .await
-    .0;
+    let runtime_reloaded = match req.kind {
+        jeikcode_capabilities::control::CapKind::Mcp => {
+            let all_projects = matches!(
+                effective_scope,
+                jeikcode_capabilities::control::CapScope::Global
+            );
+            reconcile_mcp_change(&state, all_projects, Some(working_dir.clone()), None).await
+        }
+        jeikcode_capabilities::control::CapKind::Skill => {
+            let all_projects = matches!(
+                effective_scope,
+                jeikcode_capabilities::control::CapScope::Global
+            );
+            reload_capabilities_and_live_runtime_status(
+                &state,
+                false,
+                all_projects,
+                Some(working_dir.clone()),
+            )
+            .await
+            .0
+        }
+    };
     // 能力开关是持久化设置：全局开关向全端广播，项目开关按工作区广播。
-    let event_wd = matches!(req.scope, jeikcode_capabilities::control::CapScope::Project)
-        .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));
+    let event_wd = matches!(
+        effective_scope,
+        jeikcode_capabilities::control::CapScope::Project
+    )
+    .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
         working_dir: event_wd,
     });
@@ -31103,6 +34093,62 @@ async fn bind_scanning_ports(
         let Some(port) = start_port.checked_add(offset) else {
             break; // 触及 u16 上限
         };
+        if let Ok(cidr_host::HostBindSpec::Cidrs(cidrs)) = cidr_host::HostBindSpec::parse(host) {
+            let targets = cidr_host::HostBindSpec::Cidrs(cidrs).bind_targets();
+            if targets.v4 == Some(std::net::Ipv4Addr::UNSPECIFIED) {
+                let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+                if std::net::TcpStream::connect_timeout(
+                    &loopback,
+                    std::time::Duration::from_millis(25),
+                )
+                .is_ok()
+                {
+                    last_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("127.0.0.1:{port} is actively occupied"),
+                    ));
+                    continue;
+                }
+            }
+            if let (Some(v4_ip), v6_opt) = (targets.v4, targets.v6) {
+                let v4 = std::net::SocketAddr::from((v4_ip, port));
+                let primary = match api_config::bind_listener(v4, false) {
+                    Ok(listener) => listener,
+                    Err(e) if is_bind_in_use_error(&e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let actual_port = primary.local_addr()?.port();
+                let secondary = if let Some(v6_ip) = v6_opt {
+                    let v6 = std::net::SocketAddr::from((v6_ip, actual_port));
+                    match api_config::bind_listener(v6, true) {
+                        Ok(listener) => Some(listener),
+                        Err(err) => {
+                            tracing::warn!(%v6, %err, "webui cidr dual-stack: IPv6 bind failed");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                return Ok((primary, secondary, actual_port));
+            }
+            if let Some(v6_ip) = targets.v6 {
+                let v6 = std::net::SocketAddr::from((v6_ip, port));
+                let primary = match api_config::bind_listener(v6, true) {
+                    Ok(listener) => listener,
+                    Err(e) if is_bind_in_use_error(&e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let actual_port = primary.local_addr()?.port();
+                return Ok((primary, None, actual_port));
+            }
+        }
         if host == "0.0.0.0" {
             // 在 Windows 等系统上，若已有其它进程（例如 TUI 的 /webui）绑定了 127.0.0.1:port，
             // 直接 bind 0.0.0.0:port 并不会报错（不会触发 AddrInUse）。
@@ -31320,6 +34366,28 @@ pub async fn ensure_webui(
 /// `persist_listen_pref == false` 时启动一个完全临时的进程内实例：
 /// - 不写 `webui-listen.json`（不覆盖桌面端持久化的 host/port/token）；
 /// - 不加载/回写 `certs/state.json`（不覆盖持久化的 HTTP/HTTPS 远程配置）。
+fn resolve_webui_open_host(bound_host: &str, lan_ip: Option<&str>) -> String {
+    let is_wildcard = bound_host == "0.0.0.0" || bound_host == "::" || bound_host == "[::]";
+    if is_loopback_authority(bound_host) || auth_token::is_loopback_bind_host(bound_host) {
+        "127.0.0.1".to_string()
+    } else if matches!(
+        cidr_host::HostBindSpec::parse(bound_host),
+        Ok(cidr_host::HostBindSpec::Cidrs(_))
+    ) {
+        api_config::access_hosts_for_bind(bound_host)
+            .into_iter()
+            .find(|h| !auth_token::is_loopback_bind_host(h))
+            .or_else(|| lan_ip.map(str::to_string))
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    } else if let Some(ip) = lan_ip {
+        ip.to_string()
+    } else if is_wildcard {
+        "127.0.0.1".to_string()
+    } else {
+        bound_host.to_string()
+    }
+}
+
 async fn ensure_webui_inner(
     host: &str,
     port: u16,
@@ -31435,15 +34503,7 @@ async fn ensure_webui_inner(
     //   契合 `--host 0.0.0.0` 暴露到网络的意图；用 127.0.0.1 只在本机有效、对远端
     //   设备（手机/另一台机器）打开就是连接被拒。探测不到局域网 IP 时才回退 127.0.0.1。
     // - 绑定具体非回环地址（如 Tailscale 100.x）：socket 只监听该地址，必须用它。
-    let open_host: String = if is_loopback_authority(&bound_host) {
-        "127.0.0.1".to_string()
-    } else if let Some(ip) = lan_ip.clone() {
-        ip
-    } else if is_wildcard {
-        "127.0.0.1".to_string()
-    } else {
-        bound_host.clone()
-    };
+    let open_host = resolve_webui_open_host(&bound_host, lan_ip.as_deref());
     let display_host = if open_host.contains(':') && !open_host.starts_with('[') {
         format!("[{open_host}]")
     } else {
@@ -32639,8 +35699,90 @@ pub struct ServerOpts {
 /// calling this; see `src/main.rs`.
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     use axum::routing::{patch, put};
+    if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        jeikcode_capabilities::session::perf_trace::register_phase_mem_probe(
+            perf_os::phase_mem_sample,
+        );
+        jeikcode_capabilities::session::perf_trace::record_phase_mem("run_server_enter");
+    }
     crate::logging::init_process_file_logging("jeikcode-daemon.log", "jeikcode-daemon");
     let _ = crate::api_update::bootstrap_initial_assets_on_startup();
+    jeikcode_capabilities::session::spawn_post_upgrade_cleanup(
+        Config::config_dir(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let home = Config::config_dir();
+    jeikcode_capabilities::session::cleanup_interrupted_staging(&home);
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_bootstrap_cleanup");
+    if jeikcode_capabilities::session::active_storage_engine_mode(&home)
+        == jeikcode_capabilities::session::StorageEngineMode::Legacy
+    {
+        jeikcode_capabilities::session::spawn_legacy_data_migration(home);
+    }
+    // Explicitly start the legacy `.artifacts/` watchdog inside the Tokio runtime so
+    // pre-Stage-3 artifact dirs keep draining even though new writes go to `data/blobs/`.
+    let _ = jeikcode_capabilities::tools::artifact_watchdog::ArtifactWatchdog::global();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let _ = spawn_blocking_isolated(|| {
+                if jeikcode_capabilities::session::is_migration_busy() {
+                    return;
+                }
+                let home = Config::config_dir();
+                let data_dir = home.join("data");
+                let deleted_ids =
+                    if jeikcode_capabilities::session::active_storage_engine_mode(&home)
+                        == jeikcode_capabilities::session::StorageEngineMode::Sqlite
+                        && data_dir.join("catalog.db").exists()
+                    {
+                        if let Ok(engine) =
+                            jeikcode_capabilities::session::ShardedSqliteEngine::open_shared(
+                                &data_dir,
+                            )
+                        {
+                            for (wal_path, wal_bytes) in engine.wal_size_warnings() {
+                                tracing::warn!(
+                                    target: "jeikcode::sqlite_engine",
+                                    path = %wal_path.display(),
+                                    wal_bytes,
+                                    "SQLite WAL file exceeded warning threshold"
+                                );
+                            }
+                            let _ = engine.incremental_vacuum_open(500);
+                        }
+                        jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
+                            .ok()
+                            .and_then(|s| s.list_deleted_session_ids().ok())
+                            .map(|v| v.into_iter().collect::<std::collections::HashSet<_>>())
+                    } else {
+                        None
+                    };
+                if data_dir.join("blobs").join("meta.db").exists() {
+                    if let Ok(blobs) =
+                        jeikcode_capabilities::session::GlobalBlobStore::open_default()
+                    {
+                        if let Some(ref deleted) = deleted_ids {
+                            let _ = blobs.release_deleted_session_refs(deleted);
+                        }
+                        let _ = blobs.reconcile_orphans_and_dangling_refs(None);
+                        let _ = blobs.prune_lru_if_due(
+                            jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
+                        );
+                    }
+                }
+                if data_dir.join("telemetry.db").exists() {
+                    if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                        let _ = db.prune_default_if_enabled();
+                    }
+                }
+            })
+            .await;
+        }
+    });
     crate::session_host::spawn_tasks_changed_bridge();
 
     let ServerOpts {
@@ -32696,6 +35838,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .and_then(|cfg| cfg.language)
         .unwrap_or(jeikcode_config::locale::Locale::En);
     jeikcode_config::i18n::set_locale(ui_locale);
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_config_load");
 
     // Best-effort metadata; failure leaves `/cost` token-only and never
     // prevents daemon/provider startup.
@@ -32709,6 +35852,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let initial_mcp_project = project_state.working_dir.clone();
     let mcp_pool = jeikcode_capabilities::mcp::ProjectMcpPool::global();
     let mcp_registry = mcp_pool.registry(&initial_mcp_project).await;
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_mcp_registry");
 
     // Step 7: Build AppState (R1.4)
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -32719,6 +35863,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
 
     let inherited_no_token = jeikcode_updater::take_restart_no_token() == Some(true);
     let initial_enforce_token = webui_tokens.is_some() && !inherited_no_token;
+    if let Ok(cfg) = api_config::load_config() {
+        auth_token::set_webui_token_ttl_secs(cfg.security.network.webui_token_ttl_secs);
+    }
     let daemon_boot_id = kernel_runtime::init_daemon_boot_id(&uuid::Uuid::new_v4().to_string());
     let session_bash_runtimes = kernel_runtime::shared_session_bash_runtimes().clone();
     let state = AppState {
@@ -32764,6 +35911,173 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // restart, so orphaned steering/steer queue cards must be reconciled here,
     // never as a side effect of GET /chat/queue.
     reconcile_all_stale_steer_queues().await;
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_reconcile_steer");
+
+    {
+        let active_chats = state.active_chats.clone();
+        let has_collect_hook = perf_os::has_allocator_collect_hook();
+        tokio::spawn(async move {
+            // Sweep idle `display_transcript_cache` entries on every platform, and
+            // when a custom allocator collect hook is registered (e.g. opt-in
+            // `JEIKCODE_ALLOCATOR=mimalloc`), reclaim idle freed segments too.
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate startup tick so cold boot stays completely untouched.
+            interval.tick().await;
+            let mut idle_heap_compacted_for_sqlite = false;
+            loop {
+                interval.tick().await;
+                let idle_no_active = active_chats
+                    .shards
+                    .active_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0;
+                if !idle_no_active {
+                    idle_heap_compacted_for_sqlite = false;
+                }
+                let mcp_idle_ttl_secs = jeikcode_config::config::McpClientConfig::load_effective()
+                    .session
+                    .idle_ttl_secs;
+                let mcp_reaped = if mcp_idle_ttl_secs > 0 {
+                    let ttl = std::time::Duration::from_secs(mcp_idle_ttl_secs);
+                    let parked_proj = jeikcode_capabilities::mcp::ProjectMcpPool::global()
+                        .reap_idle(ttl)
+                        .await;
+                    let reaped_global = jeikcode_capabilities::mcp::GlobalMcpPool::global()
+                        .reap_idle(ttl)
+                        .await;
+                    parked_proj.saturating_add(reaped_global)
+                } else {
+                    0
+                };
+                let evicted_dtc = sweep_idle_display_transcript_cache();
+                let evicted_dc = if idle_no_active {
+                    sweep_idle_display_cache()
+                } else {
+                    0
+                };
+                if evicted_dc > 0 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                        "display_cache_evict",
+                    );
+                    perf_os::compact_process_heap();
+                }
+                let models_evicted = jeikcode_capabilities::provider::sweep_idle_models_dev_cache(
+                    jeikcode_capabilities::provider::MODELS_DEV_PARSED_IDLE_TTL,
+                );
+                if models_evicted {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                        "models_dev_evict",
+                    );
+                    perf_os::compact_process_heap();
+                }
+                // 已停用 3 分钟一档（仅卸派生索引会造成日常频繁多等 ~2.2s 重建）；
+                // 保留 5 分钟二档统一卸载图谱、units、派生索引与探索结果缓存。
+                let (_, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
+                    std::time::Duration::from_secs(5 * 60),
+                    std::time::Duration::from_secs(5 * 60),
+                );
+                if ci_tier2 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier2_evict");
+                    perf_os::compact_process_heap();
+                }
+                let bash_evicted = kernel_runtime::sweep_idle_session_bash_runtimes(
+                    std::time::Duration::from_secs(10 * 60),
+                );
+                if bash_evicted > 0 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                        "bash_runtime_evict",
+                    );
+                }
+                let mut sqlite_trimmed = false;
+                let mut evicted_sc = 0usize;
+                let mut evicted_sqlite_shards = 0usize;
+                if idle_no_active {
+                    evicted_sc = jeikcode_capabilities::session::sweep_idle_session_caches(
+                        std::time::Duration::from_secs(10 * 60),
+                    );
+                    evicted_sqlite_shards =
+                        jeikcode_capabilities::session::evict_idle_session_shards(
+                            std::time::Duration::from_secs(10 * 60),
+                        );
+                    jeikcode_capabilities::codeintel::shrink_idle_codeintel_db();
+                    sqlite_trimmed = true;
+                }
+                let should_compact_sqlite = evicted_sqlite_shards > 0
+                    || (sqlite_trimmed && !idle_heap_compacted_for_sqlite);
+                if evicted_dc == 0
+                    && !models_evicted
+                    && !ci_tier2
+                    && (evicted_dtc > 0
+                        || bash_evicted > 0
+                        || evicted_sc > 0
+                        || mcp_reaped > 0
+                        || should_compact_sqlite)
+                {
+                    perf_os::compact_process_heap();
+                }
+                if sqlite_trimmed {
+                    idle_heap_compacted_for_sqlite = true;
+                }
+                if has_collect_hook
+                    && (ci_tier2
+                        || models_evicted
+                        || evicted_dc > 0
+                        || mcp_reaped > 0
+                        || idle_no_active)
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = evicted_dtc;
+                        jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                            "mi_collect_before",
+                        );
+                        perf_os::collect_allocator(true);
+                        jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                            "mi_collect_after",
+                        );
+                    })
+                    .await;
+                }
+            }
+        });
+    }
+
+    if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        jeikcode_capabilities::session::perf_trace::record_phase_mem("server_start");
+        let log_path = NativeSessionManager::sessions_root()
+            .parent()
+            .map(|h| h.join("data").join("perf-trace.jsonl"));
+        let perf_refs = PerfRuntimeRefs {
+            active_chats: state.active_chats.clone(),
+            session_bash_runtimes: state.session_bash_runtimes.clone(),
+            mcp_pool: state.mcp_pool.clone(),
+        };
+        tokio::spawn(async move {
+            let interval_secs = perf_os::perf_trace_interval_secs();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let line = build_perf_trace_snapshot(Some(&perf_refs)).to_string();
+                tracing::info!(target: "jeikcode_perf", "{line}");
+                if let Some(ref path) = log_path {
+                    if path.parent().is_some_and(|p| p.is_dir()) {
+                        rotate_perf_log_if_large(path, PERF_BACKEND_LOG_MAX_BYTES);
+                        if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .await
+                        {
+                            use tokio::io::AsyncWriteExt;
+                            let payload = format!("{line}\n");
+                            let _ = f.write_all(payload.as_bytes()).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查 + 外部 Git Webhook 回调（由 HMAC 专有验签保护）。
     let public = Router::new()
@@ -32796,6 +36110,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let protected = Router::new()
         // Shutdown endpoint (R7.1)
         .route("/shutdown", post(shutdown_handler))
+        // Opt-in perf trace snapshot & frontend/crash sinks (return 404 unless JEIKCODE_PERF_TRACE=1)
+        .route("/debug/perf", get(debug_perf_handler))
+        .route("/debug/perf/client", post(debug_perf_client_handler))
+        .route("/debug/perf/crash", post(debug_perf_crash_handler))
         // Session APIs
         .route("/sessions", get(get_all_sessions).post(create_session))
         .route("/sessions/by-working-dir", get(get_sessions_by_working_dir))
@@ -33001,6 +36319,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/fs/list", get(fs_list))
         .route("/fs/mkdir", post(fs_mkdir))
         .route("/fs/pick_dir", post(fs_pick_dir))
+        .route("/fs/check_path", post(fs_upload::fs_check_path))
+        .route("/fs/stage_local", post(fs_upload::fs_stage_local))
         .route(
             "/fs/upload",
             post(fs_upload::fs_upload).layer(DefaultBodyLimit::disable()),
@@ -33054,7 +36374,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/config/auto-git-sync", post(api_config::set_auto_git_sync))
         .route(
             "/api/remote-access",
-            get(api_config::get_remote_access).post(api_config::post_remote_access),
+            get(api_config::get_remote_access).post(api_config::post_remote_access_route),
         )
         .route(
             "/api/remote-access/tls/cancel",
@@ -33092,6 +36412,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             get(api_config::get_context_settings).post(api_config::post_context_settings),
         )
         // Provider API (P0)
+        .route("/provider-catalog", get(api_provider::get_provider_catalog))
+        .route("/provider-setup", post(api_provider::setup_provider))
         .route(
             "/providers",
             get(api_provider::get_providers).post(api_provider::create_provider),
@@ -33108,6 +36430,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/providers/:name",
             patch(api_provider::patch_provider).delete(api_provider::delete_provider),
         )
+        .route("/providers/:name/clone", post(api_provider::clone_provider))
         .route(
             "/providers/:name/default",
             post(api_provider::set_default_provider),
@@ -33117,6 +36440,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             patch(api_provider::patch_thinking),
         )
         .route(
+            "/provider-endpoints",
+            get(api_provider::get_provider_endpoints).post(api_provider::create_provider_endpoint),
+        )
+        .route(
+            "/provider-endpoints/:id",
+            axum::routing::put(api_provider::update_provider_endpoint)
+                .delete(api_provider::delete_provider_endpoint),
+        )
+        .route(
             "/provider-accounts",
             post(api_provider::create_or_update_provider_account),
         )
@@ -33124,6 +36456,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/provider-accounts/:id",
             put(api_provider::create_or_update_provider_account)
                 .delete(api_provider::delete_provider_account),
+        )
+        .route(
+            "/provider-accounts/:id/clone",
+            post(api_provider::clone_provider_account),
         )
         // Scheduled Tasks API（定时任务调度 CRUD + 隔离式 AI 设定对话区）
         .route(
@@ -33146,31 +36482,40 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/schedules/:id/run",
             post(api_schedule::run_schedule_now_api),
         );
-    let protected =
-        api_settings::register_settings_routes(api_notifications::register_notification_routes(
-            api_update::register_update_routes(protected),
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_webui_token,
-        ))
-        // App 远程访问 user_id 校验（仅 /app 模式启用）。
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_app_user_id,
-        ));
+    let protected = api_storage_migration::register_storage_migration_routes(
+        api_blobs::register_blob_routes(api_settings::register_settings_routes(
+            api_notifications::register_notification_routes(api_update::register_update_routes(
+                protected,
+            )),
+        )),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth_token::require_webui_token,
+    ))
+    // App 远程访问 user_id 校验（仅 /app 模式启用）。
+    .route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth_token::require_app_user_id,
+    ));
 
     let active_chats = state.active_chats.clone();
     let router_slot = state.http_router.clone();
-    let app = public
-        .merge(protected)
-        .with_state(state.clone())
+    let app = public.merge(protected).with_state(state.clone());
+    let app = if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        app.layer(axum::middleware::from_fn(perf_http_middleware))
+    } else {
+        app
+    };
+    let app = app
         .layer(axum::middleware::from_fn(activity_tracker_middleware))
         .layer(axum::middleware::from_fn(add_noindex_header))
         .layer(axum::Extension(last_activity.clone()))
+        .layer(axum::Extension(state.webui_tokens.clone()))
         .layer(cors_layer())
         .layer(compression_layer());
     let _ = router_slot.set(app.clone());
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_router_build");
 
     // Warm the lightweight update badge cache before the first browser poll.
     tokio::spawn(async move {
@@ -33182,7 +36527,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // does not pay the O(N) directory scan on the request path.
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(|| {
+            jeikcode_capabilities::session::perf_trace::record_phase_mem("before_scan_all");
             let _ = NativeSessionManager::scan_all();
+            jeikcode_capabilities::session::perf_trace::record_phase_mem("after_scan_all");
         })
         .await;
     });
@@ -33219,7 +36566,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let addr = format!("{host}:{port}");
     // 非 loopback 的安全警告即便在 quiet 模式也应输出（仅独立二进制可能触发，
     // 进程内 webui 恒为 127.0.0.1）。
-    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+    if !auth_token::is_loopback_bind_host(&host) {
         eprintln!(
             "Warning: binding to non-loopback address '{}'. \
             The daemon exposes sensitive endpoints (chat, file-edit, tool-execution). \
@@ -33303,56 +36650,111 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // When the requested host is IPv4 unspecified (`0.0.0.0`), also try to bind
     // `[::]:port` so dual-stack hosts accept both v4 and v6 clients (IPv4-only
     // `0.0.0.0` does not cover IPv6). Failure to bind v6 is non-fatal.
+    let allowed_cidrs = cidr_host::compile_allowlist(&host).map(Arc::new);
     let (listener, dual_stack_v6) = match prebound_listener {
         Some(l) => (l, prebound_dual_stack_v6),
         None => {
-            let primary = match bind_restart_listener(&addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("Fatal: failed to bind to {}: {}", addr, e);
+            if let Ok(cidr_host::HostBindSpec::Cidrs(cidrs)) = cidr_host::HostBindSpec::parse(&host)
+            {
+                let targets = cidr_host::HostBindSpec::Cidrs(cidrs).bind_targets();
+                if let Some(v4_ip) = targets.v4 {
+                    let v4_addr = std::net::SocketAddr::from((v4_ip, port));
+                    let primary = match bind_restart_listener(&v4_addr.to_string()).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("Fatal: failed to bind to {v4_addr} for {host}: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let secondary = if let Some(v6_ip) = targets.v6 {
+                        let v6_addr = std::net::SocketAddr::from((v6_ip, port));
+                        match api_config::bind_listener(v6_addr, true) {
+                            Ok(l) => {
+                                if !quiet {
+                                    println!("Also listening on http://[{v6_ip}]:{port} (IPv6 CIDR dual-stack)");
+                                }
+                                Some(l)
+                            }
+                            Err(e) => {
+                                if !quiet {
+                                    eprintln!(
+                                        "Note: IPv6 bind on [{v6_ip}]:{port} failed ({e}); serving IPv4 only"
+                                    );
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    (primary, secondary)
+                } else if let Some(v6_ip) = targets.v6 {
+                    let v6_addr = std::net::SocketAddr::from((v6_ip, port));
+                    let primary = match api_config::bind_listener(v6_addr, true) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("Fatal: failed to bind to {v6_addr} for {host}: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    (primary, None)
+                } else {
+                    eprintln!("Fatal: invalid CIDR host '{host}'");
                     std::process::exit(1);
                 }
-            };
-            let secondary = if host == "0.0.0.0" {
-                let v6_addr = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
-                match api_config::bind_listener(v6_addr, true) {
-                    Ok(l) => {
-                        if !quiet {
-                            println!("Also listening on http://[::]:{port} (IPv6 dual-stack)");
-                        }
-                        Some(l)
-                    }
+            } else {
+                let primary = match bind_restart_listener(&addr).await {
+                    Ok(l) => l,
                     Err(e) => {
-                        if !quiet {
-                            eprintln!(
+                        eprintln!("Fatal: failed to bind to {}: {}", addr, e);
+                        std::process::exit(1);
+                    }
+                };
+                let secondary = if host == "0.0.0.0" {
+                    let v6_addr =
+                        std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+                    match api_config::bind_listener(v6_addr, true) {
+                        Ok(l) => {
+                            if !quiet {
+                                println!("Also listening on http://[::]:{port} (IPv6 dual-stack)");
+                            }
+                            Some(l)
+                        }
+                        Err(e) => {
+                            if !quiet {
+                                eprintln!(
                                 "Note: IPv6 bind on [::]:{port} failed ({e}); serving IPv4 only"
                             );
+                            }
+                            None
                         }
-                        None
                     }
-                }
-            } else if host == "::" || host == "[::]" {
-                let v4_addr = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
-                match api_config::bind_listener(v4_addr, false) {
-                    Ok(l) => {
-                        if !quiet {
-                            println!("Also listening on http://0.0.0.0:{port} (IPv4 dual-stack)");
+                } else if host == "::" || host == "[::]" {
+                    let v4_addr =
+                        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+                    match api_config::bind_listener(v4_addr, false) {
+                        Ok(l) => {
+                            if !quiet {
+                                println!(
+                                    "Also listening on http://0.0.0.0:{port} (IPv4 dual-stack)"
+                                );
+                            }
+                            Some(l)
                         }
-                        Some(l)
-                    }
-                    Err(e) => {
-                        if !quiet {
-                            eprintln!(
+                        Err(e) => {
+                            if !quiet {
+                                eprintln!(
                                 "Note: IPv4 bind on 0.0.0.0:{port} failed ({e}); serving IPv6 only"
                             );
+                            }
+                            None
                         }
-                        None
                     }
-                }
-            } else {
-                None
-            };
-            (primary, secondary)
+                } else {
+                    None
+                };
+                (primary, secondary)
+            }
         }
     };
 
@@ -33390,12 +36792,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         let app_v6 = app.clone();
         let tls_v6 = state.live_tls.clone();
         let shutdown_rx_v6 = shutdown_rx.clone();
+        let cidrs_v6 = allowed_cidrs.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = tls_server::serve_listener_with_tls(
+            if let Err(e) = tls_server::serve_listener_with_tls_and_cidrs(
                 v6_listener,
                 app_v6,
                 tls_v6,
                 Some(shutdown_rx_v6),
+                cidrs_v6,
             )
             .await
             {
@@ -33405,9 +36809,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     } else {
         None
     };
-    tls_server::serve_listener_with_tls(listener, app, state.live_tls.clone(), Some(shutdown_rx))
-        .await
-        .unwrap_or_else(|e| tracing::error!(?e, "tls/http serve error"));
+    tls_server::serve_listener_with_tls_and_cidrs(
+        listener,
+        app,
+        state.live_tls.clone(),
+        Some(shutdown_rx),
+        allowed_cidrs,
+    )
+    .await
+    .unwrap_or_else(|e| tracing::error!(?e, "tls/http serve error"));
 
     if let Some(handle) = v6_task {
         handle.abort();
@@ -33663,6 +37073,36 @@ mod tests {
     }
 
     #[test]
+    fn runtime_permission_projection_unwraps_mcp_for_display() {
+        let request = jeikcode_coding::RuntimeRequest {
+            id: 91,
+            kind: jeikcode_capabilities::tools::APPROVAL_KIND.into(),
+            payload: serde_json::json!({
+                "approval_id": "ap-91",
+                "tool": "mcp_call",
+                "args": r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#,
+                "call_id": "mcp-91"
+            }),
+            snapshot: None,
+        };
+        let events = project_runtime_request(request, "s1", false);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ChatEvent::PermissionRequest {
+                tool_name,
+                arguments,
+                call_id,
+                ..
+            } => {
+                assert_eq!(tool_name, "mcp__rea__analyze_function");
+                assert_eq!(arguments, r#"{"procedure":"main"}"#);
+                assert_eq!(call_id, "mcp-91");
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+
+    #[test]
     fn chat_turn_policy_api_is_low_confirm() {
         let p = ChatTurnPolicy::resolve(
             false,
@@ -33784,7 +37224,7 @@ mod tests {
             resolve_chat_provider(&config, Some("JeikCode-deepseek-v4-flash".into())).unwrap();
         assert_eq!(selection, "JeikCode-deepseek-v4-flash");
         assert_eq!(provider.model, "deepseek-v4-flash");
-        assert_eq!(provider.provider_type, "openai");
+        assert_eq!(provider.provider_type, "chat-completions");
     }
 
     #[test]
@@ -34277,6 +37717,122 @@ mod tests {
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     }
 
+    #[test]
+    fn webui_open_host_handles_cidr_rules_without_malformed_urls() {
+        assert_eq!(resolve_webui_open_host("127.0.0.1/32", None), "127.0.0.1");
+        assert_eq!(resolve_webui_open_host("::1/128", None), "127.0.0.1");
+        assert_eq!(
+            resolve_webui_open_host("127.0.0.0/8,::1/128", Some("192.168.5.10")),
+            "127.0.0.1"
+        );
+        let cidr_open = resolve_webui_open_host("0.0.0.0/0,::/0", Some("192.168.5.10"));
+        assert!(
+            !cidr_open.contains('/'),
+            "unexpected CIDR in URL: {cidr_open}"
+        );
+        assert!(
+            !cidr_open.contains(','),
+            "unexpected comma in URL: {cidr_open}"
+        );
+        assert_eq!(
+            resolve_webui_open_host("0.0.0.0", Some("192.168.5.10")),
+            "192.168.5.10"
+        );
+        assert_eq!(resolve_webui_open_host("0.0.0.0", None), "127.0.0.1");
+        assert_eq!(resolve_webui_open_host("10.0.0.5", None), "10.0.0.5");
+    }
+
+    #[tokio::test]
+    async fn protected_ai_and_internal_routes_require_token_while_health_is_public() {
+        use axum::body::Body;
+        use axum::http::{header::AUTHORIZATION, Method, Request};
+        use tower::ServiceExt as _;
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        state.webui_tokens.replace("secret-token");
+        state
+            .enforce_token
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let public = Router::new().route("/health", get(health));
+        let ok_stub = || async { StatusCode::OK };
+        let protected = Router::new()
+            .route("/chat", post(ok_stub))
+            .route("/v1/chat/completions", post(ok_stub))
+            .route("/v1/responses", post(ok_stub))
+            .route("/v1/messages", post(ok_stub))
+            .route("/v1/models", get(ok_stub))
+            .route("/sessions", get(ok_stub))
+            .route("/api/remote-access", get(ok_stub).post(ok_stub))
+            .route("/api/config/security/network", get(ok_stub).post(ok_stub))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ));
+        let app = public.merge(protected).with_state(state);
+
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        for (method, uri) in [
+            (Method::POST, "/chat"),
+            (Method::POST, "/v1/chat/completions"),
+            (Method::POST, "/v1/responses"),
+            (Method::POST, "/v1/messages"),
+            (Method::GET, "/v1/models"),
+            (Method::GET, "/sessions"),
+            (Method::GET, "/api/remote-access"),
+            (Method::POST, "/api/remote-access"),
+            (Method::GET, "/api/config/security/network"),
+            (Method::POST, "/api/config/security/network"),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} must reject unauthenticated calls with 401"
+            );
+
+            let authed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header(AUTHORIZATION, "Bearer secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                authed.status(),
+                StatusCode::OK,
+                "{method} {uri} must accept valid Bearer token"
+            );
+        }
+    }
+
     fn encode_query_val(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.as_bytes() {
@@ -34513,6 +38069,50 @@ mod tests {
             .unwrap()
             .config;
         assert_eq!(saved.default_model.as_deref(), Some("other"));
+
+        // Explicit effort/budget and request params promote into the selected model's global config.
+        promote_first_turn_defaults(
+            "other",
+            Some((Some("max".into()), Some(16_000))),
+            Some(&SessionRequestParamSeed {
+                context_window: Some(256_000),
+                reasoning_history: Some("include".into()),
+            }),
+        );
+        let saved = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        let other = saved.provider_config_for_selection("other").unwrap();
+        assert_eq!(other.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(other.thinking_enabled, Some(true));
+        assert_eq!(other.thinking_budget, Some(16_000));
+        assert_eq!(other.context_window, 256_000);
+        assert_eq!(other.reasoning_history.as_deref(), Some("include"));
+        // "off" disables thinking cleanly.
+        promote_first_turn_defaults("other", Some((Some("off".into()), None)), None);
+        let saved = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        let other = saved.provider_config_for_selection("other").unwrap();
+        assert_eq!(other.reasoning_effort.as_deref(), Some("off"));
+        assert_eq!(other.thinking_enabled, Some(false));
+        assert_eq!(other.thinking_budget, Some(0));
+
+        // 重复写入相同的默认配置时不应再次落盘或刷新 mtime。
+        let config_path = Config::default_path();
+        let before_mtime = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+        let before_bytes = std::fs::read(&config_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        promote_first_turn_defaults("other", Some((Some("off".into()), None)), None);
+        let after_mtime = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+        let after_bytes = std::fs::read(&config_path).unwrap();
+        assert_eq!(
+            before_mtime, after_mtime,
+            "no-op promote must not rewrite config.toml"
+        );
+        assert_eq!(before_bytes, after_bytes);
         let _ = home;
     }
 
@@ -34706,6 +38306,41 @@ mod tests {
             .is_ok(),
             "an explicitly replaced registry must cancel its pending work"
         );
+    }
+
+    #[test]
+    fn capability_revision_tracker_scopes_global_project_and_instance_updates() {
+        let mut tracker = CapabilityRevisionTracker::default();
+        let proj_a = std::path::Path::new("/tmp/proj-a");
+        let proj_b = std::path::Path::new("/tmp/proj-b");
+        assert_eq!(tracker.effective_rev(proj_a), 0);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), None);
+
+        // 项目级变更仅使对应工作区的运行时过期。
+        let rev_a = tracker.bump(Some(proj_a));
+        assert_eq!(rev_a, 1);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), Some(1));
+        assert_eq!(tracker.stale_target_rev("s2", "inst-2", proj_b), None);
+
+        tracker.record_runtime("s1", "inst-1", 1);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), None);
+        // 同一会话更换运行时实例后，旧实例版本不能掩盖新实例。
+        assert_eq!(tracker.stale_target_rev("s1", "inst-new", proj_a), Some(1));
+
+        // 全局变更使所有项目都过期，且乱序回写较旧版本不会回退。
+        let rev_g = tracker.bump(None);
+        assert_eq!(rev_g, 2);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), Some(2));
+        assert_eq!(tracker.stale_target_rev("s2", "inst-2", proj_b), Some(2));
+        tracker.record_runtime("s1", "inst-1", 2);
+        tracker.record_runtime("s1", "inst-1", 1);
+        assert_eq!(tracker.stale_target_rev("s1", "inst-1", proj_a), None);
+
+        let live: std::collections::HashSet<String> = ["s1".to_string()].into_iter().collect();
+        tracker.record_runtime("s2", "inst-2", 2);
+        tracker.prune_dead(&live);
+        assert!(tracker.runtime_revs.contains_key("s1"));
+        assert!(!tracker.runtime_revs.contains_key("s2"));
     }
 
     #[tokio::test]
@@ -35167,6 +38802,43 @@ mod tests {
     }
 
     #[test]
+    fn mirror_chat_event_error_does_not_create_empty_registry_entry() {
+        let session_id = format!("mirror-err-{}", uuid::Uuid::new_v4());
+        let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        mirror_chat_event_to_registry(
+            &session_id,
+            &ChatEvent::Error {
+                message: "session already in use".into(),
+                message_id: None,
+                event_id: None,
+            },
+        );
+        assert!(
+            registry.lookup(&session_id).is_none(),
+            "ChatEvent::Error must not create a handle-less registry entry"
+        );
+    }
+
+    #[test]
+    fn acquire_mutation_lease_checks_os_lock_when_registry_entry_has_no_handle() {
+        let home = ScopedChatHome::new();
+        let session_id = format!("shell-entry-lease-{}", uuid::Uuid::new_v4());
+        let manager = NativeSessionManager::for_project(home._dir.path());
+        let lease = manager.acquire_lease(&session_id).unwrap();
+        let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        registry
+            .open_or_attach(session_id.clone(), home._dir.path().to_path_buf())
+            .unwrap();
+
+        let result = acquire_mutation_lease_if_unowned(&manager, &session_id);
+        registry.force_remove(&session_id);
+        drop(lease);
+
+        let resp = result.expect_err("handle-less registry entry must not bypass OS lease check");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
     fn live_permission_json_requires_exact_session_and_request_identity() {
         let missing_session =
             serde_json::from_value::<live_api::LivePermissionReq>(serde_json::json!({
@@ -35248,6 +38920,7 @@ mod tests {
             session_request_params: Default::default(),
             reasoning_effort: None,
             thinking_budget: None,
+            ephemeral_override: None,
         };
 
         let first = chat_stream(
@@ -35305,6 +38978,7 @@ mod tests {
                 session_request_params: Default::default(),
                 reasoning_effort: None,
                 thinking_budget: None,
+                ephemeral_override: None,
             }),
         )
         .await
@@ -36196,6 +39870,7 @@ mod tests {
                 session_request_params: Default::default(),
                 reasoning_effort: None,
                 thinking_budget: None,
+                ephemeral_override: None,
             },
             event_tx,
             admission.cancellation,
@@ -36328,6 +40003,9 @@ mod tests {
             compat: Default::default(),
             pricing: None,
             supports_vision: Some(jeikcode_config::util::model_name_suggests_vision(model)),
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }
@@ -37666,6 +41344,7 @@ mod tests {
                 session_request_params: Default::default(),
                 reasoning_effort: None,
                 thinking_budget: None,
+                ephemeral_override: None,
             },
             event_tx,
             admission.cancellation,
@@ -38149,7 +41828,7 @@ mod tests {
             .collect::<Vec<_>>();
         let snapshot_ids = std::collections::HashSet::from(["m-current"]);
 
-        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, false);
+        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, false, true);
 
         // Drained by compaction, absent from the snapshot -> read-only.
         assert_eq!(
@@ -38163,7 +41842,7 @@ mod tests {
 
         // Once the caller proves the session is idle and the log is not ahead,
         // a missing id on the last turn is genuinely drained: mark it too.
-        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, true);
+        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, true, true);
         assert_eq!(
             messages[2].internal_origin.as_deref(),
             Some("transcript_archive")
@@ -39089,7 +42768,7 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         );
         assert!(loaded.snapshot.messages[0]
             .text
-            .contains(&format!("- Project working directory: `{dst_display}`.")));
+            .contains(&format!("- Project working directory: `{dst_display}` (")));
         assert!(!loaded
             .snapshot
             .messages
@@ -40023,6 +43702,7 @@ mod channel_mode_tests {
             ChatEvent::ToolCallResult {
                 id: "c1".into(),
                 name: "bash".into(),
+                arguments: None,
                 success: true,
                 output: "ok".into(),
                 duration_ms: 1,
@@ -40097,6 +43777,7 @@ mod channel_mode_tests {
             ChatEvent::ToolCallResult {
                 id: "call-7".into(),
                 name: "request_user_input".into(),
+                arguments: None,
                 success: true,
                 output: "User skipped this question; no answer was given. This means the user chose not to answer for now; it does not authorize you to decide or act on their behalf.".into(),
                 duration_ms: 1,
@@ -41009,21 +44690,31 @@ mod v4_coverage_tests {
 
     #[test]
     fn display_log_cache_is_bounded_and_hits() {
+        let rev = jeikcode_capabilities::session::DisplayRevision {
+            log: jeikcode_capabilities::session::RevisionToken {
+                size_bytes: 1,
+                ..Default::default()
+            },
+            meta: jeikcode_capabilities::session::RevisionToken {
+                size_bytes: 1,
+                ..Default::default()
+            },
+        };
         let mut cache = DisplayLogCache::default();
         for index in 0..(MAX_CACHED_DISPLAY_ENTRIES + 4) {
             cache.insert(DisplayLogCacheEntry {
                 key: format!("k-{index}"),
-                log_mtime: None,
-                log_len: 1,
-                meta_mtime: None,
-                meta_len: 1,
+                rev,
+                mem_bytes: 0,
+                last_access_seq: 0,
+                last_access: std::time::Instant::now(),
                 meta: Default::default(),
                 records: std::sync::Arc::new(Vec::new()),
             });
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_DISPLAY_ENTRIES);
         assert!(!cache.entries.contains_key("k-0"));
-        let hit = cache.get("k-9", None, 1, None, 1);
+        let hit = cache.get("k-9", rev);
         assert!(hit.is_some(), "recently inserted entries must hit");
     }
 
@@ -41299,13 +44990,29 @@ mod client_identity_tests {
     #[tokio::test]
     async fn token_path_fallback_redirects_to_query_token() {
         let uri: axum::http::Uri = "/token=abc-123-xyz".parse().unwrap();
-        let resp = serve_webui_fallback(uri).await;
+        let resp = serve_webui_fallback(axum::http::Method::GET, uri).await;
         assert!(resp.status().is_redirection());
         assert_eq!(
             resp.headers()
                 .get(axum::http::header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
             Some("/?token=abc-123-xyz")
+        );
+    }
+
+    #[tokio::test]
+    async fn post_fallback_returns_json_404_not_html() {
+        let uri: axum::http::Uri = "/chat/completions".parse().unwrap();
+        let resp = serve_webui_fallback(axum::http::Method::POST, uri).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("application/json"),
+            "unexpected content-type: {ct}"
         );
     }
 
@@ -42154,7 +45861,7 @@ mod session_b95e_regression_tests {
         let mut snapshot_ids = std::collections::HashSet::new();
         snapshot_ids.insert("u1");
 
-        mark_display_only_archive_rows(&records, &mut infos, &snapshot_ids, 2, true);
+        mark_display_only_archive_rows(&records, &mut infos, &snapshot_ids, 2, true, true);
 
         assert_eq!(infos[0].internal_origin, None);
         assert_eq!(infos[0].editable, Some(true));
@@ -42168,6 +45875,88 @@ mod session_b95e_regression_tests {
             Some("transcript_archive")
         );
         assert_eq!(infos[2].editable, Some(false));
+    }
+
+    #[test]
+    fn non_compacted_missing_display_rows_are_marked_display_only() {
+        use jeikcode_capabilities::session::{DisplayMeta, DisplayRecord, DISPLAY_VERSION};
+        use jeikcode_kernel::message::{Message, SessionSnapshot};
+
+        let records = vec![
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 1,
+                role: "user".into(),
+                id: Some("u1".into()),
+                content: "kept".into(),
+                ..DisplayRecord::default()
+            },
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 2,
+                role: "user".into(),
+                id: Some("u-orphan".into()),
+                content: "orphaned".into(),
+                ..DisplayRecord::default()
+            },
+        ];
+        let mut infos: Vec<MessageInfo> =
+            records.iter().map(display_record_to_message_info).collect();
+        let snapshot_ids = std::collections::HashSet::from(["u1"]);
+        let snapshot = SessionSnapshot::new(vec![Message::user("kept")]);
+        let meta = DisplayMeta::default();
+
+        assert!(!session_has_compaction_evidence(&snapshot, &meta, &records));
+        mark_display_only_archive_rows(
+            &records,
+            &mut infos,
+            &snapshot_ids,
+            2,
+            true,
+            session_has_compaction_evidence(&snapshot, &meta, &records),
+        );
+        assert_eq!(infos[0].internal_origin, None);
+        assert_eq!(infos[0].editable, Some(true));
+        assert_eq!(infos[1].internal_origin.as_deref(), Some("display_only"));
+        assert_eq!(infos[1].editable, Some(false));
+
+        let mut compact_meta = DisplayMeta::default();
+        compact_meta.backfilled = true;
+        assert!(session_has_compaction_evidence(
+            &snapshot,
+            &compact_meta,
+            &records
+        ));
+
+        let mut compact_snap = snapshot.clone();
+        compact_snap.compaction_baseline_tokens = Some(1234);
+        assert!(session_has_compaction_evidence(
+            &compact_snap,
+            &meta,
+            &records
+        ));
+
+        let mut compact_records = records.clone();
+        compact_records.push(DisplayRecord {
+            v: DISPLAY_VERSION,
+            session_id: "s1".into(),
+            turn_id: 2,
+            role: "assistant".into(),
+            id: Some("compact:epoch:1".into()),
+            notice_kind: Some(jeikcode_kernel::event::NoticeKind::Compaction),
+            ..DisplayRecord::default()
+        });
+        assert!(session_has_compaction_evidence(
+            &snapshot,
+            &meta,
+            &compact_records
+        ));
+
+        assert_eq!(clamped_mutation_turn_counter_from(1, 4, 3, 7), 7);
+        assert_eq!(clamped_mutation_turn_counter_from(5, 4, 3, 2), 5);
+        assert_eq!(clamped_mutation_turn_counter_from(1, 4, 2, 0), 4);
     }
 
     #[test]
@@ -42674,6 +46463,7 @@ mod adaptive_sentry_phase3_tests {
                         command: None,
                     }),
                 },
+                call: None,
             },
             "sess-p3",
         );
@@ -42739,6 +46529,7 @@ mod adaptive_sentry_phase3_tests {
                     round: Some(1),
                     task_id: Some("job_det".into()),
                     background_kind: Some(TaskKind::DetachedService),
+                    error_message: None,
                 },
             )
             .unwrap();

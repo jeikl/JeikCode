@@ -19,6 +19,7 @@ export function ModeSelector({
   globalEnabled = false,
   onToggleGlobal,
   onOpenModeSettings,
+  onOpenChange,
   onChange,
 }: {
   value: ApprovalMode;
@@ -29,18 +30,30 @@ export function ModeSelector({
   onToggleGlobal?: (enabled: boolean) => void;
   /** 打开系统设置 -> Agent 模式配置。 */
   onOpenModeSettings?: () => void;
+  /** 下拉开关状态变化回调，供移动端输入框判断是否保持展开。 */
+  onOpenChange?: (open: boolean) => void;
   onChange: (m: ApprovalMode) => void;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    onOpenChange?.(open);
+    return () => {
+      if (open) onOpenChange?.(false);
+    };
+  }, [open, onOpenChange]);
+  useEffect(() => {
     if (!open) return;
-    const h = (e: MouseEvent) => {
+    const h = (e: Event) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
+    document.addEventListener('pointerdown', h);
     document.addEventListener('mousedown', h);
-    return () => document.removeEventListener('mousedown', h);
+    return () => {
+      document.removeEventListener('pointerdown', h);
+      document.removeEventListener('mousedown', h);
+    };
   }, [open]);
   const current = MODE_OPTIONS.find((o) => o.val === value) ?? MODE_OPTIONS[0];
   const isAuto = value === 'bypass';

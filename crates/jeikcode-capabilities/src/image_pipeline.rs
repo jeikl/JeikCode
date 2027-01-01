@@ -7,6 +7,7 @@
 //!    绝不对工具/MCP 返回张数做硬性拒绝，统一交由后续出站管线控制；
 //! 3. 对 `request_user_input` 返回的用户附图标注 `UserInput`，防止被误分类为工具图。
 
+use crate::tools::call_target::CallTargetTracker;
 use async_trait::async_trait;
 use base64::Engine as _;
 use image::codecs::gif::GifDecoder;
@@ -20,9 +21,8 @@ use jeikcode_kernel::message::{
 use jeikcode_kernel::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use jeikcode_kernel::request::RequestCtx;
 use jeikcode_kernel::tool::{Tool, ToolCall, ToolResult};
-use std::collections::HashMap;
+use serde_json::Value;
 use std::io::Cursor;
-use std::sync::Mutex;
 
 /// 原图直传预算（2 MiB）：满足格式兼容且尺寸在上限内时一字节不改地透传。
 pub const PASSTHROUGH_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -512,20 +512,6 @@ pub fn extract_data_uri_images_from_text(
     (out, images)
 }
 
-fn extract_source_path_from_args(args: &str) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(args).ok()?;
-    let obj = val.as_object()?;
-    for key in ["path", "file_path", "url", "uri", "image_path"] {
-        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 /// 工具输出多模态扫描与统一压缩中间件：
 /// - 扫描所有工具返回的 `result.images`（以及非源码读取类工具文本中的 `data:image/...;base64,...`）；
 /// - 保留 `request_user_input` 的 `UserInput` 来源语义，不将其误标为工具图；
@@ -534,37 +520,20 @@ fn extract_source_path_from_args(args: &str) -> Option<String> {
 /// - **不对工具/MCP 返回张数做拒绝限制**，全量交给内核出站滞回管控。
 pub struct ToolImagePipelineMiddleware {
     shared_config: SharedCompactionConfig,
-    pending_paths: Mutex<HashMap<String, Option<String>>>,
+    tracker: CallTargetTracker,
 }
 
 impl ToolImagePipelineMiddleware {
     pub fn new(shared_config: SharedCompactionConfig) -> Self {
         Self {
             shared_config,
-            pending_paths: Mutex::new(HashMap::new()),
+            tracker: CallTargetTracker::default(),
         }
     }
 
-    fn record_pending_path(&self, call_id: &str, path: Option<String>) {
-        if call_id.is_empty() {
-            return;
-        }
-        let mut guard = self.pending_paths.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 512 {
-            guard.clear();
-        }
-        guard.insert(call_id.to_string(), path);
-    }
-
-    fn take_pending_path(&self, call_id: &str) -> Option<String> {
-        if call_id.is_empty() {
-            return None;
-        }
-        self.pending_paths
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(call_id)
-            .flatten()
+    pub fn with_target_tracker(mut self, tracker: CallTargetTracker) -> Self {
+        self.tracker = tracker;
+        self
     }
 }
 
@@ -576,8 +545,8 @@ impl ToolMiddleware for ToolImagePipelineMiddleware {
         _tool: &std::sync::Arc<dyn Tool>,
         _rt: &RequestCtx,
     ) -> BeforeOutcome {
-        let inferred_path = extract_source_path_from_args(&call.arguments);
-        self.record_pending_path(&call.id, inferred_path);
+        // Idempotent fallback for standalone use; normal assembly captures before approval.
+        self.tracker.capture(call, _tool.as_ref());
         BeforeOutcome::Proceed
     }
 
@@ -588,8 +557,15 @@ impl ToolMiddleware for ToolImagePipelineMiddleware {
             .unwrap_or_else(|e| e.into_inner())
             .image_compression_mode;
 
-        let tool_name = tool.map(|t| t.name()).unwrap_or("tool");
-        let inferred_path = self.take_pending_path(&result.call_id);
+        let wrapper_name = tool.map(|t| t.name()).unwrap_or("tool");
+        let target = self.tracker.get(&result.call_id);
+        let inferred_path = target
+            .as_ref()
+            .and_then(|metadata| metadata.source_path.clone());
+        let tool_name = target
+            .as_ref()
+            .and_then(|metadata| metadata.name.as_deref())
+            .unwrap_or(wrapper_name);
 
         if tool_name != "request_user_input" && !is_code_inspection_tool(tool_name) {
             let (rewritten, extracted) = extract_data_uri_images_from_text(
@@ -654,6 +630,7 @@ mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
     use jeikcode_kernel::message::ContextCompactionRuntimeConfig;
+    use jeikcode_kernel::tool::ToolContext;
     use std::sync::{Arc, RwLock};
 
     fn make_png(w: u32, h: u32, with_alpha: bool) -> Vec<u8> {
@@ -759,6 +736,81 @@ mod tests {
                 background_meta: None,
             }
         }
+    }
+
+    struct McpImageProbe;
+    #[async_trait]
+    impl Tool for McpImageProbe {
+        fn name(&self) -> &str {
+            "mcp_call"
+        }
+        fn description(&self) -> &str {
+            "MCP image probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn call_target_name(&self, args: &str) -> Option<String> {
+            serde_json::from_str::<serde_json::Value>(args)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("tool")
+                        .and_then(|tool| tool.as_str())
+                        .map(str::to_string)
+                })
+        }
+        async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
+            ToolResult {
+                call_id: String::new(),
+                content: String::new(),
+                is_error: false,
+                images: vec![],
+                exit_status: None,
+                background_meta: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_images_keep_real_source_tool_and_params_path() {
+        let shared = Arc::new(RwLock::new(ContextCompactionRuntimeConfig::default()));
+        let tracker = crate::tools::CallTargetTracker::default();
+        let mw = ToolImagePipelineMiddleware::new(shared).with_target_tracker(tracker.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = RequestCtx::new(tx, None);
+        let png = make_png(8, 8, false);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let probe: Arc<dyn Tool> = Arc::new(McpImageProbe);
+        let mut call = ToolCall {
+            id: "mcp-image".into(),
+            name: "mcp_call".into(),
+            arguments: format!(
+                r#"{{"tool":"mcp__playwright__screenshot","params":{{"path":"/tmp/page.png"}}}}"#
+            ),
+        };
+        mw.before(&mut call, &probe, &rt).await;
+        tracker.capture(&call, probe.as_ref());
+        call.arguments = format!(
+            r#"{{"tool":"mcp__playwright__screenshot","params":{{"path":"/tmp/final.png"}}}}"#
+        );
+        tracker.capture(&call, probe.as_ref());
+        let mut result = ToolResult {
+            call_id: call.id,
+            content: format!("data:image/png;base64,{b64}"),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+            background_meta: None,
+        };
+        mw.after(&mut result, Some(probe.as_ref())).await;
+        assert_eq!(result.images.len(), 1);
+        let origin = result.images[0].origin.as_ref().unwrap();
+        assert_eq!(
+            origin.source_tool.as_deref(),
+            Some("mcp__playwright__screenshot")
+        );
+        assert_eq!(origin.source_path.as_deref(), Some("/tmp/final.png"));
     }
 
     #[tokio::test]

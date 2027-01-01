@@ -733,6 +733,16 @@ impl TaskCoordinator {
                         if event.is_terminal {
                             g.tasks.remove(&event.task_id);
                             g.pty_pulses.remove(&event.task_id);
+                            // 终结事件入箱时同步清除同任务尚未消费的非终结旧更新，避免退出卡后仍展示 running。
+                            g.events.retain(|ev| {
+                                !(ev.task_id == event.task_id
+                                    && matches!(
+                                        ev.event_kind,
+                                        SystemEventKind::TaskUpdate
+                                            | SystemEventKind::ProgressPulse
+                                            | SystemEventKind::HardTimeoutWarning
+                                    ))
+                            });
                         }
                         g.events.push(event);
                         pushed += 1;
@@ -1482,6 +1492,76 @@ mod tests {
         assert_eq!(drained.len(), 1, "same-task TaskUpdates merge in mailbox");
         assert!(drained[0].summary_text.contains("update one"));
         assert!(drained[0].summary_text.contains("update two"));
+    }
+
+    #[tokio::test]
+    async fn terminal_event_prunes_stale_task_update_and_pulse_for_same_task() {
+        let coord = TaskCoordinator::new();
+        coord.register_task(sample_entry_with_pty(
+            "job_pty",
+            TaskKind::DetachedService,
+            true,
+        ));
+        coord.register_task(sample_entry_with_pty(
+            "job_other",
+            TaskKind::DetachedService,
+            true,
+        ));
+        let mk_non_terminal = |id: &str, kind: SystemEventKind| InterruptEvent {
+            task_id: id.into(),
+            kind: TaskKind::DetachedService,
+            pty: true,
+            input_owner: Some("agent".into()),
+            event_kind: kind,
+            command: "ssh root@host".into(),
+            exit_code: None,
+            duration_secs: 5,
+            log_path: None,
+            summary_text: format!("- Task [{id}] | PTY | running"),
+            error_snippet: None,
+            progress_summary: None,
+            is_terminal: false,
+        };
+        coord.set_turn_active(true);
+        coord
+            .push_task_update(vec![mk_non_terminal(
+                "job_pty",
+                SystemEventKind::TaskUpdate,
+            )])
+            .await;
+        coord
+            .push_interrupts_for_active_turn(vec![mk_non_terminal(
+                "job_pty",
+                SystemEventKind::ProgressPulse,
+            )])
+            .await;
+        coord
+            .push_interrupts_for_active_turn(vec![mk_non_terminal(
+                "job_pty",
+                SystemEventKind::HardTimeoutWarning,
+            )])
+            .await;
+        coord
+            .push_task_update(vec![mk_non_terminal(
+                "job_other",
+                SystemEventKind::TaskUpdate,
+            )])
+            .await;
+        assert_eq!(coord.state_mutex.lock().unwrap().events.len(), 4);
+        coord
+            .push_interrupt_blocking_gate(sample_exit_event("job_pty", TaskKind::DetachedService))
+            .await;
+        let drained = coord.drain_pending_interrupts();
+        assert_eq!(drained.len(), 2);
+        assert!(drained
+            .iter()
+            .any(|ev| ev.task_id == "job_pty" && ev.is_terminal));
+        assert!(drained
+            .iter()
+            .any(|ev| ev.task_id == "job_other" && ev.event_kind == SystemEventKind::TaskUpdate));
+        assert!(!drained
+            .iter()
+            .any(|ev| ev.task_id == "job_pty" && !ev.is_terminal));
     }
 
     #[test]

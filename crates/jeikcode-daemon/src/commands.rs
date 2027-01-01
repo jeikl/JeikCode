@@ -130,13 +130,8 @@ fn load_native_command_session(
     let bucket = command_project_bucket(working_dir, project_hash)?;
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(bucket));
-    let has_existing = [
-        manager.meta_path(id)?,
-        manager.snapshot_path(id)?,
-        manager.legacy_path(id)?,
-    ]
-    .iter()
-    .any(|path| path.exists());
+    use jeikcode_capabilities::session::SessionRepo;
+    let has_existing = manager.has_existing_session(id);
     if !has_existing {
         return Ok(None);
     }
@@ -173,6 +168,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
         return Ok(CommandResult::Undo { undone: 0 });
     }
     let target = arg.trim().parse::<usize>().ok();
+    let prev_turn_counter = expected_snapshot.turn_counter;
     let undo = jeikcode_coding::runtime::undo_snapshot_to_prompt(&expected_snapshot, target)?;
     let message_count = undo.snapshot.messages.len();
     let persisted_message_count = u32::try_from(message_count)?;
@@ -210,9 +206,31 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             Ok(())
         },
     )?;
-    // 回溯 /undo 提交主快照后，立即校准并清理在飞与落盘预压缩侧文件，杜绝幽灵复活。
+    // 回溯 /undo 提交主快照后，立即对齐待办看板、在飞快照、输入账本、残稿、遥测与预压缩侧文件，杜绝幽灵复活。
     {
         let sid = session.lease.id().to_string();
+        crate::resync_todo_board_after_rewind(&sid, &undo.snapshot.messages);
+        let _ = session.manager.persist_todo_board(&sid);
+        session.manager.clear_inflight_snapshot(&sid);
+        let surviving_ids: std::collections::HashSet<String> = undo
+            .snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+            &sid,
+            &surviving_ids,
+        );
+        jeikcode_capabilities::session::partial::clear_global(&sid);
+        jeikcode_capabilities::session::partial::clear_archived_global(&sid);
+        if undo.snapshot.turn_counter < prev_turn_counter {
+            crate::mark_session_telemetry_rewound(
+                session.manager.root(),
+                &sid,
+                undo.snapshot.turn_counter.saturating_add(1),
+            );
+        }
         let _ = session.manager.update_telemetry(&sid, |telemetry| {
             telemetry.prompt = 0;
             telemetry.completion = 0;
@@ -230,14 +248,10 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             &sid,
             &undo.snapshot.messages,
         );
-        if let Ok(pre_path) = session.manager.precompact_path(&sid) {
-            let arch = session.manager.artifacts_dir(&sid).ok();
-            jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
-                &pre_path,
-                arch.as_deref(),
-                &undo.snapshot.messages,
-            );
-        }
+        use jeikcode_capabilities::session::SessionRepo;
+        session
+            .manager
+            .invalidate_precompact_if_stale(&sid, &undo.snapshot.messages);
     }
     // /undo is an explicit truncate: rewrite the v4 log in place when the last
     // surviving message is addressable. Only a legacy/empty target falls back to
@@ -274,7 +288,8 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                 &session.lease.id(),
                 crate::DisplayMutation::Truncate {
                     target_id: Some(target_id),
-                    inclusive: false,
+                    // `target_id` is the last surviving message in `undo.snapshot.messages`.
+                    inclusive: true,
                 },
                 surviving_last_turn,
                 &completed_turns,
@@ -428,7 +443,6 @@ async fn exec_native_compact(
         .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
 
     // 阶段登记与广播由 `exec_compact` 在受理那一刻统一负责（预压缩 0ms 命中除外）；这里只做压缩与提交。
-    let precompact_path = session.manager.precompact_path(&sid_for_notice).ok();
     let compact_fut = jeikcode_coding::runtime::compact_snapshot_with_context(
         session.loaded.snapshot.messages.clone(),
         provider,
@@ -462,10 +476,10 @@ async fn exec_native_compact(
             after_tokens,
         )?;
         // 断电幂等顺序：主快照安全落盘提交后再删预压缩侧文件。
+        let mgr = NativeSessionManager::with_root(mgr_root);
         if compacted.consumed_precompute {
-            if let Some(ref p) = precompact_path {
-                let _ = std::fs::remove_file(p);
-            }
+            use jeikcode_capabilities::session::SessionRepo;
+            mgr.remove_precompact(&sid_for_notice);
         }
         let mark = jeikcode_config::i18n::format_compaction_mark(
             compacted.outcome.removed_messages,
@@ -474,7 +488,6 @@ async fn exec_native_compact(
             compacted.outcome.fold_reason,
         );
         notice_text = Some(mark.clone());
-        let mgr = NativeSessionManager::with_root(mgr_root);
         if let Ok(telemetry) = mgr.update_telemetry(&sid_for_notice, |telemetry| {
             telemetry.compacted_context_tokens = Some(after_tokens);
             telemetry.context_breakdown = None;
@@ -569,7 +582,13 @@ async fn exec_undo(
     let mgr_root = native.manager.root().to_path_buf();
     let result = exec_native_undo(native, arg)?;
     if matches!(result, CommandResult::Undo { undone } if undone > 0) {
-        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
+        if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await {
+            tracing::warn!(
+                session_id = %sid,
+                error = ?error,
+                "exec_undo: failed to refresh runtime snapshot after mutation"
+            );
+        }
         crate::invalidate_display_log_cache(sid);
         let mgr = NativeSessionManager::with_root(mgr_root);
         if let Ok(meta) = mgr.read_meta(sid) {
@@ -748,7 +767,7 @@ async fn exec_compact(
     let preloaded_native = load_native_command_session(&working_dir, project_hash.as_deref(), sid);
     let skip_compacting_broadcast = match &preloaded_native {
         Ok(Some(native)) => {
-            is_zero_ms_precompute_ready_for_compact(native, &arg, provider.as_deref())
+            is_zero_ms_precompute_ready_for_compact(native, &working_dir, &arg, provider.as_deref())
         }
         _ => false,
     };
@@ -873,7 +892,13 @@ async fn exec_compact(
             )
             .await;
         if revision.is_some() {
-            let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
+            if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await {
+                tracing::warn!(
+                    session_id = %sid,
+                    error = ?error,
+                    "exec_compact: failed to refresh runtime snapshot after mutation"
+                );
+            }
             crate::invalidate_display_log_cache(sid);
             // 手动 /compact 仅向展示日志追加压缩边界而不删改历史行，
             // 广播 DisplayAppended 与自动压缩保持一致，不触发客户端整页缓存作废。
@@ -902,6 +927,7 @@ async fn exec_compact(
 /// `<id>.precompact.json` 侧文件时返回 `true`，使无参 `/compact` 0ms 跳过 `"compacting"` 状态防闪烁。
 fn is_zero_ms_precompute_ready_for_compact(
     session: &NativeCommandSession,
+    working_dir: &std::path::Path,
     arg: &str,
     provider_name: Option<&str>,
 ) -> bool {
@@ -917,11 +943,9 @@ fn is_zero_ms_precompute_ready_for_compact(
     if !rt_cfg.is_precompute() {
         return false;
     }
+    use jeikcode_capabilities::session::SessionRepo;
     let sid = session.lease.id();
-    let Ok(pre_path) = session.manager.precompact_path(sid) else {
-        return false;
-    };
-    if !pre_path.exists() {
+    if !session.manager.has_precompact(sid) {
         return false;
     }
     let msgs = &session.loaded.snapshot.messages;
@@ -953,12 +977,27 @@ fn is_zero_ms_precompute_ready_for_compact(
         return false;
     }
     let budget = jeikcode_kernel::agent::input_watermark_budget(raw_window);
-    jeikcode_capabilities::compaction::has_ready_sidecar_on_disk(
-        &pre_path,
+    let mut mcp_servers: Vec<String> = jeikcode_capabilities::mcp::load_mcp_config(working_dir)
+        .ok()
+        .map(|configs| {
+            configs
+                .into_iter()
+                .filter(|cfg| !cfg.disabled)
+                .map(|cfg| cfg.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    mcp_servers.sort();
+    mcp_servers.dedup();
+    let mcp_enabled = !mcp_servers.is_empty();
+    session.manager.has_ready_precompact(
+        sid,
         msgs,
         used_tokens,
         &rt_cfg,
         budget,
+        mcp_enabled,
+        &mcp_servers,
     )
 }
 

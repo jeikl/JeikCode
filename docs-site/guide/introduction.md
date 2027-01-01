@@ -6,12 +6,12 @@ JeikCode is a minimal, cache-obsessed, high-freedom AI coding agent built in Rus
 
 It works with tool-oriented models from lightweight to frontier, including Claude, Grok, DeepSeek, and Step, as well as terminal-oriented models such as GPT and Mimo.
 
-## Cross-platform
+## Cross-platform & ultra-low memory
 
-JeikCode supports Windows, Linux, macOS, OpenWrt, iStoreOS, and almost every common platform. It runs on desktop, TUI, and web, and can even run on an ordinary 512MB router, Amlogic boxes, Raspberry Pi, NAS devices, and low-end servers. Remote access supports HTTP and HTTPS.
+JeikCode supports Windows, Linux, macOS, OpenWrt, iStoreOS, and almost every common platform. Without any MCP servers mounted, backend cold start uses as little as 20MB of memory. It runs on desktop, TUI, and web, and can even run on an ordinary 256MB router, Amlogic boxes, Raspberry Pi, NAS devices, and low-end servers. Remote access supports HTTP and HTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="JeikCode desktop workspace with sessions, code graph, and Git controls"
   title="Desktop workspace"
   description="Sessions, code graphs, Git operations, and the editor live in one workspace."
@@ -27,10 +27,10 @@ If you have built agents seriously, you know the real work is reducing wheel rei
 
 ## High cache efficiency
 
-Every JeikCode request follows the behavior of the four major AI protocols. Cache hit rates can reach 97% or higher, preserving first-token speed and keeping costs under control.
+Every JeikCode request follows the behavior of the four major AI protocols. Cache hit rates can reach 99% or higher, preserving first-token speed and keeping costs under control.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="JeikCode token and cache usage panel"
   title="Cache hits and token usage"
   description="Inspect context, input, cache, and output usage directly after each request."
@@ -51,19 +51,19 @@ You can customize every JeikCode prompt, tool, MCP server, Skill, global rule, a
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'JeikCode prompt and rule settings',
       title: 'Prompts and rules',
       description: 'Configure system rules, execution strategy, and prompt wrapping globally or per workspace.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'JeikCode MCP server management',
       title: 'MCP servers',
       description: 'Manage external tools, connection health, and scope in one place.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'JeikCode Skills management',
       title: 'Skills',
       description: 'Turn domain knowledge into reusable workflows that activate on demand.',
@@ -80,7 +80,7 @@ You can answer agent questions with number keys, go back with Esc, submit with E
 Once you get used to JeikCode, you will complain about every other agent's shortcut design.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="JeikCode terminal TUI session"
   title="Terminal TUI"
   description="Commands, tool execution, and conversation history stay in one keyboard-first flow."

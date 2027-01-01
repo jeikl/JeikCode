@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
+import { AlertTriangle } from 'lucide-react';
 import {
   formatCodeContent,
   highlightJsonc,
@@ -293,7 +294,8 @@ export function PromptCodeEditor({
               class="prompt-status-pill is-error"
               title={jsonValidation.error || 'JSON'}
             >
-              {`⚠ ${jsonValidation.error}`}
+              <AlertTriangle size={12} strokeWidth={2} aria-hidden="true" />
+              <span>{jsonValidation.error}</span>
             </span>
           </div>
         </div>

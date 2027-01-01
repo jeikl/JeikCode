@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import { recordPerfSpan, reportPerfCrash } from '../lib/perfMonitor';
 import { useT, type TParams } from '../settings';
 import type { MsgKey } from '../i18n';
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
@@ -24,7 +25,17 @@ interface MermaidDiagramProps {
 }
 
 // 全局 SVG 渲染缓存，避免流式后续文本输出或会话切换触发二次重复渲染与闪烁
+const MAX_SVG_CACHE_ENTRIES = 32;
 const svgRenderCache = new Map<string, string>();
+function cacheSvgRender(key: string, svg: string): void {
+  if (svgRenderCache.has(key)) svgRenderCache.delete(key);
+  svgRenderCache.set(key, svg);
+  while (svgRenderCache.size > MAX_SVG_CACHE_ENTRIES) {
+    const oldest = svgRenderCache.keys().next().value;
+    if (oldest === undefined) break;
+    svgRenderCache.delete(oldest);
+  }
+}
 
 // 动态单例加载官方 mermaid 核心
 let mermaidPromise: Promise<any> | null = null;
@@ -160,16 +171,19 @@ export function MermaidDiagram({ code, isDark = false, t: propT }: MermaidDiagra
           });
 
           const id = 'mermaid-svg-' + Math.random().toString(36).substring(2, 9);
+          const renderStart = performance.now();
           try {
             const { svg } = await mermaid.render(id, clean);
             if (!canceled) {
               const safeSvg = sanitizeMermaidSvg(svg);
-              svgRenderCache.set(key, safeSvg);
+              cacheSvgRender(key, safeSvg);
+              recordPerfSpan('mermaid_render', performance.now() - renderStart, safeSvg.length);
               setSvgContent(safeSvg);
               setLoading(false);
               setError(null);
             }
           } catch (err: any) {
+            reportPerfCrash('mermaid_render', err?.message || String(err), err?.stack || '');
             // 清理 mermaid 错误可能遗留在 document.body 的临时节点
             const strayEl = document.getElementById(id) || document.getElementById('d' + id);
             if (strayEl) {

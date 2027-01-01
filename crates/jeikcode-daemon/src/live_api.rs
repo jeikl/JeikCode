@@ -597,6 +597,7 @@ struct PreparedChatTurn {
     events: ChatTurnEventSource,
     coding_cfg: jeikcode_coding::CodingAgentConfig,
     owned_task: Option<tokio::task::JoinHandle<jeikcode_coding::RuntimeExit>>,
+    start_capabilities_rev: u64,
 }
 
 /// Cache the freshly started owned runtime's provider/session fingerprint so the
@@ -646,6 +647,7 @@ fn observe_existing_chat_turn(
         events: ChatTurnEventSource::observed(session_id.to_string(), rx, &replay),
         coding_cfg,
         owned_task: None,
+        start_capabilities_rev: 0,
     })
 }
 
@@ -706,10 +708,14 @@ async fn prepare_chat_turn_runtime(
     let coding_cfg = crate::kernel_runtime::coding_config_from_runtime(&runtime_cfg);
     let working_dir = runtime_cfg.working_dir.clone();
     if let Some(handle) = crate::native_live::existing_runner_handle(session_id) {
+        let _ =
+            crate::reload_runtime_capabilities_if_stale(session_id, &working_dir, &handle).await;
         reassemble_observed_provider_if_needed(session_id, &handle, &coding_cfg).await?;
         return observe_existing_chat_turn(session_id, working_dir, handle, coding_cfg);
     }
 
+    // 在构建新运行时前采集能力版本，确保启动或首轮期间的开关变更会在下一轮触发重载。
+    let start_capabilities_rev = crate::capabilities_revision_for(&working_dir);
     match crate::start_native_runtime_with_session(
         runtime_cfg,
         jeikcode_coding::SessionMode::ExternalSnapshot {
@@ -731,17 +737,31 @@ async fn prepare_chat_turn_runtime(
                 events: ChatTurnEventSource::Owned(events),
                 coding_cfg: started_cfg,
                 owned_task: Some(task),
+                start_capabilities_rev,
             })
         }
         Err(error) if crate::native_live::runtime_start_is_session_in_use(&error) => {
             let handle = crate::native_live::wait_for_existing_runner_handle(session_id)
                 .await
                 .ok_or_else(|| {
-                    format!(
-                        "session {session_id:?} is already in use by another runtime; \
-                         observer attach failed (TUI / another view still holds the unique runtime)"
-                    )
+                    let has_registry_entry =
+                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                            .lookup(&session_id.to_string())
+                            .is_some();
+                    if has_registry_entry {
+                        format!(
+                            "session {session_id:?} is already in use by another runtime; \
+                             observer attach failed (registry entry has no live handle)"
+                        )
+                    } else {
+                        format!(
+                            "session {session_id:?} is already in use by another runtime or unreleased lease; \
+                             observer attach failed (no live runtime handle in registry)"
+                        )
+                    }
                 })?;
+            let _ = crate::reload_runtime_capabilities_if_stale(session_id, &working_dir, &handle)
+                .await;
             reassemble_observed_provider_if_needed(session_id, &handle, &coding_cfg).await?;
             observe_existing_chat_turn(session_id, working_dir, handle, coding_cfg)
         }
@@ -1061,7 +1081,7 @@ pub(crate) fn chat_runtime_config(
 ) -> jeikcode_coding::CodingRuntimeConfig {
     // Resolve through the boundary so a new-schema / folded-CodingPlan selection
     // (which no longer lives in `config.providers`) still builds a runtime.
-    let resolved = config.provider_config_for_selection(provider_name);
+    let resolved = config.resolve_model(Some(provider_name)).ok();
     let p = resolved.as_ref();
     jeikcode_coding::CodingRuntimeConfig {
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
@@ -1072,6 +1092,11 @@ pub(crate) fn chat_runtime_config(
             config.language,
         )),
         provider_name: provider_name.to_string(),
+        provider_id: resolved
+            .as_ref()
+            .map(|r| r.provider_id.clone())
+            .unwrap_or_default(),
+        endpoint_id: resolved.as_ref().and_then(|r| r.endpoint_id.clone()),
         working_dir: working_dir.to_path_buf(),
         context_window: p.map(|p| p.context_window as u32).unwrap_or(128_000),
         max_tokens: p.and_then(|p| p.max_tokens).map(|m| m as u32),
@@ -1131,9 +1156,9 @@ pub(crate) fn chat_runtime_config(
         compat: p
             .map(|provider| provider.compat.clone())
             .unwrap_or_default(),
-        pricing: p.and_then(|provider| {
-            jeikcode_coding::resolve_provider_pricing(provider_name, provider)
-        }),
+        pricing: resolved
+            .as_ref()
+            .and_then(jeikcode_coding::resolve_resolved_pricing),
         supports_vision: p.map(|provider| provider.accepts_images()).unwrap_or(false),
         extra_system_append: None,
         session_display_name: None,
@@ -1197,6 +1222,28 @@ fn apply_effort_override_fields(
             runtime.thinking_enabled = Some(true);
             runtime.thinking_type = Some("enabled".to_string());
         }
+    }
+}
+
+/// 仅将单次兼容 API 请求携带的参数临时叠加到当前回合的运行态配置上（绝不写回全局或会话文件）。
+pub(crate) fn apply_ephemeral_turn_override(
+    runtime: &mut jeikcode_coding::CodingRuntimeConfig,
+    ov: &crate::EphemeralTurnOverride,
+) {
+    apply_effort_override_fields(runtime, &ov.reasoning_effort, ov.thinking_budget);
+    if let Some(cw) = ov.context_window.filter(|&v| v > 0) {
+        runtime.context_window = cw;
+    }
+    if let Some(mt) = ov.max_tokens.filter(|&v| v > 0) {
+        runtime.max_tokens = Some(mt);
+    }
+    if let Some(history) = ov
+        .reasoning_history
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        runtime.reasoning_history = Some(history.to_string());
     }
 }
 
@@ -1664,11 +1711,17 @@ pub(crate) async fn run_chat_turn_v2(
         mut events,
         coding_cfg,
         owned_task,
+        start_capabilities_rev,
     } = prepared;
     // Every runtime is discoverable by session id: TUI / other views attach as
     // observers instead of colliding on the exclusive storage lease.
     crate::native_live::register_runtime_handle(&session_id, &runtime_working_dir, handle.clone());
     if owned_task.is_some() {
+        crate::record_runtime_capabilities_revision(
+            &session_id,
+            handle.instance_id(),
+            start_capabilities_rev,
+        );
         cache_owned_runtime_provider_fingerprint(
             &session_id,
             &runtime_working_dir,
@@ -1706,8 +1759,11 @@ pub(crate) async fn run_chat_turn_v2(
     if let Err(error) = handle.set_mode(native_runtime_mode(approval_mode)).await {
         send_chat_start_failure(&runtime_event_tx, format!("切换模式失败：{error}"));
         if let Some(task) = owned_task {
+            let instance_id = handle.instance_id().to_string();
             let _ = handle.shutdown().await;
             let _ = task.await;
+            jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                .detach_if_runtime_instance(&session_id, &instance_id);
         }
         return;
     }
@@ -1716,8 +1772,11 @@ pub(crate) async fn run_chat_turn_v2(
         Err(error) => {
             send_chat_start_failure(&runtime_event_tx, error);
             if let Some(task) = owned_task {
+                let instance_id = handle.instance_id().to_string();
                 let _ = handle.shutdown().await;
                 let _ = task.await;
+                jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                    .detach_if_runtime_instance(&session_id, &instance_id);
             }
             return;
         }
@@ -1876,6 +1935,17 @@ async fn drive_prepared_chat_turn(
                     match steer {
                         Some(ChatSteerSignal::Submit(req)) => {
                             let handle = handle.clone();
+                            let sid_ev = session_id.clone();
+                            let bucket_ev = naming_project_bucket.clone();
+                            let preview: String = req
+                                .display_text
+                                .as_deref()
+                                .unwrap_or(&req.text)
+                                .chars()
+                                .take(240)
+                                .collect();
+                            let cid = req.client_input_id.clone();
+                            let urgent = req.urgent;
                             tokio::spawn(async move {
                                 let outcome = steer_into_running_turn(
                                     &handle,
@@ -1886,16 +1956,67 @@ async fn drive_prepared_chat_turn(
                                     req.urgent,
                                 )
                                 .await;
+                                let root = jeikcode_capabilities::session::SessionManager::sessions_root()
+                                    .join(&bucket_ev);
+                                if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                                    let (status, err) = match &outcome {
+                                        Ok(s) => (format!("{s:?}").to_lowercase(), None),
+                                        Err(e) => ("error".to_string(), Some(e.clone())),
+                                    };
+                                    db.record_named_event(
+                                        &sid_ev,
+                                        "steer",
+                                        "submit",
+                                        &status,
+                                        0,
+                                        0,
+                                        None,
+                                        err,
+                                        serde_json::json!({
+                                            "client_input_id": cid,
+                                            "urgent": urgent,
+                                            "text_preview": preview,
+                                        }),
+                                    );
+                                }
                                 let _ = req.done.send(outcome);
                             });
                         }
                         Some(ChatSteerSignal::Cancel { text, message_id, done }) => {
                             let handle = handle.clone();
+                            let sid_ev = session_id.clone();
+                            let bucket_ev = naming_project_bucket.clone();
+                            let mid = message_id.clone();
+                            let preview: Option<String> = text
+                                .as_deref()
+                                .map(|s| s.chars().take(240).collect());
                             tokio::spawn(async move {
                                 let outcome = handle
                                     .cancel_steer(text, message_id)
                                     .await
                                     .map_err(|e| e.to_string());
+                                let root = jeikcode_capabilities::session::SessionManager::sessions_root()
+                                    .join(&bucket_ev);
+                                if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                                    let (status, err) = match &outcome {
+                                        Ok(()) => ("cancelled", None),
+                                        Err(e) => ("error", Some(e.clone())),
+                                    };
+                                    db.record_named_event(
+                                        &sid_ev,
+                                        "steer",
+                                        "cancel",
+                                        status,
+                                        0,
+                                        0,
+                                        None,
+                                        err,
+                                        serde_json::json!({
+                                            "message_id": mid,
+                                            "text_preview": preview,
+                                        }),
+                                    );
+                                }
                                 let _ = done.send(outcome);
                             });
                         }
@@ -1921,6 +2042,20 @@ async fn drive_prepared_chat_turn(
         match &ev {
             CodingRuntimeEvent::ProviderChanged { provider, model } => {
                 crate::update_session_config_from_runtime(&session_id, provider, Some(model), None);
+                let bucket = naming_project_bucket.clone();
+                let sid_m = naming_session_id.clone();
+                let p = provider.clone();
+                let m = model.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                        jeikcode_capabilities::session::SessionManager::sessions_root()
+                            .join(bucket),
+                    );
+                    if let Ok(mut meta) = mgr.read_meta(&sid_m) {
+                        meta.preferred_model = Some(if !p.trim().is_empty() { p } else { m });
+                        let _ = mgr.write_meta(&meta);
+                    }
+                });
             }
             CodingRuntimeEvent::ModelSwitched {
                 provider,
@@ -1934,6 +2069,22 @@ async fn drive_prepared_chat_turn(
                     Some(model),
                     reasoning_effort.as_deref(),
                 );
+                let bucket = naming_project_bucket.clone();
+                let sid_m = naming_session_id.clone();
+                let p = provider.clone();
+                let m = model.clone();
+                let re = reasoning_effort.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                        jeikcode_capabilities::session::SessionManager::sessions_root()
+                            .join(bucket),
+                    );
+                    if let Ok(mut meta) = mgr.read_meta(&sid_m) {
+                        meta.preferred_model = Some(if !p.trim().is_empty() { p } else { m });
+                        meta.reasoning_effort = re;
+                        let _ = mgr.write_meta(&meta);
+                    }
+                });
             }
             _ => {}
         }
@@ -2003,9 +2154,15 @@ async fn drive_prepared_chat_turn(
                 let current_mode = session_mode();
                 let mut accepted_envelope = None;
                 let mut externally_resolved = false;
+                let approval_wait_started = std::time::Instant::now();
+                let mut approval_source = "interactive";
                 let (decision, persist_requested) = match &permission_responders {
-                    None => (fallback_approval_decision(current_mode), false),
+                    None => {
+                        approval_source = "fallback";
+                        (fallback_approval_decision(current_mode), false)
+                    }
                     Some(_) if current_mode == ApprovalMode::Auto => {
+                        approval_source = "auto";
                         let _ = handle.set_mode(jeikcode_coding::RuntimeMode::Auto).await;
                         (PermissionDecision::AllowOnce, false)
                     }
@@ -2032,6 +2189,7 @@ async fn drive_prepared_chat_turn(
                             jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
                                 &session_id,
                             );
+                            approval_source = "channel_closed";
                             (PermissionDecision::Deny, false)
                         } else {
                             let response = await_chat_permission_response(rx, None);
@@ -2051,6 +2209,7 @@ async fn drive_prepared_chat_turn(
                                         jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
                                             &session_id,
                                         );
+                                        approval_source = "cancelled";
                                         break (PermissionDecision::Deny, false);
                                     }
                                     ChatPermissionDriverEvent::Response(outcome) => {
@@ -2074,9 +2233,11 @@ async fn drive_prepared_chat_turn(
                                                 jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
                                                     &session_id,
                                                 );
+                                                approval_source = "timed_out";
                                                 break (PermissionDecision::Deny, false);
                                             }
                                             ChatPermissionWaitOutcome::Closed => {
+                                                approval_source = "closed";
                                                 break (PermissionDecision::Deny, false);
                                             }
                                         }
@@ -2085,6 +2246,7 @@ async fn drive_prepared_chat_turn(
                                         if session_mode() == ApprovalMode::Auto {
                                             let _ = handle.set_mode(jeikcode_coding::RuntimeMode::Auto).await;
                                             responders.unregister(&session_id, &approval_id);
+                                            approval_source = "mode_auto";
                                             break (PermissionDecision::AllowOnce, false);
                                         }
                                         // Another view already answered this request
@@ -2094,6 +2256,7 @@ async fn drive_prepared_chat_turn(
                                         {
                                             responders.unregister(&session_id, &approval_id);
                                             externally_resolved = true;
+                                            approval_source = "external";
                                             break (PermissionDecision::Deny, false);
                                         }
                                     }
@@ -2102,12 +2265,66 @@ async fn drive_prepared_chat_turn(
                         }
                     }
                 };
+                let root = jeikcode_capabilities::session::SessionManager::sessions_root()
+                    .join(&naming_project_bucket);
+                if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                    let wait_ms = approval_wait_started.elapsed().as_millis() as u64;
+                    let status = if externally_resolved {
+                        "external"
+                    } else if matches!(
+                        approval_source,
+                        "cancelled" | "timed_out" | "closed" | "channel_closed"
+                    ) {
+                        approval_source
+                    } else {
+                        match decision {
+                            PermissionDecision::AllowOnce => "allow_once",
+                            PermissionDecision::AllowAlways => "allow_always",
+                            _ => "deny",
+                        }
+                    };
+                    db.record_named_event(
+                        &session_id,
+                        "permission",
+                        &approval.tool,
+                        status,
+                        wait_ms,
+                        wait_ms,
+                        Some(approval.call_id.clone()),
+                        None,
+                        serde_json::json!({
+                            "approval_id": approval_id,
+                            "source": approval_source,
+                            "mode": format!("{current_mode:?}"),
+                            "persist": persist_requested,
+                        }),
+                    );
+                    if approval_source == "cancelled" {
+                        db.record_named_event(
+                            &session_id,
+                            "cancel",
+                            "turn_cancel",
+                            "cancelled",
+                            0,
+                            0,
+                            Some(approval.call_id.clone()),
+                            None,
+                            serde_json::json!({ "phase": "waiting_approval", "tool": approval.tool }),
+                        );
+                    }
+                }
                 if externally_resolved {
                     accepted_envelope.take();
                     continue;
                 }
                 if persist_requested {
-                    persist_after_start.insert(approval.call_id.clone(), approval.tool.clone());
+                    let target = jeikcode_capabilities::mcp::approval_persist_target(
+                        &approval.tool,
+                        &approval.args,
+                    );
+                    if let Some(target) = target {
+                        persist_after_start.insert(approval.call_id.clone(), target);
+                    }
                 }
                 let response = match decision {
                     PermissionDecision::AllowOnce => ApprovalResponse::allow(),
@@ -2193,6 +2410,20 @@ async fn drive_prepared_chat_turn(
                     .expect("checked is_some above");
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 responders.register(session_id.clone(), request.id, tx);
+                {
+                    let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                        jeikcode_capabilities::session::SessionManager::sessions_root()
+                            .join(&naming_project_bucket),
+                    );
+                    let _ = mgr.save_session_doc_json(
+                        &session_id,
+                        "pending_user_input",
+                        &serde_json::json!({
+                            "request_id": request.id,
+                            "payload": request.payload,
+                        }),
+                    );
+                }
                 // Register before publishing the SSE event so a very fast browser answer
                 // cannot race the response route and be rejected as stale.
                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(request.clone()));
@@ -2350,7 +2581,7 @@ async fn drive_prepared_chat_turn(
                 );
                 tokio::spawn(async move {
                     use jeikcode_coding::RuntimePhase;
-                    const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+                    const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
                     let reg =
                         jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
                     let mut idle_deadline = tokio::time::Instant::now() + IDLE_TTL;
@@ -2374,10 +2605,12 @@ async fn drive_prepared_chat_turn(
                                     .activity(&pump_session_id)
                                     .is_some_and(|activity| activity.is_busy());
                                 let has_background_task = !jeikcode_capabilities::tools::bash_runtime::active_background_tasks_for_session(&pump_session_id).is_empty();
+                                let has_inflight_precompute = jeikcode_capabilities::compaction::has_inflight_precompute_for_session(&pump_session_id);
                                 let held_sleeping = handle.is_held_turn_sleeping();
                                 if !busy
                                     && !held_sleeping
                                     && !has_background_task
+                                    && !has_inflight_precompute
                                     && matches!(phase, RuntimePhase::Ready)
                                 {
                                     tracing::info!(
@@ -2555,6 +2788,8 @@ pub(crate) enum LiveWireEvent {
     ToolResult {
         id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
         output: String,
         success: bool,
         duration_ms: u64,
@@ -2580,6 +2815,10 @@ pub(crate) enum LiveWireEvent {
         prompt: usize,
         system_prompt: usize,
         user_prompt: usize,
+        #[serde(default)]
+        skills_prompt: usize,
+        #[serde(default)]
+        mcp_prompt: usize,
         tool_defs: usize,
         user_request: usize,
         model_output: usize,
@@ -2926,11 +3165,15 @@ impl NativeLiveWireProjector {
                         }
                     }
                 }
-                Kernel::ToolResult { result } => {
-                    let (name, started) = self
-                        .tools
-                        .remove(&result.call_id)
-                        .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
+                Kernel::ToolResult { result, call } => {
+                    let (name, arguments, duration_ms) =
+                        match (self.tools.remove(&result.call_id), call) {
+                            (Some((name, started)), _) => {
+                                (name, None, started.elapsed().as_millis() as u64)
+                            }
+                            (None, Some(call)) => (call.name, Some(call.arguments), 0),
+                            (None, None) => ("tool".into(), None, 0),
+                        };
                     let (task_id, background_kind) = match result.background_meta {
                         Some(meta) => {
                             crate::publish_tasks_changed(&self.session_id);
@@ -2941,9 +3184,10 @@ impl NativeLiveWireProjector {
                     LiveWireEvent::ToolResult {
                         id: result.call_id,
                         name,
+                        arguments,
                         output: result.content,
                         success: !result.is_error,
-                        duration_ms: started.elapsed().as_millis() as u64,
+                        duration_ms,
                         task_id,
                         background_kind,
                     }
@@ -2981,6 +3225,13 @@ impl NativeLiveWireProjector {
                     );
                     let after_tokens = (bytes_after as f32 / 3.5).ceil() as usize;
                     let _ = bytes_before;
+                    tracing::info!(
+                        session_id = %self.session_id,
+                        tokens_after = after_tokens,
+                        lifecycle = "compaction_projected",
+                        path = "live_kernel",
+                        "projected ContextCompacted after Kernel::Compacted"
+                    );
                     // /live 投影器只转发上下文计数刷新，不再双写 display 账本；
                     // 压缩边界通知卡片由 kernel紧随发出的 AgentEvent::SystemNotice 承担。
                     LiveWireEvent::ContextCompacted {
@@ -3114,14 +3365,18 @@ impl NativeLiveWireProjector {
             crate::live_hub::LiveViewEvent::Runtime(Runtime::Request(request)) => {
                 if request.kind == APPROVAL_KIND {
                     let approval: ApprovalRequest = serde_json::from_value(request.payload).ok()?;
+                    let display = jeikcode_capabilities::mcp::approval_display_identity(
+                        &approval.tool,
+                        &approval.args,
+                    );
                     LiveWireEvent::PermissionRequest {
                         runtime_instance_id: runtime_instance_id?.to_string(),
                         generation,
                         request_id: request.id,
-                        tool_name: approval.tool,
+                        tool_name: display.0,
                         reason: "Requires approval".into(),
                         call_id: approval.call_id,
-                        arguments: approval.args,
+                        arguments: display.1,
                     }
                 } else if request.kind == REQUEST_USER_INPUT_KIND {
                     LiveWireEvent::UserInputRequest {
@@ -3272,6 +3527,15 @@ impl NativeLiveWireProjector {
                     crate::COMPACTION_OWNER_LIVE,
                     true,
                 );
+                tracing::info!(
+                    session_id = %self.session_id,
+                    epoch = outcome.epoch,
+                    fold_reason = ?outcome.fold_reason,
+                    tokens_after = outcome.estimated_tokens_after,
+                    lifecycle = "compaction_projected",
+                    path = "live_runtime",
+                    "projected ContextCompacted after Runtime::CompactionFinished"
+                );
                 // 压缩边界通知由 kernel 的 AgentEvent::SystemNotice 统一推送，
                 // 不在此二次写盘或发送第二张提示卡片；只同步最新 context tokens。
                 LiveWireEvent::ContextCompacted {
@@ -3334,6 +3598,8 @@ impl NativeLiveWireProjector {
                 prompt: breakdown.prompt,
                 system_prompt: breakdown.system_prompt,
                 user_prompt: breakdown.user_prompt,
+                skills_prompt: breakdown.skills_prompt,
+                mcp_prompt: breakdown.mcp_prompt,
                 tool_defs: breakdown.tool_defs,
                 user_request: breakdown.user_request,
                 model_output: breakdown.model_output,
@@ -3730,12 +3996,22 @@ enum QueueRuntimeSwitchOutcome {
     Deferred,
 }
 
+struct QueuedModelSwitchInfo {
+    requested_at: u64,
+    provider_name: String,
+    model: String,
+    reasoning_effort: Option<String>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    thinking_budget: Option<u32>,
+}
+
 /// Queue a provider for the next kernel round without stopping the active turn.
-/// Returns `(requested_at, provider_name, model, reasoning_effort)` for the ops log/UI.
+/// Returns switch metadata for the ops log/UI.
 async fn queue_runtime_model_switch(
     handle: &jeikcode_coding::CodingRuntimeHandle,
     runtime_config: &jeikcode_coding::CodingRuntimeConfig,
-) -> Result<(u64, String, String, Option<String>), jeikcode_coding::RuntimeError> {
+) -> Result<QueuedModelSwitchInfo, jeikcode_coding::RuntimeError> {
     let next = crate::kernel_runtime::coding_config_from_runtime(runtime_config);
     let provider_name = next.provider_name.clone();
     let model = next.model.clone();
@@ -3744,10 +4020,21 @@ async fn queue_runtime_model_switch(
         .reasoning_effort
         .as_ref()
         .map(|effort| effort.as_str().to_string());
+    let context_window = (next.context_window > 0).then_some(next.context_window);
+    let max_tokens = next.chat_options.max_tokens;
+    let thinking_budget = next.thinking_budget;
     let requested_at = handle
         .swap_provider_for_next_round(next, provider_name.clone(), model.clone())
         .await?;
-    Ok((requested_at, provider_name, model, reasoning_effort))
+    Ok(QueuedModelSwitchInfo {
+        requested_at,
+        provider_name,
+        model,
+        reasoning_effort,
+        context_window,
+        max_tokens,
+        thinking_budget,
+    })
 }
 
 /// 若已开启运行中切换模型，则在活跃运行态上排队登记下一小轮热切换（切模型与改思考等级共用）。
@@ -3771,18 +4058,8 @@ async fn try_queue_runtime_switch(
     } else {
         session_chat_runtime_config(config, provider_selection, working_dir, Some(sid))
     };
-    if let Ok((requested_at, provider_name, model, reasoning_effort)) =
-        queue_runtime_model_switch(handle, &runtime_config).await
-    {
-        log_model_switch_queued_async(
-            working_dir.to_path_buf(),
-            sid.to_string(),
-            provider_name,
-            model,
-            reasoning_effort,
-            requested_at,
-        )
-        .await;
+    if let Ok(info) = queue_runtime_model_switch(handle, &runtime_config).await {
+        log_model_switch_async(working_dir.to_path_buf(), sid.to_string(), info, "queued").await;
         if registry_managed {
             // 仅已排队尚未应用时清空旧指纹，避免本轮直接结束而未消费切换时误判后续切换为已命中。
             jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
@@ -3838,13 +4115,33 @@ pub(crate) async fn reload_or_queue_session_provider(
                     QueueRuntimeSwitchOutcome::Deferred => deferred = true,
                 }
             } else {
-                match handle
-                    .reassemble_provider(crate::kernel_runtime::coding_config_from_runtime(
-                        &runtime_config,
-                    ))
-                    .await
-                {
+                let next_cfg = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
+                let idle_info = QueuedModelSwitchInfo {
+                    requested_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    provider_name: next_cfg.provider_name.clone(),
+                    model: next_cfg.model.clone(),
+                    reasoning_effort: next_cfg
+                        .chat_options
+                        .reasoning_effort
+                        .as_ref()
+                        .map(|effort| effort.as_str().to_string()),
+                    context_window: (next_cfg.context_window > 0)
+                        .then_some(next_cfg.context_window),
+                    max_tokens: next_cfg.chat_options.max_tokens,
+                    thinking_budget: next_cfg.thinking_budget,
+                };
+                match handle.reassemble_provider(next_cfg).await {
                     Ok(_) => {
+                        log_model_switch_async(
+                            session_wd.to_path_buf(),
+                            session_id.to_string(),
+                            idle_info,
+                            "applied",
+                        )
+                        .await;
                         if registry_managed {
                             let fingerprint = crate::native_live::session_provider_fingerprint(
                                 config,
@@ -3906,56 +4203,53 @@ async fn try_queue_active_runtime_switch(
     }
 }
 
-async fn log_model_switch_queued_async(
+async fn log_model_switch_async(
     working_dir: std::path::PathBuf,
     session_id: String,
-    provider: String,
-    model: String,
-    reasoning_effort: Option<String>,
-    requested_at: u64,
+    info: QueuedModelSwitchInfo,
+    status: &'static str,
 ) {
     let _ = crate::spawn_blocking_isolated(move || {
-        log_model_switch_queued(
-            &working_dir,
-            &session_id,
-            &provider,
-            &model,
-            reasoning_effort,
-            requested_at,
-        );
+        log_model_switch(&working_dir, &session_id, info, status);
     })
     .await;
 }
 
-fn log_model_switch_queued(
+fn log_model_switch(
     working_dir: &std::path::Path,
     session_id: &str,
-    provider: &str,
-    model: &str,
-    reasoning_effort: Option<String>,
-    requested_at: u64,
+    info: QueuedModelSwitchInfo,
+    status: &str,
 ) {
+    let is_applied = status == "applied";
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
     let record = jeikcode_capabilities::session::ModelSwitchRecord {
         v: jeikcode_capabilities::session::MODEL_SWITCH_VERSION,
-        provider: provider.to_string(),
-        model: model.to_string(),
-        reasoning_effort,
-        status: "queued".to_string(),
-        requested_at,
-        applied_at: None,
+        provider: info.provider_name.clone(),
+        model: info.model.clone(),
+        reasoning_effort: info.reasoning_effort,
+        status: status.to_string(),
+        requested_at: info.requested_at,
+        applied_at: is_applied.then_some(info.requested_at),
         message_id: None,
-        wait_ms: None,
+        wait_ms: is_applied.then_some(0),
+        context_window: info.context_window,
+        max_tokens: info.max_tokens,
+        thinking_budget: info.thinking_budget,
     };
     if let Err(error) = manager.append_model_switch(session_id, &record) {
-        tracing::warn!(%error, %session_id, "failed to append queued model-switch log");
+        tracing::warn!(%error, %session_id, status, "failed to append model-switch log");
     } else {
         tracing::info!(
             %session_id,
-            %provider,
-            %model,
-            requested_at,
-            "runtime model switch queued for the next round"
+            provider = %info.provider_name,
+            model = %info.model,
+            status,
+            requested_at = info.requested_at,
+            context_window = ?info.context_window,
+            max_tokens = ?info.max_tokens,
+            thinking_budget = ?info.thinking_budget,
+            "runtime model switch recorded"
         );
     }
 }
@@ -3980,18 +4274,14 @@ pub(crate) async fn live_provider(
         }));
     }
     let requested_provider = req.provider.clone();
-    let switched_account = config
-        .logical_models()
-        .get(&requested_provider)
-        .map(|m| m.account.clone());
-    crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let working_dir = { state.project.read().await.working_dir.clone() };
     let requested_session_id = parse_session_id(req.session_id);
     if requested_session_id.is_none() {
         // New-session landing page has no session_id yet: keep the selection
         // local to the client and let `process_chat_request` promote it to the
         // global default when the first message is actually sent. Never write
-        // config.toml or reload an unrelated bound runtime at selection time.
+        // config.toml, update recency, or reload an unrelated bound runtime at
+        // selection time.
         return Json(serde_json::json!({
             "ok": true,
             "deferred": false,
@@ -3999,6 +4289,11 @@ pub(crate) async fn live_provider(
             "queued": false,
         }));
     }
+    let switched_account = config
+        .logical_models()
+        .get(&requested_provider)
+        .map(|m| m.account.clone());
+    crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let session_wd = requested_session_id
         .as_deref()
         .and_then(|sid| crate::resolve_session_by_id(sid).ok().flatten())
@@ -4844,29 +5139,50 @@ pub(crate) async fn live_reasoning_effort(
         // 会话级思考强度调整：绝不改写全局 config.toml，避免同模型的其他并发会话及新建会话被篡改。
         let config = match store.read() {
             Ok(snap) => snap.config,
-            Err(_) => match Config::load(&Config::default_path()) {
-                Ok(c) => c,
-                Err(error) => {
-                    return (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({
-                            "ok": false,
-                            "error": format!("load provider config failed: {error}"),
-                        })),
-                    )
-                        .into_response();
+            Err(_) => {
+                match crate::spawn_blocking_isolated(|| Config::load(&Config::default_path())).await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(error)) => {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("load provider config failed: {error}"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Err(error) => {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("load provider config failed: {error}"),
+                            })),
+                        )
+                            .into_response();
+                    }
                 }
-            },
+            }
         };
         let working_dir = { state.project.read().await.working_dir.clone() };
-        let session_wd = crate::resolve_session_by_id(sid)
-            .ok()
-            .flatten()
-            .map(|r| std::path::PathBuf::from(r.meta.working_dir))
-            .unwrap_or_else(|| live_current_working_dir(&working_dir));
+        let sid_owned = sid.to_string();
+        let fallback_wd = live_current_working_dir(&working_dir);
+        let (session_wd, meta_before) = crate::spawn_blocking_isolated(move || {
+            let session_wd = crate::resolve_session_by_id(&sid_owned)
+                .ok()
+                .flatten()
+                .map(|r| std::path::PathBuf::from(r.meta.working_dir))
+                .unwrap_or(fallback_wd);
+            let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
+            let meta_before = manager.read_meta(&sid_owned).ok();
+            (session_wd, meta_before)
+        })
+        .await
+        .unwrap_or_else(|_| (live_current_working_dir(&working_dir), None));
 
         let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
-        let meta_before = manager.read_meta(sid).ok();
         // 未显式传 provider 时优先跟随当前会话已选模型，再回退全局默认模型。
         let target = requested
             .clone()
@@ -4889,12 +5205,20 @@ pub(crate) async fn live_reasoning_effort(
         let mut updated_meta = false;
         if let Some(before) = meta_before {
             prev_meta_state = Some((before.reasoning_effort, before.thinking_budget));
-            if manager
-                .update_meta(sid, |meta| {
-                    meta.reasoning_effort = stored_effort.clone();
-                    meta.thinking_budget = stored_budget;
+            let session_wd_update = session_wd.clone();
+            let sid_update = sid.to_string();
+            let eff_update = stored_effort.clone();
+            let bud_update = stored_budget;
+            if crate::spawn_blocking_isolated(move || {
+                let mgr_update =
+                    jeikcode_capabilities::session::SessionManager::for_project(&session_wd_update);
+                mgr_update.update_meta(&sid_update, |meta| {
+                    meta.reasoning_effort = eff_update;
+                    meta.thinking_budget = bud_update;
                 })
-                .is_ok()
+            })
+            .await
+            .is_ok_and(|res| res.is_ok())
             {
                 updated_meta = true;
             }
@@ -5289,6 +5613,21 @@ pub(crate) async fn live_cancel(
     let cancelled = session_id
         .as_deref()
         .is_some_and(|sid| crate::native_live::cancel_via_registry(sid).is_ok());
+    if let Some(sid) = session_id.as_deref() {
+        if let Ok(db) = crate::daemon_telemetry_db_for_cwd(None) {
+            db.record_named_event(
+                sid,
+                "cancel",
+                "live_cancel",
+                if cancelled { "cancelled" } else { "noop" },
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({ "source": "POST /live/cancel", "cancelled": cancelled }),
+            );
+        }
+    }
     Json(serde_json::json!({ "cancelled": cancelled }))
 }
 
@@ -5326,12 +5665,10 @@ pub(crate) async fn live_mcp_trust(
     };
     match jeikcode_capabilities::mcp::trust::trust_project(&working_dir) {
         Ok(()) => {
-            let new_registry = state.mcp_pool.reload_full(&working_dir).await;
-            let daemon_dir = { state.project.read().await.working_dir.clone() };
-            if working_dir == daemon_dir {
-                *state.mcp_registry.write().await = new_registry;
-            }
-            let (reloaded, deferred, ok) = (true, false, true);
+            let (reloaded, deferred) =
+                crate::reconcile_mcp_change_status(&state, false, Some(working_dir.clone()), None)
+                    .await;
+            let ok = reloaded || deferred;
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
                 working_dir: Some(jeikcode_capabilities::pathnorm::to_display(&working_dir)),
             });
@@ -5547,6 +5884,7 @@ mod tests {
         let project_cfg = McpServerConfig {
             name: "untrusted-server".to_string(),
             disabled: false,
+            description: String::new(),
             config: McpTransportConfig::Stdio {
                 command: "true".to_string(),
                 args: vec![],
@@ -6586,6 +6924,55 @@ model = "m-b"
     }
 
     #[test]
+    fn native_live_projector_unwraps_mcp_call_start_and_failure() {
+        let mut projector = NativeLiveWireProjector::default();
+        let start = jeikcode_capabilities::mcp::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolStarted {
+                call: jeikcode_kernel::tool::ToolCall {
+                    id: "mcp-1".into(),
+                    name: "mcp_call".into(),
+                    arguments:
+                        r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#
+                            .into(),
+                },
+            },
+        );
+        let wire = projector
+            .project(crate::live_hub::LiveViewEvent::Runtime(
+                CodingRuntimeEvent::Agent(start),
+            ))
+            .unwrap();
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["type"], "tool_start");
+        assert_eq!(json["name"], "mcp__rea__analyze_function");
+        assert_eq!(json["arguments"], r#"{"procedure":"main"}"#);
+
+        let failed = jeikcode_capabilities::mcp::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolResult {
+                result: jeikcode_kernel::tool::ToolResult {
+                    call_id: "mcp-1".into(),
+                    content: "MCP server failed".into(),
+                    is_error: true,
+                    images: vec![],
+                    exit_status: None,
+                    background_meta: None,
+                },
+                call: None,
+            },
+        );
+        let wire = projector
+            .project(crate::live_hub::LiveViewEvent::Runtime(
+                CodingRuntimeEvent::Agent(failed),
+            ))
+            .unwrap();
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["type"], "tool_result");
+        assert_eq!(json["name"], "mcp__rea__analyze_function");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["output"], "MCP server failed");
+    }
+
+    #[test]
     fn native_live_projector_preserves_rate_limit_fields() {
         let mut projector = NativeLiveWireProjector::default();
         let wire = projector
@@ -6829,6 +7216,34 @@ model = "m-b"
                 kind: "unknown_future_kind".into(),
             })
             .is_none());
+    }
+
+    #[test]
+    fn native_live_permission_unwraps_mcp_call_for_display_only() {
+        use jeikcode_capabilities::tools::{ApprovalRequest, APPROVAL_KIND};
+        let request = jeikcode_coding::RuntimeRequest {
+            id: 2,
+            kind: APPROVAL_KIND.into(),
+            payload: serde_json::to_value(ApprovalRequest {
+                call_id: "mcp-1".into(),
+                tool: "mcp_call".into(),
+                args: r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#
+                    .into(),
+            })
+            .unwrap(),
+            snapshot: None,
+        };
+        let wire = NativeLiveWireProjector::default()
+            .project_at_generation(
+                Some("runtime-1"),
+                1,
+                crate::live_hub::LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)),
+            )
+            .expect("approval reaches live wire");
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["tool_name"], "mcp__rea__analyze_function");
+        assert_eq!(json["arguments"], r#"{"procedure":"main"}"#);
+        assert_eq!(json["call_id"], "mcp-1");
     }
 
     #[test]

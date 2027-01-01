@@ -1,45 +1,39 @@
-## Te damos la bienvenida a la última versión de JeikCode
+## Gran lanzamiento preliminar: JeikCode v7.8.0-beta.0
 
-Para obtener la mejor experiencia, **recomendamos encarecidamente actualizar a la versión v7.7.0 o superior**.
+Esta versión preliminar clave ofrece **mayor velocidad de respuesta y menor consumo de recursos** y renueva en profundidad **la arquitectura de almacenamiento, la memoria, el ecosistema de proveedores, la fiabilidad y la seguridad**, con mejoras principales **compartidas en Windows, macOS y Linux**.
 
-Mejoras destacadas de esta versión:
+### 1. Reducción extrema de memoria: servicio principal en 20,8 MB
 
-- **Mayor estabilidad**: se corrigieron numerosos errores en WebUI, TUI y precompresión de contexto.
-- **Control compartido del terminal interactivo**: se añadió el traspaso bidireccional de la entrada entre el modelo y el usuario para agilizar las solicitudes y autorizaciones manuales.
-- **Coherencia en todo el ciclo de vida**: la sincronización de sesiones, tareas y múltiples vistas ahora comparte un estado único, impulsando la automatización, las tareas prolongadas y la concurrencia.
+![Captura real del consumo de memoria de JeikCode v7.8.0-beta.0](https://raw.githubusercontent.com/jeikl/JeikCode/beta/assets/notifications/v7-8-0-beta-0-memory.png)
 
-### Prueba real de larga duración
-
-En una prueba real con **DeepSeek-V4.1-flash-1214**, JeikCode ejecutó una tarea continua de casi **3 horas** con resultados sobresalientes y una planificación muy fluida:
-
-- aprovechó los huecos entre ejecuciones de herramientas para avanzar tareas independientes en paralelo;
-- mantuvo una excelente continuidad de la tarea tras varias rondas de compresión de contexto.
-
-### Configuración recomendada
-
-#### 1. Herramientas y tiempos de espera
-
-![Configuración recomendada de herramientas y tiempos de espera](https://raw.githubusercontent.com/jeikl/JeikCode/beta/assets/notifications/v7-7-0-timeouts.png)
-
-| Parámetro | Valor recomendado |
+| Estado | Medición real / habitual |
 | :--- | :--- |
-| Escalera de reactivación de procesos Bash | `60 s → 120 s → 240 s` |
-| Intervalo de revisión del terminal interactivo | `30 s` |
-| Tiempo de espera de encabezados de respuesta | `240 s` |
-| Tiempo de espera del primer token | `240 s` |
-| Tiempo máximo de transición de fase | `360 s` |
+| Arranque en frío del servicio principal (`jeikcode.exe`) | **`20,8 MB`** |
+| Arranque en frío de la interfaz de escritorio (`jeikcode-desktop.exe`) | **`24,9 MB`** |
+| En reposo en segundo plano | **aprox. `16–50 MB`** |
+| Conversación activa | **aprox. `170 MB`** |
 
-#### 2. Contexto y compresión
+- **Mejoras multiplataforma**: consultas bajo demanda a `models.dev` en SQLite, grafos de código aplanados y símbolos compactos, suspensión y desalojo escalonado de cachés inactivas, cachés de páginas SQLite más ligeras, IndexedDB en bloques y resaltado diferido, mejorando notablemente la compatibilidad en equipos con poca RAM.
+- **Ajustes por sistema operativo**: todas las plataformas usan por defecto el asignador nativo `System` del sistema (Windows cambia a `HeapAlloc` para evitar la retención de segmentos y mantiene `JEIKCODE_ALLOCATOR=mimalloc` como opción); macOS y Linux activan automáticamente `mmap` para SQLite con ≥ 1,5 GiB de RAM disponible.
 
-![Configuración recomendada de contexto y compresión](https://raw.githubusercontent.com/jeikl/JeikCode/beta/assets/notifications/v7-7-0-compaction.jpg)
+### 2. Renovación del almacenamiento: SQLite fragmentado y migración 12 veces más rápida
 
-| Parámetro | Valor recomendado | Vista previa 1M (entrada útil 980K) |
-| :--- | :--- | :--- |
-| Umbral estándar de compresión | `88%` | `862.4K` |
-| Anticipación de precompresión | Automático | `-48K` (inicia en `814.4K`) |
-| Umbral máximo durante la precompresión | `95%` | `931K` |
-| Espera máxima tras superar el umbral | `10 s` | — |
-| Tiempo total del resumen de compresión | `600 s` | — |
-| Proporción mínima de conversación reciente | `13%` | `≥ 127.4K` |
+- Migración de archivos JSON sueltos a una **arquitectura SQLite fragmentada** (`1 | 4 | 8` fragmentos automáticos según memoria, hasta `16` con `JEIKCODE_SQLITE_SHARDS`), junto con un depósito global de medios sin duplicados y `telemetry.db` unificado.
+- Conserva e indexa completamente eventos de compactación, reintentos, errores, advertencias, truncamientos, límites de tasa y tiempos de espera junto con las salidas de herramientas, con copia de seguridad `.tar.zst` y reversión en un clic sin pérdidas.
+- La migración paralela por lotes reduce 1.092 sesiones (2,28 GB) de **~13 minutos a ~1 minuto**, con ventana instantánea, escaneo en segundo plano, progreso lineal en streaming y advertencia al intentar salir (minimizar a la bandeja mantiene el proceso seguro).
 
-Gracias por tu apoyo y tus comentarios.
+### 3. Configuración de modelos rediseñada: 337 proveedores integrados
+
+- Nueva interfaz desacoplada de Proveedor / Protocolo / Cuenta / Endpoint con configuración en un clic, listas desplegables con búsqueda, reutilización y clonación de credenciales, indicadores multimodales, ordenación inteligente y visualización `None` cuando el razonamiento está desactivado.
+
+### 4. Fiabilidad de precompactación y seguridad reforzada
+
+- Los resúmenes de compactación pasan a `ToolChoice::Auto` con cambio automático a transcripción de texto sin herramientas ante errores 400 deterministas o llamadas repetidas, además de control de presupuesto, reintento HTTP 413 y compactación degradada al cambiar de modelo.
+- El acceso remoto incorpora reglas CIDR, TTL de tokens, rotación atómica y reinicio consciente de actividad; la aplicación de escritorio queda exenta de su propia caducidad TTL y se bloquea automáticamente si el token cambia externamente.
+
+### 5. Streaming, herramientas y mejoras de experiencia
+
+- Resuelto `#137` mediante el contrato unificado `(message_id, part_id, part_rev)`, corrigiendo la pérdida de texto, signos y saltos de línea repetidos y los fallos de renderizado del lienzo originados en el backend.
+- Mejoras en `code_explore`, `edit`, estabilidad PTY, reglas de consistencia en `System Rules.md` y API compatibles; el texto emergente de la bandeja se simplifica a `JeikCode`.
+
+Cambia al canal **Beta** en Ajustes → Actualización de software para probar `v7.8.0-beta.0`. Evita cerrar a la fuerza durante la migración del historial antiguo (puedes minimizar a la bandeja con total seguridad). ¡Gracias por tu apoyo!

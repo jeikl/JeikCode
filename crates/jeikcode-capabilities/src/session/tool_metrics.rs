@@ -8,11 +8,10 @@
 //! values after a refresh, a cold start, or from another WebUI instance.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
 
-use super::manager::{SessionManager, SessionResult, SessionStoreError};
+use super::manager::{read_jsonl_tail_lines, SessionManager, SessionResult, SessionStoreError};
 
 /// Additive record schema version (same forward-compat seam as the transcript).
 pub const TOOL_METRIC_VERSION: u32 = 1;
@@ -20,6 +19,9 @@ pub const TOOL_METRIC_VERSION: u32 = 1;
 /// Only the tail is needed: a lookup map is "last record per call wins", and a
 /// long-lived session's oldest tool calls are no longer rendered.
 pub const MAX_TOOL_METRIC_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 单个工具指标账本轮转上限（16 MiB），避免超长会话无限膨胀。
+pub const MAX_TOOL_METRIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Lifecycle state of one tool call, mirrored to the UI timing badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +104,9 @@ pub struct ToolMetricRecord {
     /// 后台任务类型（`promoted_foreground` | `detached_service`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_kind: Option<jeikcode_kernel::tool::TaskKind>,
+    /// Error summary captured when `status == ToolMetricStatus::Error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 const MAX_TARGET_HINT_CHARS: usize = 80;
@@ -109,16 +114,27 @@ const MAX_TARGET_HINT_CHARS: usize = 80;
 fn mask_inline_secret(raw: &str) -> String {
     let mut out = raw.to_string();
     for marker in ["Bearer ", "token=", "password=", "api_key=", "apikey="] {
-        let lower = out.to_ascii_lowercase();
         let needle = marker.to_ascii_lowercase();
-        if let Some(pos) = lower.find(&needle) {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel_pos) = lower_tail.find(&needle) else {
+                break;
+            };
+            let pos = search_from + rel_pos;
             let start = pos + marker.len();
+            if start > out.len() || !out.is_char_boundary(start) {
+                break;
+            }
             let end = out[start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\''))
                 .map(|off| start + off)
                 .unwrap_or(out.len());
             if end > start {
                 out.replace_range(start..end, "***");
+                search_from = start + 3;
+            } else {
+                search_from = start;
             }
         }
     }
@@ -193,6 +209,7 @@ impl ToolMetricRecord {
             round: None,
             task_id: None,
             background_kind: None,
+            error_message: None,
         }
     }
 
@@ -218,49 +235,45 @@ impl SessionManager {
     /// Append one metric line. Best-effort auxiliary data: callers must treat a
     /// failure as an observability warning, never as a turn failure.
     pub fn append_tool_metric(&self, id: &str, record: &ToolMetricRecord) -> SessionResult<()> {
+        super::manager::validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        {
+            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+                db.record_tool_metric(id, record);
+                return Ok(());
+            }
+            if super::sqlite_engine::sqlite_context_for_bucket(self.root()).is_some() {
+                return Ok(());
+            }
+        }
         let path = self.tool_metrics_path(id)?;
         let mut line = serde_json::to_vec(record).map_err(|error| SessionStoreError::Corrupt {
             kind: "tool metric record",
             message: error.to_string(),
         })?;
         line.push(b'\n');
-        self.append_jsonl_line_at(id, &path, "tool metrics", &line)
+        self.append_jsonl_rotating_at(id, &path, "tool metrics", &line, MAX_TOOL_METRIC_FILE_BYTES)
     }
 
     /// 按时序读取会话工具指标账本中的合法记录（尾部定界读取，跳过损坏或半截行）。
     pub fn read_tool_metrics_events(&self, id: &str) -> SessionResult<Vec<ToolMetricRecord>> {
-        let path = self.tool_metrics_path(id)?;
-        let mut file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(source) => return Err(SessionStoreError::Io { path, source }),
-        };
-        let len = file
-            .metadata()
-            .map_err(|source| SessionStoreError::Io {
-                path: path.clone(),
-                source,
-            })?
-            .len();
-        let start = len.saturating_sub(MAX_TOOL_METRIC_READ_BYTES);
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))
-                .map_err(|source| SessionStoreError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|source| SessionStoreError::Io { path, source })?;
-        let text = String::from_utf8_lossy(&bytes);
-        let mut out = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            // A tail read can begin mid-line; drop that first partial fragment.
-            if index == 0 && start > 0 && !line.trim_start().starts_with('{') {
-                continue;
+        super::manager::validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        {
+            let in_sqlite = super::sqlite_engine::sqlite_context_for_bucket(self.root()).is_some();
+            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+                let from_db = db.read_tool_metrics_events(id);
+                if in_sqlite || !from_db.is_empty() {
+                    return Ok(from_db);
+                }
+            } else if in_sqlite {
+                return Ok(Vec::new());
             }
-            let Ok(record) = serde_json::from_str::<ToolMetricRecord>(line) else {
+        }
+        let path = self.tool_metrics_path(id)?;
+        let mut out = Vec::new();
+        for line in read_jsonl_tail_lines(&path, MAX_TOOL_METRIC_READ_BYTES)? {
+            let Ok(record) = serde_json::from_str::<ToolMetricRecord>(&line) else {
                 continue;
             };
             if record.call_id.is_empty() {
@@ -323,5 +336,18 @@ mod tests {
         // Missing v/status deserialize to the additive defaults.
         assert_eq!(map["c1"].v, 0);
         assert_eq!(map["c1"].status, ToolMetricStatus::Running);
+    }
+
+    #[test]
+    fn mask_inline_secret_redacts_multiple_occurrences() {
+        let masked = mask_inline_secret(
+            "curl 'https://a.test?api_key=one&token=two&api_key=three' -H 'Authorization: Bearer sec1' -H 'Authorization: Bearer sec2'",
+        );
+        assert!(!masked.contains("one"));
+        assert!(!masked.contains("two"));
+        assert!(!masked.contains("three"));
+        assert!(!masked.contains("sec1"));
+        assert!(!masked.contains("sec2"));
+        assert_eq!(masked.matches("***").count(), 5);
     }
 }

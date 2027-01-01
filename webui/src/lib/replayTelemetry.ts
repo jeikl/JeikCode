@@ -356,6 +356,8 @@ export function reduceReplayContextBreakdown(
         prompt: 0,
         systemPrompt: 0,
         userPrompt: 0,
+        skillsPrompt: 0,
+        mcpPrompt: 0,
         toolDefs: 0,
         userRequest: 0,
         modelOutput: 0,

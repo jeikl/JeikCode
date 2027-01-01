@@ -9,6 +9,7 @@ on:
       - 'docs-site/**'
       - 'notifications/**'
       - 'desktop/**'
+      - 'mobile-android/**'
       - '.vscode/**'
       - 'LICENSE*'
   push:
@@ -19,6 +20,7 @@ on:
       - 'docs-site/**'
       - 'notifications/**'
       - 'desktop/**'
+      - 'mobile-android/**'
       - '.vscode/**'
       - 'LICENSE*'
   workflow_dispatch:
@@ -42,6 +44,7 @@ env:
 jobs:
   native:
     name: Native libraries (${{ matrix.os }})
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -49,7 +52,8 @@ jobs:
       matrix:
         # ubuntu 由 ci.yml 的 Rust static + contracts / daemon / libs 覆盖；
         # 这里只保留 Windows/macOS 的跨平台维度，避免同一套件在 ubuntu 跑两遍。
-        os: [windows-latest, macos-latest]
+        # 使用 macos-15（Apple Silicon）保持较高测试速度，并与发版流程（macos-latest）错开。
+        os: [windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,6 +111,7 @@ jobs:
   feature-subsets:
     # Supported reduced combinations, NOT a claim of standalone minimal features.
     name: Supported subset (${{ matrix.features }})
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -164,7 +169,7 @@ jobs:
   summary:
     name: Beta portability result
     needs: [native, feature-subsets]
-    if: always()
+    if: always() && (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

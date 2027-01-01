@@ -143,8 +143,13 @@ export interface LoginPollResponse {
 
 export interface ProviderInfo {
   name: string;
+  display_name?: string | null;
   type: string;
   model: string;
+  account?: string;
+  provider_id?: string;
+  endpoint?: string;
+  context_window_override?: number | null;
   base_url?: string;
   has_api_key: boolean;
   requires_login?: boolean;
@@ -166,6 +171,87 @@ export interface ConfigResponse {
   default_provider: string;
   default_workdir?: string;
   providers: ProviderInfo[];
+  accounts?: AccountInfo[];
+  endpoints?: EndpointInfo[];
+}
+
+export interface ProviderDescriptor {
+  id: string;
+  display_name: string;
+  default_protocol: string;
+  default_base_url?: string | null;
+  auth_kind: string;
+  api_key_env?: string | null;
+  model_source: string;
+}
+
+export interface ProtocolDescriptor {
+  id: string;
+  display_name: string;
+  provider_type: string;
+}
+
+export interface ProviderCatalog {
+  providers: ProviderDescriptor[];
+  protocols: ProtocolDescriptor[];
+}
+
+export interface AccountInfo {
+  id: string;
+  provider?: string;
+  type: string;
+  protocol?: string;
+  default_endpoint?: string;
+  base_url?: string;
+  has_api_key: boolean;
+  skip_tls_verify?: boolean;
+}
+
+export interface EndpointInfo {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string | null;
+}
+
+export interface ProviderSetupAccount {
+  id: string;
+  provider?: string;
+  protocol?: string;
+  api_key?: string;
+  base_url?: string;
+}
+
+export interface ProviderSetupEndpoint {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string;
+}
+
+export interface ProviderSetupModel {
+  name: string;
+  model: string;
+  endpoint?: string;
+  account?: string;
+  context_window?: number;
+  max_tokens?: number;
+}
+
+export interface ProviderSetupRequest {
+  account: ProviderSetupAccount;
+  endpoints?: ProviderSetupEndpoint[];
+  models?: ProviderSetupModel[];
+  set_default?: boolean;
+}
+
+export interface ProviderSetupResult {
+  account_id: string;
+  endpoint_ids: string[];
+  model_ids: string[];
+  default_model?: string;
 }
 
 export interface ProvidersResponse {
@@ -177,6 +263,8 @@ export interface CreateProviderRequest {
   name: string;
   type: string;
   model: string;
+  account?: string;
+  endpoint?: string;
   api_key?: string;
   base_url?: string;
   user_agent?: string;
@@ -194,6 +282,9 @@ export interface CreateProviderRequest {
 export interface PatchProviderRequest {
   type?: string;
   model?: string;
+  account?: string;
+  endpoint?: string | null;
+  clear_context_window?: boolean;
   api_key?: string | null;
   clear_api_key?: boolean;
   base_url?: string | null;

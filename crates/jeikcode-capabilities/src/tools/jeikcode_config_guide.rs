@@ -26,9 +26,9 @@ const DOC_MODELS: &str = include_str!("../../assets/teaches/02_models_and_provid
 const DOC_MCP_SKILLS: &str = include_str!("../../assets/teaches/03_mcp_and_skills.md");
 const DOC_THESAURUS: &str = include_str!("../../assets/teaches/04_thesaurus_and_retrieval.md");
 const DOC_TOOLS: &str = include_str!("../../assets/teaches/05_tools_and_timeouts.md");
-const DOC_DIRECTORIES: &str = include_str!("../../assets/teaches/06_directories_and_system.md");
 const DOC_PROJECT: &str = include_str!("../../assets/teaches/07_project_constraints_and_rules.md");
 const DOC_UPDATES: &str = include_str!("../../assets/teaches/08_updates_and_releases.md");
+const DOC_SESSION: &str = include_str!("../../assets/teaches/09_session_diagnostics.md");
 
 const DOC_OVERVIEW_EN: &str = include_str!("../../assets/teaches/en/00_overview_index.md");
 const DOC_PROMPTS_EN: &str = include_str!("../../assets/teaches/en/01_prompts_and_context.md");
@@ -37,11 +37,10 @@ const DOC_MCP_SKILLS_EN: &str = include_str!("../../assets/teaches/en/03_mcp_and
 const DOC_THESAURUS_EN: &str =
     include_str!("../../assets/teaches/en/04_thesaurus_and_retrieval.md");
 const DOC_TOOLS_EN: &str = include_str!("../../assets/teaches/en/05_tools_and_timeouts.md");
-const DOC_DIRECTORIES_EN: &str =
-    include_str!("../../assets/teaches/en/06_directories_and_system.md");
 const DOC_PROJECT_EN: &str =
     include_str!("../../assets/teaches/en/07_project_constraints_and_rules.md");
 const DOC_UPDATES_EN: &str = include_str!("../../assets/teaches/en/08_updates_and_releases.md");
+const DOC_SESSION_EN: &str = include_str!("../../assets/teaches/en/09_session_diagnostics.md");
 
 #[derive(Default)]
 pub struct JeikcodeConfigTool;
@@ -102,16 +101,12 @@ impl JeikcodeConfigTool {
                 self.load_document("03_mcp_and_skills.md", DOC_MCP_SKILLS_EN, true),
             );
             map.insert(
-                "thesaurus",
+                "codeexplore",
                 self.load_document("04_thesaurus_and_retrieval.md", DOC_THESAURUS_EN, true),
             );
             map.insert(
                 "tools",
                 self.load_document("05_tools_and_timeouts.md", DOC_TOOLS_EN, true),
-            );
-            map.insert(
-                "directories",
-                self.load_document("06_directories_and_system.md", DOC_DIRECTORIES_EN, true),
             );
             map.insert(
                 "project",
@@ -120,6 +115,10 @@ impl JeikcodeConfigTool {
             map.insert(
                 "updates",
                 self.load_document("08_updates_and_releases.md", DOC_UPDATES_EN, true),
+            );
+            map.insert(
+                "session",
+                self.load_document("09_session_diagnostics.md", DOC_SESSION_EN, true),
             );
         } else {
             map.insert(
@@ -139,16 +138,12 @@ impl JeikcodeConfigTool {
                 self.load_document("03_mcp_and_skills.md", DOC_MCP_SKILLS, false),
             );
             map.insert(
-                "thesaurus",
+                "codeexplore",
                 self.load_document("04_thesaurus_and_retrieval.md", DOC_THESAURUS, false),
             );
             map.insert(
                 "tools",
                 self.load_document("05_tools_and_timeouts.md", DOC_TOOLS, false),
-            );
-            map.insert(
-                "directories",
-                self.load_document("06_directories_and_system.md", DOC_DIRECTORIES, false),
             );
             map.insert(
                 "project",
@@ -157,6 +152,10 @@ impl JeikcodeConfigTool {
             map.insert(
                 "updates",
                 self.load_document("08_updates_and_releases.md", DOC_UPDATES, false),
+            );
+            map.insert(
+                "session",
+                self.load_document("09_session_diagnostics.md", DOC_SESSION, false),
             );
         }
         map
@@ -184,7 +183,7 @@ impl Tool for JeikcodeConfigTool {
     }
 
     fn description(&self) -> &str {
-        "Manage JeikCode configuration: query guide documents or hot-reload all configurations in the active session. Querying currently mounted MCP servers or skills is not supported as they are already available in the context."
+        "Configure JeikCode itself (code graph, mirrors, updates, models, MCP, skills, prompts, etc.), hot-reload configs, or learn how to query JeikCode session history. Call only when the user explicitly asks to configure, asks how to configure, or asks to investigate a session issue; for ordinary questions, answer directly from mounted tool info and conversation context."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -203,21 +202,12 @@ impl Tool for JeikcodeConfigTool {
                         "overview",
                         "prompts",
                         "models",
-                        "providers",
                         "mcp",
-                        "skills",
-                        "thesaurus",
-                        "cilin",
+                        "codeexplore",
                         "tools",
-                        "timeouts",
-                        "directories",
-                        "files",
                         "project",
-                        "constraints",
-                        "rules",
                         "updates",
-                        "upgrade",
-                        "release",
+                        "session",
                         "all"
                     ],
                     "default": "overview",
@@ -293,15 +283,18 @@ impl Tool for JeikcodeConfigTool {
             "prompts" => topic_map.get("prompts").cloned().unwrap_or_default(),
             "models" | "providers" => topic_map.get("models").cloned().unwrap_or_default(),
             "mcp" | "skills" => topic_map.get("mcp_skills").cloned().unwrap_or_default(),
-            "thesaurus" | "cilin" => topic_map.get("thesaurus").cloned().unwrap_or_default(),
+            "codeexplore" | "thesaurus" | "cilin" => {
+                topic_map.get("codeexplore").cloned().unwrap_or_default()
+            }
             "tools" | "timeouts" => topic_map.get("tools").cloned().unwrap_or_default(),
-            "directories" | "files" => topic_map.get("directories").cloned().unwrap_or_default(),
+            "directories" | "files" => topic_map.get("overview").cloned().unwrap_or_default(),
             "project" | "constraints" | "rules" => {
                 topic_map.get("project").cloned().unwrap_or_default()
             }
             "updates" | "upgrade" | "release" => {
                 topic_map.get("updates").cloned().unwrap_or_default()
             }
+            "session" => topic_map.get("session").cloned().unwrap_or_default(),
             "all" => {
                 let mut combined = String::new();
                 let docs = if is_english {
@@ -337,11 +330,6 @@ impl Tool for JeikcodeConfigTool {
                             DOC_TOOLS_EN,
                         ),
                         (
-                            "06_directories_and_system.md",
-                            "06_directories_and_system.md",
-                            DOC_DIRECTORIES_EN,
-                        ),
-                        (
                             "07_project_constraints_and_rules.md",
                             "07_project_constraints_and_rules.md",
                             DOC_PROJECT_EN,
@@ -350,6 +338,11 @@ impl Tool for JeikcodeConfigTool {
                             "08_updates_and_releases.md",
                             "08_updates_and_releases.md",
                             DOC_UPDATES_EN,
+                        ),
+                        (
+                            "09_session_diagnostics.md",
+                            "09_session_diagnostics.md",
+                            DOC_SESSION_EN,
                         ),
                     ]
                 } else {
@@ -381,11 +374,6 @@ impl Tool for JeikcodeConfigTool {
                             DOC_TOOLS,
                         ),
                         (
-                            "06_directories_and_system.md",
-                            "06_directories_and_system.md",
-                            DOC_DIRECTORIES,
-                        ),
-                        (
                             "07_project_constraints_and_rules.md",
                             "07_project_constraints_and_rules.md",
                             DOC_PROJECT,
@@ -394,6 +382,11 @@ impl Tool for JeikcodeConfigTool {
                             "08_updates_and_releases.md",
                             "08_updates_and_releases.md",
                             DOC_UPDATES,
+                        ),
+                        (
+                            "09_session_diagnostics.md",
+                            "09_session_diagnostics.md",
+                            DOC_SESSION,
                         ),
                     ]
                 };
@@ -408,29 +401,29 @@ impl Tool for JeikcodeConfigTool {
                 if is_english {
                     format!(
                         "Unknown topic `{topic_req}`. Available topics:\n\
-                         - `overview`: Navigation index and topic taxonomy\n\
+                         - `overview`: Topic guide\n\
                          - `prompts`: Pure Markdown blocks (`prompts/*.md`, `order.json`), built-in `Environment`, and `preferences/user-wrap.md`\n\
                          - `models`: `config.toml` accounts, models, reasoning effort/history, tokens\n\
                          - `mcp` / `skills`: MCP servers, Skills structure, plugin market\n\
-                         - `thesaurus`: Cilin bilingual code search dictionaries and accuracy tuning\n\
+                         - `codeexplore`: CodeExplore code graph initialization, multi-repo guidance, and bilingual thesaurus\n\
                          - `tools`: Bash timeouts, output fold preview, coding round caps\n\
-                         - `directories`: Full directory and file layout of `~/.jeikcode`\n\
                          - `project`: Project constraints (`preferences/AGENTS.md`, AGENTS.md, rules.md, glossary.md, dbwords.md)\n\
                          - `updates` / `upgrade`: Default update endpoints, manifest schema, self-update and cross-compilation release workflow\n\
+                         - `session`: Session SQLite shard lookup and core tables/columns\n\
                          - `all`: Complete comprehensive guide."
                     )
                 } else {
                     format!(
                         "未知主题 `{topic_req}`。可选主题：\n\
-                         - `overview`: 导航索引与各模块速查\n\
+                         - `overview`: 专题指引\n\
                          - `prompts`: 纯 Markdown 提示词块（`prompts/*.md`、`order.json`）、内置 `Environment` 与 `preferences/user-wrap.md`\n\
                          - `models`: `config.toml` 账号、模型、思考强度与历史回传、Token 限制\n\
                          - `mcp` / `skills`: MCP 外部工具、Skills 规范、插件市场\n\
-                         - `thesaurus`: 词林中英双语代码检索词库与准确度调优\n\
+                         - `codeexplore`: CodeExplore 代码图谱初始化、多仓库指引与词林配置\n\
                          - `tools`: Bash 超时、工具输出折叠、编码轮次上限\n\
-                         - `directories`: `~/.jeikcode` 完整目录结构与文件清单\n\
                          - `project`: 项目约束（`preferences/AGENTS.md`、AGENTS.md、rules.md、glossary.md、dbwords.md）\n\
                          - `updates` / `upgrade`: 默认更新源、清单格式、自升级与发版流程\n\
+                         - `session`: 会话 SQLite 分片定位与核心表字段\n\
                          - `all`: 完整配置指南汇总。"
                     )
                 }
@@ -466,10 +459,10 @@ mod tests {
         let res = tool.execute(r#"{"topic":"overview"}"#, &ctx).await;
         assert!(!res.is_error);
         assert!(
-            res.content.contains("JeikCode 配置知识库导航索引")
+            res.content.contains("JeikCode 配置总览与目录索引")
                 || res
                     .content
-                    .contains("Configuration Knowledge Base Overview Index")
+                    .contains("Configuration Overview and Directory Index")
         );
         assert!(res.content.contains("prompts"));
         assert!(res.content.contains("models"));
@@ -539,9 +532,9 @@ mod tests {
         };
         let res = tool.execute(r#"{"topic":"directories"}"#, &ctx).await;
         assert!(!res.is_error);
-        assert!(res.content.contains("prompts/"));
-        assert!(res.content.contains("thesaurus/"));
-        assert!(res.content.contains("config.toml"));
+        assert!(res.content.contains("prompts"));
+        assert!(res.content.contains("models"));
+        assert!(res.content.contains("session"));
     }
 
     #[tokio::test]
@@ -559,6 +552,42 @@ mod tests {
         assert!(res.content.contains("JEIKCODE.md"));
         assert!(res.content.contains("dbwords.md"));
         assert!(res.content.contains("glossary.md"));
+    }
+
+    #[tokio::test]
+    async fn guide_tool_codeexplore_topic_returns_init_and_thesaurus() {
+        let tool = JeikcodeConfigGuideTool::new();
+        let ctx = ToolContext {
+            working_dir: PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::noop(),
+            requester: None,
+        };
+        let res = tool.execute(r#"{"topic":"codeexplore"}"#, &ctx).await;
+        assert!(!res.is_error);
+        assert!(res.content.contains("jeikcode init --force"));
+        assert!(res.content.contains("thesaurus"));
+
+        let legacy = tool.execute(r#"{"topic":"thesaurus"}"#, &ctx).await;
+        assert!(!legacy.is_error);
+        assert_eq!(res.content, legacy.content);
+    }
+
+    #[tokio::test]
+    async fn guide_tool_session_topic_returns_diagnostics_map() {
+        let tool = JeikcodeConfigGuideTool::new();
+        let ctx = ToolContext {
+            working_dir: PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::noop(),
+            requester: None,
+        };
+        let res = tool.execute(r#"{"topic":"session"}"#, &ctx).await;
+        assert!(!res.is_error);
+        assert!(res.content.contains("JEIKCODE_HOME_WIN"));
+        assert!(res.content.contains("jeikcode storage inspect"));
+        assert!(res.content.contains("root_session_id"));
+        assert!(res.content.contains("display_log"));
     }
 
     #[tokio::test]
@@ -587,7 +616,6 @@ mod tests {
         assert!(DOC_MCP_SKILLS.contains("jeikcode mcp add"));
         assert!(DOC_MCP_SKILLS.contains("/skills"));
         assert!(DOC_OVERVIEW.contains("jeikcode_config"));
-        assert!(DOC_OVERVIEW.contains("jeikcode mcp add"));
 
         // English assets parity
         assert!(DOC_MCP_SKILLS_EN.contains("jeikcode_config"));
@@ -596,7 +624,6 @@ mod tests {
         assert!(DOC_MCP_SKILLS_EN.contains("jeikcode mcp add"));
         assert!(DOC_MCP_SKILLS_EN.contains("/skills"));
         assert!(DOC_OVERVIEW_EN.contains("jeikcode_config"));
-        assert!(DOC_OVERVIEW_EN.contains("jeikcode mcp add"));
     }
 
     #[test]
@@ -629,14 +656,14 @@ mod tests {
         assert!(!res_en.is_error);
         assert!(res_en
             .content
-            .contains("Configuration Knowledge Base Overview Index"));
+            .contains("Configuration Overview and Directory Index"));
 
         // Explicit Chinese
         let res_zh = tool
             .execute(r#"{"topic":"overview","lang":"zh"}"#, &ctx)
             .await;
         assert!(!res_zh.is_error);
-        assert!(res_zh.content.contains("JeikCode 配置知识库导航索引"));
+        assert!(res_zh.content.contains("JeikCode 配置总览与目录索引"));
 
         // Topic prompts in English
         let res_prompts_en = tool
@@ -698,18 +725,18 @@ mod tests {
             DOC_MCP_SKILLS,
             DOC_THESAURUS,
             DOC_TOOLS,
-            DOC_DIRECTORIES,
             DOC_PROJECT,
             DOC_UPDATES,
+            DOC_SESSION,
             DOC_OVERVIEW_EN,
             DOC_PROMPTS_EN,
             DOC_MODELS_EN,
             DOC_MCP_SKILLS_EN,
             DOC_THESAURUS_EN,
             DOC_TOOLS_EN,
-            DOC_DIRECTORIES_EN,
             DOC_PROJECT_EN,
             DOC_UPDATES_EN,
+            DOC_SESSION_EN,
         ];
         for doc in docs {
             for forbidden in [

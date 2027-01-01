@@ -70,6 +70,9 @@ mod tests {
             compat: Default::default(),
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }

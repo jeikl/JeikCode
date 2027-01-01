@@ -18,8 +18,8 @@ pub const TIPS: &[Tip] = &[
         desc: Msg::WelcomeTipProvider,
     },
     Tip {
-        cmd: "/modelsadd",
-        desc: Msg::WelcomeTipProvider,
+        cmd: "/models",
+        desc: Msg::WelcomeTipModels,
     },
     Tip {
         cmd: "/tokens",
@@ -86,7 +86,7 @@ mod tests {
             cmds,
             vec![
                 "/provider",
-                "/modelsadd",
+                "/models",
                 "/tokens",
                 "/webui",
                 "/new",

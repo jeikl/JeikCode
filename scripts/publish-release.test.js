@@ -250,6 +250,67 @@ test('resolveDesktopCompat reads min_shell_version and buildDesktopManifest coll
     assert.equal(manifest.platforms['darwin-aarch64'], undefined);
     assert.equal(manifest.installers['darwin-arm64-app'].size, 13);
     assert.equal(manifest.installers['linux-x64-deb'].filename, 'JeikCode.Desktop_7.5.3_amd64.deb');
+
+    const secondaryDist = path.join(root, 'desktop-dist-secondary');
+    fs.mkdirSync(secondaryDist, { recursive: true });
+    fs.writeFileSync(path.join(secondaryDist, 'JeikCode.Desktop_x64.app.tar.gz'), 'mac-x64');
+    fs.writeFileSync(path.join(secondaryDist, 'JeikCode.Desktop_x64.app.tar.gz.sig'), 'sig-mac-x64');
+    const mergedDesktop = buildDesktopManifest({
+      tag: 'v7.5.3',
+      distDir: secondaryDist,
+      repo: 'jeikl/JeikCode',
+      existingManifest: manifest,
+    });
+    assert.equal(mergedDesktop.pub_date, '2026-11-20T09:50:00Z');
+    assert.equal(mergedDesktop.installers['linux-x64-deb'].filename, 'JeikCode.Desktop_7.5.3_amd64.deb');
+    assert.equal(mergedDesktop.installers['darwin-x64-app'].size, 7);
+    assert.equal(mergedDesktop.platforms['windows-x86_64'].signature, 'sig-win');
+    assert.equal(mergedDesktop.platforms['darwin-x86_64'].signature, 'sig-mac-x64');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('staged publish supports primary-first creation and secondary manifest merging', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jeik-staged-publish-'));
+  try {
+    const tag = 'v7.8.0-beta.3';
+    const primaryDist = path.join(root, 'dist-primary');
+    const secondaryDist = path.join(root, 'dist-secondary');
+    fs.mkdirSync(primaryDist);
+    fs.mkdirSync(secondaryDist);
+
+    const primaryTargets = ['linux-arm64', 'linux-x64', 'windows-x64'];
+    for (const target of primaryTargets) {
+      fs.writeFileSync(path.join(primaryDist, assetName(tag, target)), target);
+    }
+    publish({
+      root,
+      distDir: primaryDist,
+      tag,
+      date: '2026-12-30',
+      commits: [],
+      requireTargets: primaryTargets,
+    });
+    const primaryManifestPath = path.join(primaryDist, 'latest.json');
+    const primaryManifest = JSON.parse(fs.readFileSync(primaryManifestPath, 'utf8'));
+    assert.deepEqual(Object.keys(primaryManifest.binaries).sort(), primaryTargets.slice().sort());
+    assert.ok(fs.existsSync(path.join(root, 'release_notes.md')));
+
+    fs.writeFileSync(path.join(secondaryDist, assetName(tag, 'windows-arm64')), 'windows-arm64');
+    publish({
+      root,
+      distDir: secondaryDist,
+      tag,
+      requireTargets: ['windows-arm64'],
+      mergeManifestPath: primaryManifestPath,
+    });
+    const mergedPath = path.join(secondaryDist, 'latest.json');
+    const merged = JSON.parse(fs.readFileSync(mergedPath, 'utf8'));
+    assert.equal(merged.released_at, '2026-12-30');
+    assert.equal(Object.keys(merged.binaries).length, 4);
+    assert.equal(merged.binaries['windows-x64'].size, Buffer.byteLength('windows-x64'));
+    assert.equal(merged.binaries['windows-arm64'].size, Buffer.byteLength('windows-arm64'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

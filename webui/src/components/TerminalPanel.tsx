@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
+import { Pencil } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -1242,14 +1243,14 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
                 <button
                   type="button"
                   class="terminal-shell-menu-item terminal-close-all-danger"
-                  style={{ color: '#ef4444', display: 'flex', alignItems: 'center', gap: '6px' }}
+                  style={{ color: 'var(--app-error-foreground)', display: 'flex', alignItems: 'center', gap: '6px' }}
                   onClick={() => {
                     setShellDropdownOpen(false);
                     closeAllTabs();
                   }}
                   title={t('terminal.closeAll') || '关闭所有标签 (终止全部任务)'}
                 >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--app-error-foreground)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polyline points="3 6 5 6 21 6" />
                     <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                     <line x1="10" y1="11" x2="10" y2="17" />
@@ -1267,7 +1268,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
             onClick={toggleScratchpad}
             title={t('terminal.scratchpad')}
           >
-            ✎
+            <Pencil size={13.5} strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
       </div>

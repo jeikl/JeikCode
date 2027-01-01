@@ -142,9 +142,9 @@ struct ReviewArgs {
     /// tools are unaffected. Default: web_search stays available.
     #[arg(long)]
     no_web: bool,
-    /// Mount the code-graph tools (repo_map/code_explore) only when the repo has AT
-    /// MOST this many git-tracked indexable source files; above it they're dropped (grep-only),
-    /// since their O(repo) tree-sitter graph build blows the wall-clock budget on huge repos for
+    /// Mount the code-graph tool (code_explore) only when the repo has AT
+    /// MOST this many git-tracked indexable source files; above it it's dropped (grep-only),
+    /// since its O(repo) tree-sitter graph build blows the wall-clock budget on huge repos for
     /// no measured quality gain. Omit ⇒ UNLIMITED (always mount — bare-CLI default). Engineering
     /// callers reviewing huge repos (e.g. a kernel on NFS) set e.g. `--graph-max-files 8000`.
     /// Pass `0` to never mount the graph (force grep-only).
@@ -601,11 +601,22 @@ impl ReviewRun {
                     tool_hint(&call.name, &call.arguments)
                 );
             }
-            AgentEvent::ToolResult { result } => {
-                let name = call_names
-                    .get(&result.call_id)
-                    .map(String::as_str)
-                    .unwrap_or("tool");
+            AgentEvent::ToolResult { result, call } => {
+                let name = match (
+                    call_names.get(&result.call_id).map(String::as_str),
+                    call.as_ref(),
+                ) {
+                    (Some(started_name), _) => started_name,
+                    (None, Some(call)) => {
+                        eprintln!(
+                            "  → {} {}",
+                            call.name,
+                            tool_hint(&call.name, &call.arguments)
+                        );
+                        call.name.as_str()
+                    }
+                    (None, None) => "tool",
+                };
                 let mark = if result.is_error { "✗" } else { "✓" };
                 eprintln!(
                     "    {mark} {name} ({} chars)",

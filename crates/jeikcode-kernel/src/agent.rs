@@ -1367,6 +1367,7 @@ enum CallPlan {
     /// A ready-to-apply result: mode-B stub, middleware `blocked:` error, or an
     /// unknown/unmounted-tool error. Applied verbatim in Phase ③ (no execute).
     Result {
+        call: crate::tool::ToolCall,
         result: ToolResult,
         terminate_turn: bool,
         priority: i32,
@@ -1542,15 +1543,20 @@ fn fan_out_coalesced_results(
                 cloned.result.call_id = call.id.clone();
                 // 合流调用未独立执行，保留自身 inflight 计时口径，不复用 leader 的真实耗时。
                 cloned.timing = None;
-                if !cloned.result.is_error {
-                    let leader_id = match &plans[*leader_idx] {
-                        CallPlan::Execute {
-                            call: leader_call, ..
-                        } => leader_call.id.as_str(),
-                        _ => "earlier call",
-                    };
+                let leader_id = match &plans[*leader_idx] {
+                    CallPlan::Execute {
+                        call: leader_call, ..
+                    } => leader_call.id.as_str(),
+                    _ => "earlier call",
+                };
+                if cloned.result.is_error {
                     cloned.result.content = format!(
-                        "coalesced with {leader_id} (same-file edits applied together)\n{}",
+                        "coalesced with {leader_id} (merged batch failed together)\n{}",
+                        cloned.result.content
+                    );
+                } else {
+                    cloned.result.content = format!(
+                        "coalesced with {leader_id} (merged batch applied together)\n{}",
                         cloned.result.content
                     );
                 }
@@ -2172,7 +2178,7 @@ impl Agent {
         while let Some(ev) = handle.events.recv().await {
             match ev {
                 AgentEvent::TextDelta(t) => outcome.text.push_str(&t),
-                AgentEvent::ToolResult { result } => outcome.tool_results.push(result),
+                AgentEvent::ToolResult { result, .. } => outcome.tool_results.push(result),
                 AgentEvent::Request { id, kind, payload } => {
                     let value = policy.decide(&kind, &payload);
                     let _ = handle.commands.send(AgentCommand::Respond { id, value });
@@ -2444,6 +2450,7 @@ impl RunningAgent {
             raw_ctx_window: raw_window,
             anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
             runtime_config: Some(rt_cfg),
+            downshift_provider: None,
         };
         let _ = self.compaction.maybe_start_precompute(&view);
     }
@@ -2665,7 +2672,12 @@ impl RunningAgent {
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, &trigger);
         let pinned = self.provider.pinned_snapshot();
-        let raw_window = if pinned.context_window > 0 {
+        // 热切排队尚未 apply_pending() 时，`context_window()` / `effective_model_name()` 已指向新目标模型，
+        // 而 `downshift_snapshot(raw_window)` 会保留旧大窗口模型供 ModelDownshift 先执行压缩。
+        let live_window = self.provider.context_window();
+        let raw_window = if live_window > 0 {
+            live_window
+        } else if pinned.context_window > 0 {
             pinned.context_window
         } else {
             convo
@@ -2673,6 +2685,10 @@ impl RunningAgent {
                 .map(|m| m.ctx_window)
                 .unwrap_or(ctx_window)
         };
+        let target_model_name = self.provider.effective_model_name();
+        let target_provider_scope = self.provider.provider_scope();
+        let downshift_provider = self.provider.downshift_snapshot(raw_window);
+        let downshift_prev_window = downshift_provider.as_ref().map(|p| p.context_window);
         let wire_messages = convo.model_history();
         let history_before_est = crate::message::estimate_history_tokens(&convo.messages) as usize;
         let tool_defs = self.tools.defs();
@@ -2687,7 +2703,9 @@ impl RunningAgent {
         let eff_threshold = self.effective_compact_threshold();
         // The view borrows `&convo.messages`; confine that borrow to this block so
         // it is released before the &mut apply below.
-        let mut plan = {
+        let compaction_wall_started = std::time::Instant::now();
+        let mut started_emitted = false;
+        let (mut plan, plan_ms) = {
             let view = CompactionView {
                 messages: &convo.messages,
                 trigger,
@@ -2703,24 +2721,31 @@ impl RunningAgent {
                 wire_messages: Some(&wire_messages),
                 tools: &tool_defs,
                 chat_options: Some(&effective_options),
-                model_id: &pinned.model_name,
-                provider_scope: &pinned.provider_scope,
+                model_id: &target_model_name,
+                provider_scope: &target_provider_scope,
                 raw_ctx_window: raw_window,
                 anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
                 runtime_config: runtime_cfg,
+                downshift_provider,
             };
             // 仅在前端配置为 `precompute`（预压缩）模式且命中已就绪暂存（0ms 瞬换）时
             // 跳过 `CompactionStarted` 避免前端闪烁；`legacy` 模式完全保持原生广播。
+            // 注意：纯本地 `tier1_cold_fold` 暂保留 `CompactionStarted`，配合下方精确打点定位耗时。
             let skip_started =
                 self.is_precompute_mode() && self.compaction.has_ready_precompute(&view);
             if !skip_started {
+                started_emitted = true;
                 self.rt.emit(AgentEvent::CompactionStarted {
                     trigger: trigger_for_event.clone(),
                 });
             }
-            self.compaction.plan(&view).await
+            let plan_started = std::time::Instant::now();
+            let planned = self.compaction.plan(&view).await;
+            let elapsed_ms = plan_started.elapsed().as_millis() as u64;
+            (planned, elapsed_ms)
         };
         let mut plan_metrics = plan.metrics.take();
+        let blocked_notice = plan.blocked_notice.take();
         let consumed_precompute = plan.consumed_precompute;
         let commit_started_at = std::time::Instant::now();
         // Prepare the complete next conversation without changing the live state.
@@ -2728,36 +2753,51 @@ impl RunningAgent {
         // still has exclusive ownership; only a successful save unlocks the final,
         // infallible ownership move below. Auto/overflow compaction keeps its
         // existing turn-owned persistence path.
+        let prepare_started = std::time::Instant::now();
         let prepared = convo.prepare_plan(plan, floor);
+        let prepare_ms = prepare_started.elapsed().as_millis() as u64;
         let report = prepared.report();
         let mut snapshot = None;
+        let mut checkpoint_save_ms = 0u64;
+        let mut pre_compaction_ms = 0u64;
         let pre_compact_anchor = Self::last_visible_anchor(convo);
         if report.committed {
             let Some(candidate) = prepared.candidate() else {
+                let err = CompactionCheckpointError::new(
+                    "committed compaction did not produce a candidate",
+                );
+                self.hooks
+                    .on_compaction_failed(&trigger_for_event, &err.to_string(), ctx)
+                    .await;
                 self.rt.emit(AgentEvent::CompactionFailed {
                     trigger: trigger_for_event,
-                    error: CompactionCheckpointError::new(
-                        "committed compaction did not produce a candidate",
-                    ),
+                    error: err,
                 });
                 return None;
             };
             let candidate_snapshot = self.capture_snapshot(candidate);
             if let Some(checkpoint) = &self.compaction_checkpoint {
+                let cp_started = std::time::Instant::now();
                 if let Err(error) = checkpoint.save(&candidate_snapshot) {
+                    self.hooks
+                        .on_compaction_failed(&trigger_for_event, &error.to_string(), ctx)
+                        .await;
                     self.rt.emit(AgentEvent::CompactionFailed {
                         trigger: trigger_for_event,
                         error,
                     });
                     return None;
                 }
+                checkpoint_save_ms = cp_started.elapsed().as_millis() as u64;
             }
             snapshot = Some(candidate_snapshot);
             // 裁减 convo.messages 之前先把本轮已有消息与缓冲通知刷入显示账本，
             // 防止早期轮次的因果锚点在压缩后从工作集里消失。
+            let pre_hook_started = std::time::Instant::now();
             self.hooks
                 .pre_compaction(convo, &trigger_for_event, ctx)
                 .await;
+            pre_compaction_ms = pre_hook_started.elapsed().as_millis() as u64;
         }
 
         let report = convo.commit_prepared(prepared);
@@ -2835,18 +2875,61 @@ impl RunningAgent {
                 severity: NoticeSeverity::Info,
                 status: NoticeStatus::Settled,
                 revision: 1,
-                text: i18n::format_compaction_mark(
-                    report.removed,
-                    est_before,
-                    est_after,
-                    fold_reason,
-                ),
+                text: {
+                    let base = i18n::format_compaction_mark(
+                        report.removed,
+                        est_before,
+                        est_after,
+                        fold_reason,
+                    );
+                    if let (Some(ref m), Some(prev_window)) = (&plan_metrics, downshift_prev_window)
+                    {
+                        if m.summary_mode == "model_downshift" {
+                            format!(
+                                "{base} · {}",
+                                i18n::format_compaction_model_downshift_note(
+                                    prev_window,
+                                    raw_window,
+                                )
+                            )
+                        } else {
+                            base
+                        }
+                    } else {
+                        base
+                    }
+                },
                 anchor_message_id: pre_compact_anchor,
                 anchor_part_id: None,
                 turn_id: ctx.map(|c| c.turn_id),
                 persist: true,
             };
-            self.hooks.post_compaction(&report, &notice, ctx).await;
+            let post_hook_started = std::time::Instant::now();
+            self.hooks
+                .post_compaction(&report, &notice, plan_metrics.as_ref(), ctx)
+                .await;
+            let post_compaction_ms = post_hook_started.elapsed().as_millis() as u64;
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = now_epoch_ms(),
+                lifecycle = "compaction_timing",
+                status = "succeeded",
+                epoch = report.epoch_after,
+                stage = plan_metrics
+                    .as_ref()
+                    .map(|m| m.stage.as_str())
+                    .unwrap_or(""),
+                started_emitted,
+                plan_ms,
+                prepare_ms,
+                checkpoint_save_ms,
+                pre_compaction_ms,
+                commit_ms = plan_metrics.as_ref().map(|m| m.commit_ms).unwrap_or(0),
+                post_compaction_ms,
+                pre_emit_total_ms = compaction_wall_started.elapsed().as_millis() as u64,
+                anchor_message_id = notice.anchor_message_id.as_deref().unwrap_or(""),
+                "compaction phase timing before Compacted emit"
+            );
             post_compact_notice = Some(notice);
         }
         let compacted_prompt_tokens = if report.committed {
@@ -2879,7 +2962,25 @@ impl RunningAgent {
             snapshot,
             metrics: plan_metrics,
         });
+        if report.committed || started_emitted {
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = now_epoch_ms(),
+                lifecycle = "compaction_event_emitted",
+                status = if report.committed {
+                    "succeeded"
+                } else {
+                    "noop"
+                },
+                epoch = report.epoch_after,
+                started_emitted,
+                total_ms = compaction_wall_started.elapsed().as_millis() as u64,
+                "compaction AgentEvent::Compacted emitted"
+            );
+        }
         if let Some(notice) = post_compact_notice {
+            self.rt.emit(AgentEvent::SystemNotice(notice));
+        } else if let Some(notice) = blocked_notice {
             self.rt.emit(AgentEvent::SystemNotice(notice));
         }
         Some(report)
@@ -3091,6 +3192,7 @@ impl RunningAgent {
                     text,
                     images,
                     context,
+                    message_id,
                 } => {
                     let shutdown = self
                         .process_send_message(
@@ -3102,7 +3204,7 @@ impl RunningAgent {
                                 kind: PromptKind::User,
                                 text,
                                 images,
-                                message_id: None,
+                                message_id,
                                 synthetic_context: Some(context),
                                 context_system_event: None,
                                 extra_context_system_events: Vec::new(),
@@ -3380,6 +3482,11 @@ impl RunningAgent {
             .then(|| explicit_display_text.unwrap_or_else(|| text.clone()));
         if is_turn_boundary {
             if let Err(reason) = self.hooks.user_prompt_submit(&mut text).await {
+                let reject_ctx = TurnCtx {
+                    session_id: self.session_id.clone(),
+                    ..Default::default()
+                };
+                self.hooks.on_prompt_rejected(&reason, &reject_ctx).await;
                 self.rt.emit(AgentEvent::Error {
                     message: format!("prompt rejected: {reason}"),
                     http_status: None,
@@ -3844,6 +3951,7 @@ impl RunningAgent {
                     text,
                     images,
                     context,
+                    message_id,
                 } => {
                     if self
                         .process_send_message(
@@ -3855,7 +3963,7 @@ impl RunningAgent {
                                 kind: PromptKind::User,
                                 text,
                                 images,
-                                message_id: None,
+                                message_id,
                                 synthetic_context: Some(context),
                                 context_system_event: None,
                                 extra_context_system_events: Vec::new(),
@@ -4155,6 +4263,10 @@ impl RunningAgent {
         }
         if persist {
             self.hooks.on_system_notice(&notice, convo, turn_ctx).await;
+        } else {
+            self.hooks
+                .on_system_notice_telemetry(&notice, turn_ctx)
+                .await;
         }
         self.rt.emit(AgentEvent::SystemNotice(notice.clone()));
         notice
@@ -4171,6 +4283,21 @@ impl RunningAgent {
         text: String,
         explicit_anchor: Option<String>,
     ) {
+        self.hooks
+            .on_llm_attempt(
+                &crate::hook::LlmAttemptReport {
+                    status: "retry",
+                    http_status: None,
+                    retry_attempt: step.number,
+                    backoff_ms: step.wait.as_millis() as u64,
+                    duration_ms: None,
+                    error_kind: Some(format!("{kind:?}").to_lowercase()),
+                    error_message: Some(text.clone()),
+                    provider_model: None,
+                },
+                turn_ctx,
+            )
+            .await;
         self.emit_system_notice(
             convo,
             turn_ctx,
@@ -4397,6 +4524,21 @@ impl RunningAgent {
             // cancelled prompt + partial work leaves NO trace.
             convo.messages.truncate(rollback_len);
         }
+        self.hooks
+            .on_llm_attempt(
+                &crate::hook::LlmAttemptReport {
+                    status: "cancelled",
+                    http_status: None,
+                    retry_attempt: 0,
+                    backoff_ms: 0,
+                    duration_ms: None,
+                    error_kind: Some("cancelled".to_string()),
+                    error_message: Some("turn cancelled".to_string()),
+                    provider_model: None,
+                },
+                ctx,
+            )
+            .await;
         self.rt.emit(AgentEvent::Cancelled);
         self.finish_turn(convo, StopReason::Cancelled, ctx).await;
     }
@@ -4751,24 +4893,91 @@ impl RunningAgent {
                 );
             }
             let round_pinned = self.provider.pinned_snapshot();
-            if round_pinned.model_name != observed_model_window.0
-                || round_pinned.context_window != observed_model_window.1
-            {
-                self.compaction.on_model_switched(
-                    input_watermark_budget(round_pinned.context_window),
-                    &convo.messages,
-                );
-                observed_model_window =
-                    (round_pinned.model_name.clone(), round_pinned.context_window);
+            let live_model = self.provider.effective_model_name();
+            let live_win = self.provider.context_window();
+            if live_model != observed_model_window.0 || live_win != observed_model_window.1 {
+                self.compaction
+                    .on_model_switched(input_watermark_budget(live_win), &convo.messages);
+                observed_model_window = (live_model.clone(), live_win);
             }
             {
-                let win = round_pinned.context_window;
+                let win = live_win;
                 last_appended_only = appended_only;
                 last_wire_est =
                     self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
             }
+            // 跨模型降窗前置压制：在 chat_stream() 真正应用 pending 切换前，若旧模型窗口更大且当前占用已超新水位，
+            // 且没有兼容的就绪预压缩侧车，立即以旧模型为执行端、新窗口为目标端完成一次 ModelDownshift 压缩。
+            if self.compaction.is_enabled()
+                && self.provider.downshift_snapshot(live_win).is_some()
+                && convo
+                    .messages
+                    .iter()
+                    .any(|m| m.role == crate::message::Role::Assistant)
+            {
+                let budget = input_watermark_budget(live_win);
+                let rt_cfg_opt = self.effective_compaction_config();
+                let eff_thresh = self.effective_compact_threshold().unwrap_or(0.88);
+                let target_wm = rt_cfg_opt
+                    .as_ref()
+                    .map(|c| c.watermark(budget))
+                    .unwrap_or_else(|| ((budget as f64) * (eff_thresh as f64)).floor() as u32);
+                if budget > 0 && last_wire_est >= target_wm {
+                    let util = last_wire_est as f32 / budget as f32;
+                    let pre_view = CompactionView {
+                        messages: &convo.messages,
+                        trigger: CompactTrigger::Auto { utilization: util },
+                        ctx_window: budget,
+                        used_tokens: last_wire_est,
+                        utilization: util,
+                        sacred_floor: convo.sacred_floor(),
+                        at_turn_boundary: false,
+                        now_ms: now_epoch_ms(),
+                        compact_threshold: self.effective_compact_threshold(),
+                        allow_tier15_fallback: false,
+                        compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                        wire_messages: Some(&messages),
+                        tools: &defs,
+                        chat_options: round_pinned.chat_options.as_ref(),
+                        model_id: &live_model,
+                        provider_scope: &self.provider.provider_scope(),
+                        raw_ctx_window: live_win,
+                        anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                        runtime_config: rt_cfg_opt,
+                        downshift_provider: self.provider.downshift_snapshot(live_win),
+                    };
+                    if !self.is_precompute_mode()
+                        || !self.compaction.has_ready_precompute(&pre_view)
+                    {
+                        let report = self
+                            .run_compaction(
+                                convo,
+                                CompactTrigger::Auto { utilization: util },
+                                Some(&turn_ctx),
+                                false,
+                                false,
+                            )
+                            .await;
+                        if report.is_some_and(|r| r.committed) {
+                            messages = convo.model_history();
+                            self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                            let stored_wire = convo.model_history();
+                            appended_only &= messages.len() >= stored_wire.len()
+                                && messages[..stored_wire.len()] == stored_wire[..];
+                            Conversation::repair_pairing(&mut messages);
+                            last_appended_only = appended_only;
+                            last_wire_est = self.estimate_wire_prompt_tokens(
+                                convo,
+                                &messages,
+                                tool_defs_est,
+                                live_win,
+                            );
+                        }
+                    }
+                }
+            }
             if self.compaction.is_enabled() && self.is_precompute_mode() {
-                let win = round_pinned.context_window;
+                let win = live_win;
                 let budget = input_watermark_budget(win);
                 let util = if budget > 0 {
                     last_wire_est as f32 / budget as f32
@@ -4791,11 +5000,12 @@ impl RunningAgent {
                     wire_messages: Some(&messages),
                     tools: &defs,
                     chat_options: round_pinned.chat_options.as_ref(),
-                    model_id: &round_pinned.model_name,
-                    provider_scope: &round_pinned.provider_scope,
+                    model_id: &live_model,
+                    provider_scope: &self.provider.provider_scope(),
                     raw_ctx_window: win,
                     anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
                     runtime_config: rt_cfg_opt.clone(),
+                    downshift_provider: None,
                 };
                 let hit_max_takeover = self.compaction.has_inflight_precompute()
                     && rt_cfg_opt
@@ -5192,6 +5402,7 @@ impl RunningAgent {
                     }
                     overflow_attempt = 0; // a successful open resets the per-round counter
                     media_budget_scale_shift = 0;
+                    self.provider.clear_downshift_snapshot();
                     s
                 }
                 Err(e) if soft_landing_active => {
@@ -5213,6 +5424,21 @@ impl RunningAgent {
                         && media_budget_scale_shift < MAX_OVERFLOW_ATTEMPTS =>
                 {
                     media_budget_scale_shift = media_budget_scale_shift.saturating_add(1);
+                    self.hooks
+                        .on_llm_attempt(
+                            &crate::hook::LlmAttemptReport {
+                                status: "retry",
+                                http_status: e.http_status,
+                                retry_attempt: u32::from(media_budget_scale_shift),
+                                backoff_ms: 0,
+                                duration_ms: None,
+                                error_kind: Some("media_limit".to_string()),
+                                error_message: Some(e.message.clone()),
+                                provider_model: None,
+                            },
+                            &turn_ctx,
+                        )
+                        .await;
                     tracing::warn!(
                         target: "jeikcode_kernel::agent",
                         shift = media_budget_scale_shift,
@@ -5337,6 +5563,24 @@ impl RunningAgent {
                             // Retry-After) recovers silently — no banner spam. Sustained
                             // limits re-trip and surface from the second wait onward.
                             let wait = if quiet_first_eligible && rate_limit_waits == 1 {
+                                self.hooks
+                                    .on_llm_attempt(
+                                        &crate::hook::LlmAttemptReport {
+                                            status: "silent_retry",
+                                            http_status: Some(429),
+                                            retry_attempt: rate_limit_waits,
+                                            backoff_ms: SILENT_FIRST_RATE_LIMIT_RETRY.as_millis()
+                                                as u64,
+                                            duration_ms: None,
+                                            error_kind: Some("rate_limit".to_string()),
+                                            error_message: Some(
+                                                "silent first 429 retry".to_string(),
+                                            ),
+                                            provider_model: None,
+                                        },
+                                        &turn_ctx,
+                                    )
+                                    .await;
                                 SILENT_FIRST_RATE_LIMIT_RETRY
                             } else {
                                 self.emit_system_notice(
@@ -5540,6 +5784,21 @@ impl RunningAgent {
                             e.message.clone(),
                             None,
                             true,
+                        )
+                        .await;
+                    self.hooks
+                        .on_llm_attempt(
+                            &crate::hook::LlmAttemptReport {
+                                status: "error",
+                                http_status: e.http_status,
+                                retry_attempt: retry_engine.incident_attempts(),
+                                backoff_ms: 0,
+                                duration_ms: None,
+                                error_kind: Some("provider_error".to_string()),
+                                error_message: Some(e.message.clone()),
+                                provider_model: None,
+                            },
+                            &turn_ctx,
                         )
                         .await;
                     self.hooks.on_error(&e.message).await;
@@ -5777,6 +6036,21 @@ impl RunningAgent {
                                         true,
                                     )
                                     .await;
+                                self.hooks
+                                    .on_llm_attempt(
+                                        &crate::hook::LlmAttemptReport {
+                                            status: "timeout",
+                                            http_status: None,
+                                            retry_attempt: retry_engine.incident_attempts(),
+                                            backoff_ms: 0,
+                                            duration_ms: None,
+                                            error_kind: Some("ttft_timeout".to_string()),
+                                            error_message: Some(msg.clone()),
+                                            provider_model: None,
+                                        },
+                                        &turn_ctx,
+                                    )
+                                    .await;
                                 self.hooks.on_error(&msg).await;
                                 self.rt.emit(AgentEvent::Error { message: msg.clone(), http_status: None, code: None });
                                 Self::persist_system_notice_message(convo, &notice);
@@ -5841,6 +6115,21 @@ impl RunningAgent {
                                     msg.clone(),
                                     Some(assistant_message_id.clone()),
                                     true,
+                                )
+                                .await;
+                            self.hooks
+                                .on_llm_attempt(
+                                    &crate::hook::LlmAttemptReport {
+                                        status: "timeout",
+                                        http_status: None,
+                                        retry_attempt: retry_engine.incident_attempts(),
+                                        backoff_ms: 0,
+                                        duration_ms: None,
+                                        error_kind: Some("stream_stall".to_string()),
+                                        error_message: Some(msg.clone()),
+                                        provider_model: None,
+                                    },
+                                    &turn_ctx,
                                 )
                                 .await;
                             self.hooks.on_error(&msg).await;
@@ -5969,6 +6258,21 @@ impl RunningAgent {
                             )
                             .await;
                         Self::persist_system_notice_message(convo, &notice);
+                        self.hooks
+                            .on_llm_attempt(
+                                &crate::hook::LlmAttemptReport {
+                                    status: "timeout",
+                                    http_status: None,
+                                    retry_attempt: retry_engine.incident_attempts(),
+                                    backoff_ms: 0,
+                                    duration_ms: None,
+                                    error_kind: Some("stream_stall".to_string()),
+                                    error_message: Some(msg.clone()),
+                                    provider_model: None,
+                                },
+                                &turn_ctx,
+                            )
+                            .await;
                         self.hooks.on_error(&msg).await;
                         self.rt.emit(AgentEvent::Error { message: msg.clone(), http_status: None, code: None });
                         self.finish_turn(convo, StopReason::Timeout, &turn_ctx).await;
@@ -6371,6 +6675,25 @@ impl RunningAgent {
                                 // 429 before any content, with no host verdict and no
                                 // Retry-After, recovers silently.
                                 let wait = if quiet_first_eligible && rate_limit_waits == 1 {
+                                    self.hooks
+                                        .on_llm_attempt(
+                                            &crate::hook::LlmAttemptReport {
+                                                status: "silent_retry",
+                                                http_status: Some(429),
+                                                retry_attempt: rate_limit_waits,
+                                                backoff_ms: SILENT_FIRST_RATE_LIMIT_RETRY
+                                                    .as_millis()
+                                                    as u64,
+                                                duration_ms: None,
+                                                error_kind: Some("rate_limit".to_string()),
+                                                error_message: Some(
+                                                    "silent first 429 retry".to_string(),
+                                                ),
+                                                provider_model: None,
+                                            },
+                                            &turn_ctx,
+                                        )
+                                        .await;
                                     SILENT_FIRST_RATE_LIMIT_RETRY
                                 } else {
                                     self.emit_system_notice(
@@ -6705,6 +7028,21 @@ impl RunningAgent {
                             )
                             .await;
                         Self::persist_system_notice_message(convo, &notice);
+                        self.hooks
+                            .on_llm_attempt(
+                                &crate::hook::LlmAttemptReport {
+                                    status: "error",
+                                    http_status: e.http_status,
+                                    retry_attempt: retry_engine.incident_attempts(),
+                                    backoff_ms: 0,
+                                    duration_ms: None,
+                                    error_kind: Some("stream_error".to_string()),
+                                    error_message: Some(e.message.clone()),
+                                    provider_model: None,
+                                },
+                                &turn_ctx,
+                            )
+                            .await;
                         self.hooks.on_error(&e.message).await;
                         self.rt.emit(AgentEvent::Error {
                             message: e.message,
@@ -6915,6 +7253,21 @@ impl RunningAgent {
                         msg.clone(),
                         Some(assistant_message_id.clone()),
                         true,
+                    )
+                    .await;
+                self.hooks
+                    .on_llm_attempt(
+                        &crate::hook::LlmAttemptReport {
+                            status: "error",
+                            http_status: None,
+                            retry_attempt: retry_engine.incident_attempts(),
+                            backoff_ms: 0,
+                            duration_ms: None,
+                            error_kind: Some("empty_response".to_string()),
+                            error_message: Some(msg.clone()),
+                            provider_model: None,
+                        },
+                        &turn_ctx,
                     )
                     .await;
                 self.hooks.on_error(&msg).await;
@@ -7235,6 +7588,7 @@ impl RunningAgent {
                     };
                     self.rt.emit(AgentEvent::ToolResult {
                         result: result.clone(),
+                        call: Some(call.clone()),
                     });
                     convo.push(Message::tool_result(call.id.clone(), result.content, true));
                 }
@@ -7380,10 +7734,12 @@ impl RunningAgent {
                 // model-emitted batch. Pair each id with an explicit result, but
                 // do not allow sibling side effects to run before termination.
                 if terminal_policy_denial_seen {
-                    result_ids.insert(call.id.clone());
+                    let call_id = call.id.clone();
+                    result_ids.insert(call_id.clone());
                     plans.push(CallPlan::Result {
+                        call,
                         result: ToolResult {
-                            call_id: call.id,
+                            call_id,
                             content:
                                 "blocked: another call in this batch terminated the turn by policy"
                                     .into(),
@@ -7417,6 +7773,7 @@ impl RunningAgent {
                     };
                     result_ids.insert(call.id.clone());
                     plans.push(CallPlan::Result {
+                        call,
                         result,
                         terminate_turn: false,
                         priority: 0,
@@ -7440,6 +7797,7 @@ impl RunningAgent {
                                 exit_status: None,
                                 background_meta: None,
                             },
+                            call,
                             terminate_turn: false,
                             priority: 0,
                             is_terminal_wave: false,
@@ -7503,6 +7861,7 @@ impl RunningAgent {
                                     exit_status: None,
                                     background_meta: None,
                                 },
+                                call,
                                 terminate_turn,
                                 priority: blocked_priority,
                                 is_terminal_wave,
@@ -7517,10 +7876,12 @@ impl RunningAgent {
                                         ..
                                     } = prior
                                     {
+                                        let call = call.clone();
                                         let call_id = call.id.clone();
                                         let priority = *priority;
                                         let is_terminal_wave = *is_terminal_wave;
                                         *prior = CallPlan::Result {
+                                            call,
                                             result: ToolResult {
                                                 call_id,
                                                 content: "blocked: another call in this batch terminated the turn by policy"
@@ -8032,6 +8393,7 @@ impl RunningAgent {
                 // cwd, and the post-middleware, size-capped result. Success/failure
                 // is part of the identity: the same failed Bash call is also no
                 // progress. Image and post-blocked calls remain excluded.
+                let was_executed = effective_cwd.is_some();
                 if loop_candidate && result.images.is_empty() && post_block.is_none() {
                     if let (CallPlan::Execute { tool, call, .. }, Some(effective_cwd)) =
                         (plan, effective_cwd)
@@ -8075,8 +8437,16 @@ impl RunningAgent {
                 if !result.images.is_empty() {
                     turn_images.append(&mut result.images);
                 }
+                let unstarted_call = match plan {
+                    CallPlan::Result { call, .. } => Some(call.clone()),
+                    CallPlan::CoalesceInto { call, .. } if !was_executed => Some(call.clone()),
+                    CallPlan::Execute { .. } | CallPlan::CoalesceInto { .. } | CallPlan::Skip => {
+                        None
+                    }
+                };
                 self.rt.emit(AgentEvent::ToolResult {
                     result: result.clone(),
+                    call: unstarted_call,
                 });
                 if !echo_status.is_empty() {
                     echo_status.push('\u{6}');
@@ -11700,6 +12070,7 @@ mod synthetic_send_tests {
                 text: "continue".into(),
                 images: vec![],
                 context: "recovery facts".into(),
+                message_id: None,
             })
             .unwrap();
         let mut terminals = 0;

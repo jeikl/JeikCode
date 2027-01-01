@@ -309,6 +309,11 @@ pub trait Tool: Send + Sync {
     fn aliases(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Logical target of a generic dispatcher call, if any. Middlewares use this
+    /// for policy matching while the model-facing name and arguments stay intact.
+    fn call_target_name(&self, _args: &str) -> Option<String> {
+        None
+    }
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> serde_json::Value;
     /// Risk classification for THIS call — arg-aware, so e.g. a bash tool can rate
@@ -327,6 +332,12 @@ pub trait Tool: Send + Sync {
     fn read_only_hint(&self) -> bool {
         false
     }
+
+    /// Call-specific read-only classification for generic dispatch tools.
+    /// `None` means the tool has no call-specific classification.
+    fn read_only_call(&self, _args: &str) -> Option<bool> {
+        None
+    }
     /// Whether THIS call (with these args) may run CONCURRENTLY with other tools in
     /// the same assistant message. Arg-aware: a tool's safety can depend on its
     /// arguments — `bash` is parallel-safe only for provably read-only commands, so
@@ -334,8 +345,9 @@ pub trait Tool: Send + Sync {
     /// `read_only_hint()` (the single "no side effects" property, also read by plan
     /// mode). A side-effecting tool leaves this `false` and is serialized behind the
     /// write-lock by the executor.
-    fn parallel_safe(&self, _args: &str) -> bool {
-        self.read_only_hint()
+    fn parallel_safe(&self, args: &str) -> bool {
+        self.read_only_call(args)
+            .unwrap_or_else(|| self.read_only_hint())
     }
     /// Execution priority within an assistant batch (`higher runs earlier`).
     /// Tools that accept a `priority` argument override this and return a non-negative
@@ -658,6 +670,39 @@ mod tests {
             "default (no read_only_hint) is NOT parallel-safe"
         );
         assert!(RO.parallel_safe("{}"), "a read-only tool IS parallel-safe");
+        struct ArgReadOnly;
+        #[async_trait::async_trait]
+        impl Tool for ArgReadOnly {
+            fn name(&self) -> &str {
+                "arg_ro"
+            }
+            fn description(&self) -> &str {
+                ""
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn read_only_call(&self, args: &str) -> Option<bool> {
+                match args {
+                    "ro" => Some(true),
+                    "rw" => Some(false),
+                    _ => None,
+                }
+            }
+            async fn execute(&self, _a: &str, _c: &ToolContext) -> ToolResult {
+                ToolResult {
+                    call_id: String::new(),
+                    content: String::new(),
+                    is_error: false,
+                    images: vec![],
+                    exit_status: None,
+                    background_meta: None,
+                }
+            }
+        }
+        assert!(ArgReadOnly.parallel_safe("ro"));
+        assert!(!ArgReadOnly.parallel_safe("rw"));
+        assert!(!ArgReadOnly.parallel_safe("unknown"));
         assert_eq!(
             Plain.execution_priority("{}"),
             -1,

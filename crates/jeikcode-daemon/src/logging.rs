@@ -25,8 +25,14 @@ const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 /// Maximum buffered log lines kept in RAM before non-blocking drop triggers.
 const LOG_QUEUE_CAP: usize = 4096;
 
+/// Maximum buffered log bytes kept in RAM so oversized lines cannot inflate memory unboundedly.
+const LOG_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Above this queue depth, low-priority `DEBUG`/`TRACE` records are shed early.
 const LOG_SOFT_DROP_HIGH_WATER: usize = 3072;
+
+/// Above this buffered byte water mark, low-priority `DEBUG`/`TRACE` records are shed early.
+const LOG_SOFT_DROP_HIGH_BYTES: usize = 12 * 1024 * 1024;
 
 /// Maximum lines drained per OS writer wakeup to keep mutex hold times tiny and batch syscalls.
 const WRITER_BATCH_SIZE: usize = 256;
@@ -54,6 +60,7 @@ struct SharedLogQueue {
 
 struct LogQueueState {
     lines: VecDeque<Vec<u8>>,
+    buffered_bytes: usize,
     closed: bool,
 }
 
@@ -62,6 +69,7 @@ impl SharedLogQueue {
         Self {
             state: Mutex::new(LogQueueState {
                 lines: VecDeque::with_capacity(256),
+                buffered_bytes: 0,
                 closed: false,
             }),
             wake: Condvar::new(),
@@ -81,15 +89,20 @@ impl SharedLogQueue {
             return false;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed || guard.lines.len() >= LOG_QUEUE_CAP {
+        let next_bytes = guard.buffered_bytes.saturating_add(line.len());
+        if guard.closed || guard.lines.len() >= LOG_QUEUE_CAP || next_bytes > LOG_QUEUE_MAX_BYTES {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if is_low_priority && guard.lines.len() >= LOG_SOFT_DROP_HIGH_WATER {
+        if is_low_priority
+            && (guard.lines.len() >= LOG_SOFT_DROP_HIGH_WATER
+                || next_bytes > LOG_SOFT_DROP_HIGH_BYTES)
+        {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let was_empty = guard.lines.is_empty();
+        guard.buffered_bytes = next_bytes;
         guard.lines.push_back(line);
         self.depth.store(guard.lines.len(), Ordering::Relaxed);
         if was_empty {
@@ -136,13 +149,15 @@ fn reopen_rotated_file(path: &Path) -> Option<File> {
 
 fn writer_loop(
     path: PathBuf,
-    mut file: File,
+    file: File,
     mut written_bytes: u64,
     rotate_bytes: u64,
     queue: Arc<SharedLogQueue>,
 ) {
+    let mut active_file: Option<File> = Some(file);
     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITER_BATCH_SIZE);
     let mut last_reported_dropped = 0u64;
+    let mut warned_reopen_failure = false;
     loop {
         {
             let mut guard = queue.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,6 +169,7 @@ fn writer_loop(
             }
             for _ in 0..WRITER_BATCH_SIZE {
                 if let Some(line) = guard.lines.pop_front() {
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_sub(line.len());
                     batch.push(line);
                 } else {
                     break;
@@ -165,10 +181,26 @@ fn writer_loop(
             }
         }
 
+        // 若上次轮转重开失败（如 Windows AV 短暂占锁），保持线程存活并重试重开，绝不永久停写日志。
+        if active_file.is_none() {
+            if let Some(reopened) = reopen_rotated_file(&path) {
+                active_file = Some(reopened);
+                written_bytes = 0;
+                warned_reopen_failure = false;
+            } else {
+                batch.clear();
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        }
+
         if batch.is_empty() {
             continue;
         }
 
+        let Some(ref mut file) = active_file else {
+            continue;
+        };
         for line in batch.drain(..) {
             written_bytes = written_bytes.saturating_add(line.len() as u64);
             let _ = file.write_all(&line);
@@ -188,16 +220,23 @@ fn writer_loop(
         let _ = file.flush();
 
         if written_bytes > rotate_bytes {
-            drop(file);
+            active_file = None;
             if let Some(reopened) = reopen_rotated_file(&path) {
-                file = reopened;
+                active_file = Some(reopened);
                 written_bytes = 0;
-            } else {
-                return;
+                warned_reopen_failure = false;
+            } else if !warned_reopen_failure {
+                warned_reopen_failure = true;
+                eprintln!(
+                    "[jeikcode::logging] failed to reopen rotated log {}; will retry",
+                    path.display()
+                );
             }
         }
     }
-    let _ = file.flush();
+    if let Some(mut file) = active_file {
+        let _ = file.flush();
+    }
 }
 
 enum LogLineWriter {

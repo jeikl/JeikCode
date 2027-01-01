@@ -73,9 +73,12 @@ libc = "0.2"
 # jeikcode-capabilities::askpass — now covered by the all-platform capabilities dep
 # in [dependencies] above (pulled in for ACP), so no unix-specific entry needed here.
 
-# Windows-only: default HeapAlloc is 3-5x slower than Linux glibc for the
-# small-string/Line-clone heavy render loop. mimalloc cuts per-frame alloc
-# cost enough to make typing feel smooth again on Windows Terminal / ConHost.
+# Windows-only opt-in allocator: default is OS `std::alloc::System` (`HeapAlloc`)
+# because mimalloc v2 retained +192..+433 MiB of committed segments on Windows
+# daemon/graph workloads. Linux musl also stays on `std::alloc::System` (`mallocng`),
+# which beat `mimalloc` at boot, burst, and idle in HK A/B testing (`5.3/56.7/56.1 MB`
+# vs `6.1/63.8/62.5 MB` no-arena and `24.3/111.9/87.3 MB` default). Set
+# `JEIKCODE_ALLOCATOR=mimalloc` on Windows to opt in for A/B or TUI comparison.
 [target.'cfg(target_os = "windows")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }

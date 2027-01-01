@@ -26,49 +26,34 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
           <ProductImageStack />
         </article>
 
-        <article id="highlight-minimal" class="highlight-row">
-          <div class="highlight-copy">
-            <div class="highlight-heading">
-              <span class="highlight-number">02</span>
-              <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ m.hMinimal }}</h3>
-            </div>
-            <p>{{ m.pMinimal }}</p>
-          </div>
-          <div class="highlight-visual minimal-visual" data-figure="FIG.02 / FOCUS" aria-hidden="true">
-            <div class="compare-panel">
-              <div class="compare-column">
-                <span class="compare-label">{{ m.minimalCodeLabel }}</span>
-                <ul>
-                  <li v-for="item in m.minimalCodeItems" :key="item">{{ item }}</li>
-                </ul>
-              </div>
-              <div class="compare-column compare-column-accent">
-                <span class="compare-label">{{ m.minimalModelLabel }}</span>
-                <ul>
-                  <li v-for="item in m.minimalModelItems" :key="item">{{ item }}</li>
-                </ul>
-              </div>
-            </div>
-          </div>
-        </article>
-
         <article id="highlight-cache" class="highlight-row">
           <div class="highlight-copy">
             <div class="highlight-heading">
-              <span class="highlight-number">03</span>
+              <span class="highlight-number">02</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
               <h3>{{ m.hCache }}</h3>
             </div>
             <p>{{ m.pCache }}</p>
           </div>
           <ProductShot
-            src="/images/product/cache-hit-rate.png"
+            src="/images/product/cache-hit-rate.png?v=2"
             :alt="m.cacheShotAlt"
             :title="m.cacheShotTitle"
             :description="m.cacheShotDesc"
             :label="m.cacheShotLabel"
           />
+        </article>
+
+        <article id="highlight-control" class="highlight-row">
+          <div class="highlight-copy">
+            <div class="highlight-heading">
+              <span class="highlight-number">03</span>
+              <span class="highlight-separator" aria-hidden="true">/</span>
+              <h3>{{ m.hControl }}</h3>
+            </div>
+            <p>{{ m.pControl }}</p>
+          </div>
+          <ControlImageStack />
         </article>
 
         <article id="highlight-speed" class="highlight-row">
@@ -101,28 +86,16 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
           </div>
         </article>
 
-        <article id="highlight-control" class="highlight-row">
-          <div class="highlight-copy">
-            <div class="highlight-heading">
-              <span class="highlight-number">05</span>
-              <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ m.hControl }}</h3>
-            </div>
-            <p>{{ m.pControl }}</p>
-          </div>
-          <ControlImageStack />
-        </article>
-
         <article id="highlight-interaction" class="highlight-row">
           <div class="highlight-copy">
             <div class="highlight-heading">
-              <span class="highlight-number">06</span>
+              <span class="highlight-number">05</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
               <h3>{{ m.hInteraction }}</h3>
             </div>
             <p>{{ m.pInteraction }}</p>
           </div>
-          <div class="highlight-visual interaction-visual" data-figure="FIG.06 / INPUT" aria-hidden="true">
+          <div class="highlight-visual interaction-visual" data-figure="FIG.05 / INPUT" aria-hidden="true">
             <div class="keys-panel">
               <div class="key-row">
                 <div class="key-group"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></div>
@@ -139,6 +112,33 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
               <div class="key-row">
                 <div class="key-group"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>V</kbd></div>
                 <span>{{ m.keyPreviewEditing }}</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <article id="highlight-minimal" class="highlight-row">
+          <div class="highlight-copy">
+            <div class="highlight-heading">
+              <span class="highlight-number">06</span>
+              <span class="highlight-separator" aria-hidden="true">/</span>
+              <h3>{{ m.hMinimal }}</h3>
+            </div>
+            <p>{{ m.pMinimal }}</p>
+          </div>
+          <div class="highlight-visual minimal-visual" data-figure="FIG.06 / FOCUS" aria-hidden="true">
+            <div class="compare-panel">
+              <div class="compare-column">
+                <span class="compare-label">{{ m.minimalCodeLabel }}</span>
+                <ul>
+                  <li v-for="item in m.minimalCodeItems" :key="item">{{ item }}</li>
+                </ul>
+              </div>
+              <div class="compare-column compare-column-accent">
+                <span class="compare-label">{{ m.minimalModelLabel }}</span>
+                <ul>
+                  <li v-for="item in m.minimalModelItems" :key="item">{{ item }}</li>
+                </ul>
               </div>
             </div>
           </div>

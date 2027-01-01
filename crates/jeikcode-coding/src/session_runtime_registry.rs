@@ -195,9 +195,6 @@ struct LiveInner {
     next_sequence: u64,
     event_tx: broadcast::Sender<SequencedSessionEvent>,
     pending_request: Option<PendingRuntimeRequest>,
-    /// Recent agent-observation fingerprints. An observer echoing the journal
-    /// back (A,B,A,B…) is dropped before it can peg a core.
-    recent_runtime_keys: VecDeque<String>,
     /// Bounded recent `InputAccepted` ids to make view publication strictly idempotent.
     recent_input_ids: VecDeque<String>,
     recent_input_set: HashSet<String>,
@@ -242,7 +239,6 @@ impl LiveInner {
             next_sequence: 0,
             event_tx,
             pending_request: None,
-            recent_runtime_keys: VecDeque::new(),
             recent_input_ids: VecDeque::new(),
             recent_input_set: HashSet::new(),
             pending_steer_ids: HashSet::new(),
@@ -443,40 +439,6 @@ impl LiveInner {
     }
 }
 
-fn clip_key(prefix: &str, value: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + 128);
-    out.push_str(prefix);
-    for (i, ch) in value.chars().enumerate() {
-        if i >= 192 {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn consecutive_runtime_key(event: &crate::runtime::CodingRuntimeEvent) -> Option<String> {
-    use crate::runtime::CodingRuntimeEvent;
-    use jeikcode_kernel::event::AgentEvent;
-    match event {
-        CodingRuntimeEvent::Agent(AgentEvent::TextDelta(text)) => Some(clip_key("td:", text)),
-        CodingRuntimeEvent::Agent(AgentEvent::Reasoning(text)) => Some(clip_key("rd:", text)),
-        CodingRuntimeEvent::Agent(AgentEvent::ToolStarted { call }) => {
-            Some(format!("ts:{}:{}", call.id, call.name))
-        }
-        CodingRuntimeEvent::Agent(AgentEvent::ToolProgress { call_id, message }) => {
-            Some(format!("tp:{call_id}:{}", clip_key("", message)))
-        }
-        CodingRuntimeEvent::Agent(AgentEvent::ToolResult { result }) => Some(format!(
-            "tr:{}:{}",
-            result.call_id,
-            clip_key("", &result.content)
-        )),
-        _ => None,
-    }
-}
-
 /// Map a runtime stop into the WebUI/daemon notification label.
 pub fn stop_reason_terminal_label(reason: jeikcode_kernel::event::StopReason) -> &'static str {
     use jeikcode_kernel::event::StopReason;
@@ -598,6 +560,16 @@ impl Default for SessionRuntimeRegistry {
 /// exclusive "foreground" ownership of a single CodingRuntime.
 static GLOBAL_REGISTRY: OnceLock<SessionRuntimeRegistry> = OnceLock::new();
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionRuntimeRegistryStats {
+    pub live_entries: usize,
+    pub with_handle_count: usize,
+    pub snapshot_count: usize,
+    pub snapshot_messages_total: usize,
+    pub snapshot_approx_bytes: u64,
+    pub journal_events_total: usize,
+}
+
 impl SessionRuntimeRegistry {
     pub fn global() -> &'static SessionRuntimeRegistry {
         GLOBAL_REGISTRY.get_or_init(SessionRuntimeRegistry::new)
@@ -687,6 +659,39 @@ impl SessionRuntimeRegistry {
 
     pub fn live_count(&self) -> usize {
         self.live_entry_count.load(Ordering::Relaxed)
+    }
+
+    /// 非阻塞统计当前注册表内驻留的会话 runtime、`snapshot` 近似字节数与事件环长度。
+    pub fn memory_stats(&self) -> SessionRuntimeRegistryStats {
+        let mut stats = SessionRuntimeRegistryStats::default();
+        for shard in self.entry_shards.iter() {
+            let Ok(guard) = shard.try_read() else {
+                continue;
+            };
+            for entry in guard.values() {
+                stats.live_entries += 1;
+                if entry.handle.is_some() {
+                    stats.with_handle_count += 1;
+                }
+                stats.journal_events_total += entry.journal.len();
+                if let Some(snapshot) = entry.meta.snapshot.as_ref() {
+                    stats.snapshot_count += 1;
+                    stats.snapshot_messages_total += snapshot.messages.len();
+                    for msg in &snapshot.messages {
+                        stats.snapshot_approx_bytes = stats
+                            .snapshot_approx_bytes
+                            .saturating_add(msg.text.len() as u64);
+                        for call in &msg.tool_calls {
+                            stats.snapshot_approx_bytes = stats
+                                .snapshot_approx_bytes
+                                .saturating_add(call.name.len() as u64)
+                                .saturating_add(call.arguments.len() as u64);
+                        }
+                    }
+                }
+            }
+        }
+        stats
     }
 
     fn entry_is_evictable(inner: &LiveInner) -> bool {
@@ -812,7 +817,6 @@ impl SessionRuntimeRegistry {
             if existing.instance_id() != incoming_instance_id {
                 inner.pending_request = None;
                 inner.journal.clear();
-                inner.recent_runtime_keys.clear();
             }
         }
         inner.meta.runtime_instance_id = Some(incoming_instance_id);
@@ -1045,17 +1049,6 @@ impl SessionRuntimeRegistry {
                 | crate::runtime::CodingRuntimeEvent::RuntimeStopped(_)
         ) {
             inner.journal.clear();
-            inner.recent_runtime_keys.clear();
-        }
-        if let Some(key) = consecutive_runtime_key(&event) {
-            if inner.recent_runtime_keys.iter().any(|seen| seen == &key) {
-                return false;
-            }
-            const RECENT_KEY_CAP: usize = 64;
-            if inner.recent_runtime_keys.len() >= RECENT_KEY_CAP {
-                inner.recent_runtime_keys.pop_front();
-            }
-            inner.recent_runtime_keys.push_back(key);
         }
         inner.push_runtime(generation, event);
         true
@@ -1111,17 +1104,6 @@ impl SessionRuntimeRegistry {
                 | crate::runtime::CodingRuntimeEvent::RuntimeStopped(_)
         ) {
             inner.journal.clear();
-            inner.recent_runtime_keys.clear();
-        }
-        if let Some(key) = consecutive_runtime_key(&event) {
-            if inner.recent_runtime_keys.iter().any(|seen| seen == &key) {
-                return false;
-            }
-            const RECENT_KEY_CAP: usize = 64;
-            if inner.recent_runtime_keys.len() >= RECENT_KEY_CAP {
-                inner.recent_runtime_keys.pop_front();
-            }
-            inner.recent_runtime_keys.push_back(key);
         }
         inner.push_runtime_for_instance(expected_runtime_instance_id, generation, event);
         true
@@ -1485,6 +1467,8 @@ impl SessionRuntimeRegistry {
         })
     }
 
+    /// 仅异步下发 `DriverCommand::Shutdown` 并立即移除条目；若调用方随后需要立即重建同会话 runtime，
+    /// 必须先 `await handle.shutdown()` 等待租约释放，再调用 `detach_if_runtime_instance`。
     pub fn release_if_idle(&self, key: &SessionKey) -> bool {
         let mut guard = self
             .entry_shard(key)
@@ -1503,6 +1487,8 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// 仅异步下发 `DriverCommand::Shutdown` 并立即移除条目；调用方必须先确保 `handle.shutdown().await`
+    /// 已完成（或接受异步退出），避免立刻重开同会话时撞上旧租约。
     pub fn force_remove(&self, key: &SessionKey) -> bool {
         let mut guard = self
             .entry_shard(key)
@@ -1552,6 +1538,7 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// 向所有条目异步下发 `DriverCommand::Shutdown` 并清空注册表（不等待租约释放）。
     pub fn shutdown_all(&self) {
         for shard in self.entry_shards.iter() {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
@@ -1564,6 +1551,7 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// 对不在 `keep` 内且空闲可释放的条目异步下发 `DriverCommand::Shutdown` 并移除（不等待租约释放）。
     pub fn retain_sessions(&self, keep: &HashSet<SessionKey>) {
         for shard in self.entry_shards.iter() {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
@@ -1934,54 +1922,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn push_runtime_event_drops_consecutive_duplicate_agent_observations() {
+    async fn push_runtime_event_preserves_repeated_streaming_deltas() {
         use jeikcode_kernel::event::AgentEvent;
         let reg = SessionRuntimeRegistry::new();
         reg.open_or_attach("s".into(), PathBuf::from("/p")).unwrap();
         let (_replay, mut rx) = reg.subscribe(&"s".into(), None).unwrap();
-        let delta = crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(
-            "正在查看 grok-build".into(),
-        ));
-        assert!(reg.push_runtime_event(&"s".into(), 1, delta.clone()));
-        assert!(
-            !reg.push_runtime_event(&"s".into(), 1, delta),
-            "observer echo of the same TextDelta must not re-fanout"
-        );
-        let first = rx.recv().await.expect("first fan-out");
-        assert!(matches!(
-            first.runtime,
-            Some(crate::runtime::CodingRuntimeEvent::Agent(
-                AgentEvent::TextDelta(_)
-            ))
-        ));
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), rx.recv())
-                .await
-                .is_err(),
-            "duplicate must not reach subscribers"
-        );
-        assert!(reg.push_runtime_event(
-            &"s".into(),
-            1,
-            crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta("下一句".into())),
-        ));
+        let tokens = [
+            "（", "原", "13", "条", "，", "（", "2", "条", "）", "\n\n", "**", "1.", "标题", "**",
+            "\n\n", "（",
+        ];
+        for tok in tokens {
+            assert!(reg.push_runtime_event(
+                &"s".into(),
+                1,
+                crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(tok.into())),
+            ));
+        }
+        let mut rebuilt = String::new();
+        for _ in 0..tokens.len() {
+            let got = rx.recv().await.expect("fan-out");
+            match got.runtime {
+                Some(crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(text))) => {
+                    rebuilt.push_str(&text);
+                }
+                other => panic!("expected TextDelta, got {other:?}"),
+            }
+        }
+        assert_eq!(rebuilt, tokens.concat());
+
+        // Reasoning 与 ToolProgress 同样不得按内容去重丢失重复片段。
+        for _ in 0..2 {
+            assert!(reg.push_runtime_event(
+                &"s".into(),
+                1,
+                crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::Reasoning("。".into())),
+            ));
+            assert!(reg.push_runtime_event(
+                &"s".into(),
+                1,
+                crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::ToolProgress {
+                    call_id: "c1".into(),
+                    message: ".".into(),
+                }),
+            ));
+        }
+        let mut reasoning_count = 0usize;
+        let mut progress_count = 0usize;
+        for _ in 0..4 {
+            let got = rx.recv().await.expect("fan-out");
+            match got.runtime {
+                Some(crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::Reasoning(text))) => {
+                    assert_eq!(text, "。");
+                    reasoning_count += 1;
+                }
+                Some(crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::ToolProgress {
+                    message,
+                    ..
+                })) => {
+                    assert_eq!(message, ".");
+                    progress_count += 1;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(reasoning_count, 2);
+        assert_eq!(progress_count, 2);
     }
 
     #[tokio::test]
-    async fn push_runtime_event_breaks_alternating_observer_echo() {
+    async fn push_runtime_event_for_runtime_preserves_repeated_text_deltas() {
         use jeikcode_kernel::event::AgentEvent;
         let reg = SessionRuntimeRegistry::new();
         reg.open_or_attach("s".into(), PathBuf::from("/p")).unwrap();
-        let a = crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(
-            "正在查看并发与锁".into(),
-        ));
-        let b = crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(
-            "正在查看 FileOperationLockManager".into(),
-        ));
-        assert!(reg.push_runtime_event(&"s".into(), 1, a.clone()));
-        assert!(reg.push_runtime_event(&"s".into(), 1, b.clone()));
-        assert!(!reg.push_runtime_event(&"s".into(), 1, a));
-        assert!(!reg.push_runtime_event(&"s".into(), 1, b));
+        let (handle, _control) = crate::runtime::coding_runtime_control_channel();
+        let instance_id = handle.instance_id().to_string();
+        let gen = handle.status().generation;
+        assert!(reg.bind_handle(&"s".into(), handle, Some(1)));
+        let (_replay, mut rx) = reg.subscribe(&"s".into(), None).unwrap();
+        for tok in ["(", "a", "(", "b", "(", "c"] {
+            assert!(reg.push_runtime_event_for_runtime(
+                &"s".into(),
+                &instance_id,
+                gen,
+                crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(tok.into())),
+            ));
+        }
+        let mut got_text = String::new();
+        // bind_handle 可能先推送了 Ready 的 activity 事件，按实际收到的 TextDelta 拼回。
+        while got_text.len() < 6 {
+            let ev = rx.recv().await.expect("fan-out");
+            if let Some(crate::runtime::CodingRuntimeEvent::Agent(AgentEvent::TextDelta(text))) =
+                ev.runtime
+            {
+                got_text.push_str(&text);
+            }
+        }
+        assert_eq!(got_text, "(a(b(c");
     }
 
     #[tokio::test]

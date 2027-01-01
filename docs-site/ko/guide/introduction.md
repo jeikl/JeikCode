@@ -6,12 +6,12 @@ JeikCode는 Rust로 구축된 미니멀하고 캐시 효율을 극대화한 고�
 
 Claude, Grok, DeepSeek, Step 같은 경량부터 프론티어급 도구 지향 모델은 물론, GPT, Mimo 같은 터미널 지향 모델과도 함께 동작합니다.
 
-## 크로스 플랫폼
+## 크로스 플랫폼 · 초경량 메모리
 
-JeikCode는 Windows, Linux, macOS, OpenWrt, iStoreOS 등 거의 모든 일반 플랫폼을 지원합니다. 데스크톱, TUI, 웹에서 실행되며 일반 512MB 라우터, Amlogic 박스, Raspberry Pi, NAS 장치 및 저사양 서버에서도 구동할 수 있습니다. 원격 접속은 HTTP와 HTTPS를 지원합니다.
+JeikCode는 Windows, Linux, macOS, OpenWrt, iStoreOS 등 거의 모든 일반 플랫폼을 지원합니다. MCP 서버를 마운트하지 않은 상태에서 백엔드 콜드 스타트는 최소 20MB 메모리만으로 실행됩니다. 데스크톱, TUI, 웹에서 실행되며 일반 256MB 라우터, Amlogic 박스, Raspberry Pi, NAS 장치 및 저사양 서버에서도 구동할 수 있습니다. 원격 접속은 HTTP와 HTTPS를 지원합니다.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="세션, 코드 그래프, Git 제어가 통합된 JeikCode 데스크톱 작업 공간"
   title="데스크톱 작업 공간"
   description="세션, 코드 그래프, Git 작업, 편집기가 하나의 작업 공간에 모여 있습니다."
@@ -27,10 +27,10 @@ AI 에이전트는 단순히 작다고 해서 더 좋은 것이 아닙니다.
 
 ## 높은 캐시 효율
 
-JeikCode의 모든 요청은 4대 주요 AI 프로토콜의 동작 방식을 따릅니다. 캐시 적중률은 97% 이상에 도달할 수 있어 첫 토큰 응답 속도를 유지하고 비용을 안정적으로 통제합니다.
+JeikCode의 모든 요청은 4대 주요 AI 프로토콜의 동작 방식을 따릅니다. 캐시 적중률은 99% 이상에 도달할 수 있어 첫 토큰 응답 속도를 유지하고 비용을 안정적으로 통제합니다.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="JeikCode 토큰 및 캐시 사용량 패널"
   title="캐시 적중 및 토큰 사용량"
   description="각 요청 직후 컨텍스트, 입력, 캐시, 출력 사용량을 직접 확인할 수 있습니다."
@@ -51,19 +51,19 @@ JeikCode의 모든 프롬프트, 도구, MCP 서버, Skill, 전역 규칙 및 �
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'JeikCode 프롬프트 및 규칙 설정',
       title: '프롬프트와 규칙',
       description: '시스템 규칙, 실행 전략, 프롬프트 래핑을 전역 또는 작업 공간별로 구성합니다.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'JeikCode MCP 서버 관리',
       title: 'MCP 서버',
       description: '외부 도구, 연결 상태, 적용 범위를 한곳에서 관리합니다.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'JeikCode Skills 관리',
       title: 'Skills',
       description: '도메인 지식을 필요할 때 활성화되는 재사용 가능한 워크플로로 만듭니다.',
@@ -80,7 +80,7 @@ JeikCode의 모든 프롬프트, 도구, MCP 서버, Skill, 전역 규칙 및 �
 JeikCode에 익숙해지고 나면 다른 모든 에이전트의 단축키 설계가 아쉽게 느껴질 것입니다.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="JeikCode 터미널 TUI 세션"
   title="터미널 TUI"
   description="명령, 도구 실행, 대화 기록이 하나의 키보드 중심 흐름으로 이어집니다."

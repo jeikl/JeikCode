@@ -5,7 +5,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Current session shared (live sync with the browser)".into(),
         Msg::SessionModelRequired => "No model configured: use /model or /provider to add a provider and model before chatting.".into(),
-        Msg::ConfigSyncIntroduction => "\n🔍 Default configuration changes detected (custom models, default model selections and tiers are protected):\n   MCP / skills items are unchecked by default (usually custom connections); select them with Space to overwrite.\n   Files or directories to overwrite (↑/↓ navigate, [Space] select/deselect, [a] select all, [Enter] update, [ESC] skip):\n".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Default configuration changes detected (custom models, default model selections and tiers are protected):\n   MCP / skills items are unchecked by default (usually custom connections); select them with Space to overwrite.\n   Files or directories to overwrite (↑/↓ navigate, [Space] select/deselect, [d] view diff, [a] select all, [Enter] update, [ESC] skip):\n".into(),
         Msg::ConfigSyncStatus { change, description } => {
             let status = match change {
                 super::ConfigSyncChange::New => " (new file)",
@@ -13,6 +13,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
                 super::ConfigSyncChange::Obsolete => " (obsolete/cleanup recommended)",
             };
             format!("{description}{status}").into()
+        },
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Source: {source} -> Target (create): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Source: {source} -> Target (overwrite): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Target (remove/migrate): {target}").into(),
         },
         Msg::ConfigSyncUnchanged { skipped } => if skipped {
             "⏩ Skipped default configuration updates with [ESC]; local configuration is unchanged.".into()
@@ -231,10 +236,20 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("({current}/{total})").into(),
 
         // ── Provider panel ──
-        Msg::ProviderPanelTabAccounts => "Accounts".into(),
+        Msg::ProviderPanelTabAccounts => "Providers".into(),
         Msg::ProviderPanelTabModels => "Models".into(),
         Msg::ProviderPanelEmptyAccounts =>
             "(No providers yet — press Ctrl+A to add one)".into(),
+        Msg::ProviderPanelTabEndpoints => "Endpoints".into(),
+        Msg::ProviderPanelAddEndpointRow => "+ Add endpoint".into(),
+        Msg::ProviderPanelEndpointsHint => "Enter default · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab · Esc".into(),
+        Msg::ProviderPanelFilteredEndpointsHint { account } =>
+            format!("[{account}] · Enter default · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab all · Esc").into(),
+        Msg::ProviderPanelAddEndpointTitle => "[Add endpoint]".into(),
+        Msg::ProviderPanelEditEndpointTitle { id } =>
+            format!("[Edit endpoint {id}]").into(),
+        Msg::ProviderPanelEndpointFormHint => "Space toggle · Ctrl+S save · Esc back".into(),
+        Msg::ProviderPanelEndpointSaved => "Endpoint saved.".into(),
         Msg::ProviderPanelNoMatchingAccounts => "(No matching providers)".into(),
         Msg::ProviderPanelEmptyModels =>
             "(No models yet — press Ctrl+A to add one; fetches upstream /models)".into(),
@@ -245,23 +260,30 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} model{}", if count == 1 { "" } else { "s" }).into(),
         Msg::ProviderPanelAddModelRow => "+ Add model".into(),
         Msg::ProviderPanelAddProviderRow => "+ Add custom provider".into(),
+        Msg::ProviderPanelCustomProvider => "Custom provider".into(),
         Msg::ProviderPanelAccountsHint =>
-            "Filter · ↑↓ select · ↵ models · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab switch · Esc close".into(),
+            "Ctrl+A add · Enter/Ctrl+E edit · Ctrl+Dx2 delete · Tab · Esc".into(),
         Msg::ProviderPanelModelsHint =>
-            "Filter · ↑↓ select · ↵ default/add · Ctrl+A add + fetch upstream list · Ctrl+E edit · Ctrl+Dx2 delete · Tab switch · Esc close".into(),
+            "Enter default · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab · Esc".into(),
         Msg::ProviderPanelFilteredModelsHint { account } =>
-            format!("[{account}] · ↑↓ select · ↵ default/add · Ctrl+A add + fetch upstream list · Ctrl+E edit · Ctrl+Dx2 delete · Tab all · Esc close").into(),
+            format!("[{account}] · Enter default · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab all · Esc").into(),
         Msg::ProviderPanelModelSaved { model } => format!("Saved model \"{model}\".").into(),
         Msg::ProviderPanelImageDirectWhileVlSet => {
             "Images go to this model; turn off image input to use VL.".into()
         }
         Msg::ProviderPanelAddTitle => "[Add provider]".into(),
         Msg::ProviderPanelEditAccountTitle { account } =>
-            format!("[Edit account {account}]").into(),
+            format!("[Edit provider {account}]").into(),
         Msg::ProviderPanelAddModelTitle => "[Add model]".into(),
         Msg::ProviderPanelEditModelTitle => "[Edit model]".into(),
         Msg::ProviderPanelFieldVendor => "Provider".into(),
-        Msg::ProviderPanelFieldAccount => "Account".into(),
+        Msg::ProviderPanelFieldProvider => "Provider".into(),
+        Msg::ProviderPanelFieldAccount => "Provider".into(),
+        Msg::ProviderPanelFieldEndpoint => "Endpoint".into(),
+        Msg::ProviderPanelFieldEndpoints { count } => format!("Endpoints ({count})").into(),
+        Msg::ProviderPanelEndpointCount { count } => format!("{count} endpoint{}", if count == 1 { "" } else { "s" }).into(),
+        Msg::ProviderPanelEndpointFullUrl => "Custom".into(),
+        Msg::ProviderPanelSaveButton => "Save".into(),
         Msg::ProviderPanelFieldName => "Name".into(),
         Msg::ProviderPanelFieldProtocol => "Protocol".into(),
         Msg::ProviderPanelRequired => "(required)".into(),
@@ -276,31 +298,41 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelCapabilitySourceModelsDev => "models.dev consensus".into(),
         Msg::ProviderPanelCapabilitySourceNameInference => "name inference".into(),
         Msg::ProviderPanelCapabilitySourceUnknown => "not detected".into(),
-        Msg::ProviderPanelFieldSupportsVision => "Support image input?".into(),
+        Msg::ProviderPanelFieldSupportsVision => "Image input".into(),
         Msg::ProviderPanelVisionYes => "Yes [✓]".into(),
         Msg::ProviderPanelVisionNo => "No [ ]".into(),
-        Msg::ProviderPanelFieldReasoningModel => "Reasoning model?".into(),
-        Msg::ProviderPanelFieldReasoningHistory => "Include reasoning history?".into(),
+        Msg::ProviderPanelFieldSupportsVideo => "Support video input?".into(),
+        Msg::ProviderPanelFieldSupportsAudio => "Support audio input?".into(),
+        Msg::ProviderPanelFieldSupportsRichMedia => "Support document and rich media input?".into(),
+        Msg::ProviderPanelFieldReasoningModel => "Reasoning model".into(),
+        Msg::ProviderPanelFieldReasoningHistory => "Reasoning history".into(),
         Msg::ProviderPanelReasoningYes => "Yes [✓]".into(),
         Msg::ProviderPanelReasoningNo => "No [ ]".into(),
         Msg::ProviderPanelFieldMakeDefault => "Set as default".into(),
-        Msg::ProviderPanelSwitchHint => "←→ to switch".into(),
+        Msg::ProviderPanelSwitchHint => "".into(),
+        Msg::ProviderPanelSearchHint => "Enter".into(),
+        Msg::ProviderPanelPickProviderTitle => "Select provider".into(),
+        Msg::ProviderPanelPickAccountTitle => "Select provider".into(),
+        Msg::ProviderPanelPickEndpointTitle => "Select endpoint".into(),
+        Msg::ProviderPanelSelectHint => "Enter confirm · Esc back".into(),
+        Msg::ProviderPanelEnterSearch => "Enter search".into(),
+        Msg::ProviderPanelNoMatches => "No matching options".into(),
         Msg::ProviderPanelEnvHint { env } => format!("blank uses ${env}").into(),
         Msg::ProviderPanelDefaultValue => "auto-recommended".into(),
         Msg::ProviderPanelKeepOriginal => "blank keeps current value".into(),
-        Msg::ProviderPanelProviderFormHint => "Tab/↵ next (↵ on last saves)  ←→ vendor  Space toggle  Esc back".into(),
-        Msg::ProviderPanelAccountFormHint => "Tab/↵ next (↵ on last saves)  Esc back".into(),
-        Msg::ProviderPanelAddAccountHint => "Tab/↵ next (↵ on last saves)  ←→ protocol  Esc back  (name required; add models on Models tab)".into(),
-        Msg::ProviderPanelEditAccountLockedHint => "Tab/↵ next (↵ on last saves)  Esc back  (vendor protocol locked)".into(),
-        Msg::ProviderPanelEditAccountHint => "Tab/↵ next (↵ on last saves)  ←→ protocol  Esc back".into(),
+        Msg::ProviderPanelProviderFormHint => "Space toggle · Esc back".into(),
+        Msg::ProviderPanelAccountFormHint => "Esc back".into(),
+        Msg::ProviderPanelAddAccountHint => "Space toggle · Ctrl+N add · Ctrl+D remove · Ctrl+S save · Esc back".into(),
+        Msg::ProviderPanelEditAccountLockedHint => "Space toggle · Ctrl+S save · Esc back".into(),
+        Msg::ProviderPanelEditAccountHint => "Space toggle · Ctrl+N add · Ctrl+D remove · Ctrl+S save · Esc back".into(),
         Msg::ProviderPanelAccountNeedsKeyHint => "(provider not yet configured)".into(),
-        Msg::ProviderPanelModelFormHint => "Fetches upstream list on open · type to filter · ↑↓ select · Tab/↵ fill · ←→ switch account (empty model) · Space toggle · ↵ on last saves · Esc back".into(),
-        Msg::ProviderPanelModelPlaceholder => "(auto-recommended)".into(),
+        Msg::ProviderPanelModelFormHint => "Space toggle · Ctrl+S save · Esc back".into(),
+        Msg::ProviderPanelModelPlaceholder => "—".into(),
         Msg::ProviderPanelUpstreamListLabel => "Upstream models".into(),
-        Msg::ProviderPanelUpstreamPickHint => "↑↓ select · Tab/↵ fill".into(),
+        Msg::ProviderPanelUpstreamPickHint => "Tab/Enter".into(),
         Msg::ProviderPanelUpstreamLoading => "loading…".into(),
         Msg::ProviderPanelUpstreamLoaded { n } =>
-            format!("Loaded {n} upstream models · type to filter · ↑↓ select · Tab/↵ fill").into(),
+            format!("{n} models").into(),
         Msg::ProviderPanelUpstreamEmpty =>
             "Upstream catalog empty — type a model id".into(),
         Msg::ProviderPanelUpstreamFailed { error } =>
@@ -308,6 +340,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelUpstreamNoUrl =>
             "No upstream URL — type a model id".into(),
         // ── Model picker ──
+        Msg::ModelPickerTitle => "Select model".into(),
+        Msg::ModelPickerSearchPlaceholder => "Search model, provider, or type…".into(),
+        Msg::ModelsManagerTitle => "Manage models".into(),
+        Msg::ModelsManagerHint => "Enter edit · Ctrl+A add · Ctrl+D delete · Esc back".into(),
+        Msg::ModelsAddNewRow => "+ Add new model".into(),
+        Msg::ModelsDeleteConfirmTitle => "Delete model".into(),
+        Msg::ModelsDeleteConfirmBody { provider, model } =>
+            format!("Delete {provider} · {model}?").into(),
+        Msg::ModelsDeleteConfirmYes => "Delete".into(),
+        Msg::ModelsDeleteConfirmNo => "Cancel".into(),
         Msg::ModelPickerNoModelsConfigured =>
             "(no models configured — use /provider to add)".into(),
         Msg::ModelPickerNoModelsMatch => "(no models match)".into(),
@@ -439,7 +481,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── Welcome screen tips ──
         Msg::WelcomeTipsHeading => "Tips for getting started".into(),
-        Msg::WelcomeTipProvider => "add a model".into(),
+        Msg::WelcomeTipProvider => "manage providers".into(),
+        Msg::WelcomeTipModels => "manage models".into(),
         Msg::WelcomeTipModel => "set the default model".into(),
         Msg::WelcomeTipResume => "view session history".into(),
         Msg::WelcomeTipSetup => "re-initialize environment and configurations".into(),
@@ -898,7 +941,7 @@ Msg::PluginMgrInstallingLabel => "Installing…".into(),
         Msg::CmdDescResume => "List and switch between sessions (alias: use /sessions)".into(),
         Msg::CmdDescRename => "Rename current session".into(),
         Msg::CmdDescModel => "Switch model (set default / switch for this session)".into(),
-        Msg::CmdDescModelAdd => "Add a model".into(),
+        Msg::CmdDescModelAdd => "Manage models".into(),
         Msg::CmdDescProvider => "Add a provider".into(),
         Msg::CmdDescStatus => "Show session status".into(),
         Msg::CmdDescConfig => "Show config path".into(),
@@ -983,7 +1026,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
 ".into(),
         Msg::GuideMenuDocUrl => "".into(),
         Msg::CmdGuideFallbackPrompt { question } => format!(
-            "Answer the user's JeikCode usage/config question. FIRST call the `jeikcode_config_guide` tool with the best-matching `topic` (overview, prompts, models, mcp, skills, thesaurus, tools, directories, project, updates, or all). THEN answer concisely in the user's language based only on that tool output. Do not invent settings, and do not promote third-party skill stores.\n\nUser question: {question}"
+            "Answer the user's JeikCode usage/config question. FIRST call the `jeikcode_config_guide` tool with the best-matching `topic` (overview, prompts, models, mcp, codeexplore, tools, project, updates, session, or all). THEN answer concisely in the user's language based only on that tool output. Do not invent settings, and do not promote third-party skill stores.\n\nUser question: {question}"
         ).into(),
         Msg::CmdGuideInstalling => "Preparing guide answer, please wait...".into(),
         Msg::CmdGuideAutoInstall => "Optional ask skill not installed — using built-in guide.".into(),
@@ -1071,6 +1114,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CtxProvider => "Provider".into(),
         Msg::CtxCtxName => "ctx".into(),
         Msg::CtxLabelSystemPrompt => "System prompt".into(),
+        Msg::CtxLabelSkillsPrompt => "Skills prompt".into(),
+        Msg::CtxLabelMcpPrompt => "MCP prompt".into(),
         Msg::CtxLabelToolDefs => "Tool defs".into(),
         Msg::CtxLabelColdZone => "Cold zone".into(),
         Msg::CtxLabelMessages => "Messages".into(),
@@ -1083,6 +1128,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CompactStarting => "(compacting with LLM summary...)\n".into(),
         Msg::CompactInterrupted =>
             "(compaction interrupted — the coding runtime changed or stopped)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("Target model context window ({window}) is too small for system instructions, tool definitions, and summary overhead (~{overhead}). Auto-compaction is paused; increase the context window, switch to a larger model, or start a new session.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Compacted with the previous model ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync =>
             "Cannot compact while live sync is active; run /sync off first".into(),
         Msg::CompactUnavailableDuringResync =>
@@ -1292,6 +1341,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliAboutMcpLogin => "Complete OAuth login for a remote MCP server".into(),
         Msg::CliAboutMcpLogout => "Remove saved OAuth credentials for a remote MCP server".into(),
         Msg::CliHelpContinue => "Continue the previous session instead of starting a new one".into(),
+        Msg::CliHelpResume => "Resume a specific session by ID (or \"latest\")".into(),
+        Msg::CliHelpInitialPrompt => "Launch the interactive TUI and submit an initial prompt".into(),
         Msg::CliHelpProvider => "Provider to use (overrides config default)".into(),
         Msg::CliHelpModel => "Model to use (overrides config provider model)".into(),
         Msg::CliHelpLang => "Set interface language (e.g. en, zh-CN, zh)".into(),

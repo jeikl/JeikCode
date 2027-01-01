@@ -37,6 +37,7 @@ import {
   type ProcessGroupBlock,
   type ProcessGroupSummary,
   type ProcessItem,
+  type TurnAssistantBlock,
   type WaitGroupBlock,
 } from '../../lib/processDisplay';
 import { resolveInlineStatusMode } from '../../lib/compactionPhase';
@@ -607,17 +608,148 @@ function computeLiveToolDiffStats(tool: ToolRow) {
 
 const PROCESS_BODY_BOTTOM_SLACK = 48;
 
+function processItemEqual(a: ProcessItem, b: ProcessItem): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key || a.origIdx !== b.origIdx) return false;
+  if (a.kind === 'tool' && b.kind === 'tool') return a.tool === b.tool;
+  if (a.kind === 'reasoning' && b.kind === 'reasoning') return a.text === b.text;
+  if (a.kind === 'rate_limited' && b.kind === 'rate_limited') return a.text === b.text;
+  if (a.kind === 'notice' && b.kind === 'notice') return a.part === b.part;
+  if (a.kind === 'model_switch' && b.kind === 'model_switch') {
+    return a.model === b.model && a.effort === b.effort;
+  }
+  return false;
+}
+
+function processGroupEqual(a: ProcessGroupBlock, b: ProcessGroupBlock): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.hasSearchHit !== b.hasSearchHit ||
+    a.items.length !== b.items.length ||
+    a.summary.runningCount !== b.summary.runningCount ||
+    a.summary.errorCount !== b.summary.errorCount ||
+    a.summary.toolCount !== b.summary.toolCount
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i++) {
+    if (!processItemEqual(a.items[i], b.items[i])) return false;
+  }
+  return true;
+}
+
+function turnBlockEqual(a: TurnAssistantBlock, b: TurnAssistantBlock): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  if (a.kind === 'process_group' && b.kind === 'process_group') return processGroupEqual(a, b);
+  if (a.kind === 'reply' && b.kind === 'reply') return a.text === b.text && a.origIdx === b.origIdx;
+  if (a.kind === 'notice' && b.kind === 'notice') return a.part === b.part && a.origIdx === b.origIdx;
+  if (a.kind === 'rate_limited' && b.kind === 'rate_limited') {
+    return a.text === b.text && a.origIdx === b.origIdx;
+  }
+  if (a.kind === 'model_switch' && b.kind === 'model_switch') {
+    return a.model === b.model && a.effort === b.effort && a.origIdx === b.origIdx;
+  }
+  return false;
+}
+
+function turnSegmentEqual(a: AssistantTurnSegment, b: AssistantTurnSegment): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.isLive !== b.isLive ||
+    a.hasEmptyLivePlaceholder !== b.hasEmptyLivePlaceholder ||
+    a.hasSearchHitInProcess !== b.hasSearchHitInProcess ||
+    a.trailingTodos !== b.trailingTodos ||
+    a.footerEntry.origIdx !== b.footerEntry.origIdx ||
+    a.footerEntry.msg !== b.footerEntry.msg ||
+    a.blocks.length !== b.blocks.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.blocks.length; i++) {
+    if (!turnBlockEqual(a.blocks[i], b.blocks[i])) return false;
+  }
+  return true;
+}
+
+interface ProcessGroupCardProps {
+  group: ProcessGroupBlock;
+  sessionId?: string;
+  search: string;
+  allowLiveAnimation?: boolean;
+  registerRef: (origIdx: number, el: HTMLElement | null) => void;
+}
+
+interface TurnKeyDetailsViewProps {
+  segment: AssistantTurnSegment;
+  isLastVisibleTurn: boolean;
+  isLastInTurn: boolean;
+  busy: boolean;
+  timeLabel?: string;
+  timeFull?: string;
+  liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
+  turnTotalMs?: number;
+  turnLastText: string;
+  turnAllText: string;
+  isCompacting?: boolean;
+  isSleeping?: boolean;
+  search: string;
+  sessionId?: string;
+  onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
+  onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
+  onDelete?: () => void;
+  cwd?: string;
+}
+
+function processGroupPropsEqual(prev: ProcessGroupCardProps, next: ProcessGroupCardProps): boolean {
+  return (
+    prev.sessionId === next.sessionId &&
+    prev.search === next.search &&
+    (prev.allowLiveAnimation ?? true) === (next.allowLiveAnimation ?? true) &&
+    processGroupEqual(prev.group, next.group)
+  );
+}
+
+function turnKeyDetailsPropsEqual(
+  prev: TurnKeyDetailsViewProps,
+  next: TurnKeyDetailsViewProps,
+): boolean {
+  return (
+    prev.isLastVisibleTurn === next.isLastVisibleTurn &&
+    prev.isLastInTurn === next.isLastInTurn &&
+    prev.busy === next.busy &&
+    prev.timeLabel === next.timeLabel &&
+    prev.timeFull === next.timeFull &&
+    prev.liveAnchorMs === next.liveAnchorMs &&
+    prev.livePausedAtMs === next.livePausedAtMs &&
+    prev.livePausedOffsetMs === next.livePausedOffsetMs &&
+    prev.turnTotalMs === next.turnTotalMs &&
+    prev.turnLastText === next.turnLastText &&
+    prev.turnAllText === next.turnAllText &&
+    prev.isCompacting === next.isCompacting &&
+    prev.isSleeping === next.isSleeping &&
+    prev.search === next.search &&
+    prev.sessionId === next.sessionId &&
+    prev.cwd === next.cwd &&
+    Boolean(prev.onRegenerate) === Boolean(next.onRegenerate) &&
+    Boolean(prev.onFork) === Boolean(next.onFork) &&
+    Boolean(prev.onDelete) === Boolean(next.onDelete) &&
+    turnSegmentEqual(prev.segment, next.segment)
+  );
+}
+
 export const ProcessGroupCard = memo(function ProcessGroupCard({
   group,
   sessionId,
   search,
+  allowLiveAnimation,
   registerRef,
-}: {
-  group: ProcessGroupBlock;
-  sessionId?: string;
-  search: string;
-  registerRef: (origIdx: number, el: HTMLElement | null) => void;
-}) {
+}: ProcessGroupCardProps) {
   const { t, lang } = useSettings();
   const autoOpenTrigger = shouldAutoOpenProcessGroup(group);
   const [open, setOpen] = useState<boolean>(() => autoOpenTrigger);
@@ -641,6 +773,9 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   }, [autoOpenTrigger]);
 
   const { summary } = group;
+  // Gate running chrome/shimmer to the live trailing process group so settled turns
+  // and closed earlier groups inside a long turn never spin 19+ animations at once.
+  const isActiveRunning = summary.isRunning && (allowLiveAnimation ?? true);
   const latestItem = latestActiveProcessItem(group.items);
   const liveScrollStamp = `${group.items.length}:${summary.runningCount}:${
     latestItem
@@ -672,12 +807,12 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   }, [open, liveScrollStamp]);
 
   const liveTool =
-    summary.isRunning && latestItem?.kind === 'tool' ? latestItem.tool : null;
+    isActiveRunning && latestItem?.kind === 'tool' ? latestItem.tool : null;
   const liveReasoning =
     latestItem?.kind === 'reasoning' &&
     summary.systemEventCount === 0 &&
     summary.progressPulseCount === 0 &&
-    (summary.isRunning || summary.toolCount === 0)
+    (isActiveRunning || summary.toolCount === 0)
       ? latestItem
       : null;
 
@@ -686,7 +821,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     primaryCat = classifyToolProcessCategory(liveTool.name);
   } else if (liveReasoning) {
     primaryCat = 'thinking';
-  } else if (summary.isRunning) {
+  } else if (isActiveRunning) {
     primaryCat = summary.liveCategory;
   } else {
     primaryCat = summary.rankedCategories[0] ?? 'thinking';
@@ -764,11 +899,11 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     const singleLine = latestReasoningSingleLine(liveReasoning.text);
     const reasoningOnly = summary.toolCount === 0;
     const label = reasoningOnly
-      ? t(summary.isRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
+      ? t(isActiveRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
       : t('chat.thinking');
     headerMain = (
       <>
-        <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
+        <span class={'process-group-label' + (isActiveRunning ? ' codex-shimmer-status' : '')}>
           {label}
         </span>
         {!open && singleLine && (
@@ -779,13 +914,13 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       </>
     );
   } else {
-    const titleText = summary.isRunning
+    const titleText = isActiveRunning
       ? t(processRunningLabelKey(summary.liveCategory))
       : formatCategorySummary(summary, lang, t);
-    const detailText = summary.isRunning ? summary.liveDetail : '';
+    const detailText = isActiveRunning ? summary.liveDetail : '';
     headerMain = (
       <>
-        <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
+        <span class={'process-group-label' + (isActiveRunning ? ' codex-shimmer-status' : '')}>
           {titleText}
         </span>
         {detailText && (
@@ -805,7 +940,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       class={
         'process-group-card' +
         (open ? ' is-open' : '') +
-        (summary.isRunning ? ' is-running' : '') +
+        (isActiveRunning ? ' is-running' : '') +
         (summary.hasAttention ? ' has-attention' : '')
       }
       data-process-group={group.key}
@@ -870,7 +1005,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       )}
     </div>
   );
-});
+}, processGroupPropsEqual);
 
 /**
  * Renders one Turn segment of consecutive assistant messages in Key Details mode:
@@ -899,29 +1034,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   onFork,
   onDelete,
   cwd,
-}: {
-  segment: AssistantTurnSegment;
-  isLastVisibleTurn: boolean;
-  isLastInTurn: boolean;
-  busy: boolean;
-  timeLabel?: string;
-  timeFull?: string;
-  liveAnchorMs?: number;
-  livePausedAtMs?: number | null;
-  livePausedOffsetMs?: number;
-  turnTotalMs?: number;
-  turnLastText: string;
-  turnAllText: string;
-  isCompacting?: boolean;
-  isSleeping?: boolean;
-  search: string;
-  sessionId?: string;
-  onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
-  onRegenerate?: () => void;
-  onFork?: (anchorEl: HTMLElement) => void;
-  onDelete?: () => void;
-  cwd?: string;
-}) {
+}: TurnKeyDetailsViewProps) {
   const { t } = useSettings();
   const { footerEntry } = segment;
   const streaming = segment.isLive && busy;
@@ -961,9 +1074,14 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
     }
   };
 
+  const lastProcessIdx = segment.blocks.reduce(
+    (last, b, idx) => (b.kind === 'process_group' ? idx : last),
+    -1,
+  );
+
   return (
     <div class={cls} ref={bindContainerRef}>
-      {segment.blocks.map((block) => {
+      {segment.blocks.map((block, blockIdx) => {
         if (block.kind === 'process_group') {
           return (
             <ProcessGroupCard
@@ -971,6 +1089,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
               group={block}
               sessionId={sessionId}
               search={search}
+              allowLiveAnimation={streaming && blockIdx === lastProcessIdx}
               registerRef={registerItemRef}
             />
           );
@@ -1067,8 +1186,9 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
         livePausedAtMs={livePausedAtMs}
         livePausedOffsetMs={livePausedOffsetMs}
         readOnly={isLastInTurn && footerEntry.msg.readOnly === true}
+        readOnlyReason={footerEntry.msg.readOnlyReason}
         copyBtn={copyBtn}
       />
     </div>
   );
-});
+}, turnKeyDetailsPropsEqual);

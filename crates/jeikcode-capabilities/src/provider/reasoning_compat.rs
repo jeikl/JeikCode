@@ -15,6 +15,22 @@ use serde::{Deserialize, Serialize};
 
 use super::thinking;
 
+/// TTL for `probe_400`-learned global provider capabilities (7 days).
+/// Explicit `config` overrides never expire.
+pub(crate) const PROBE_CAPABILITY_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Whether a learned `probe_400` profile has passed [`PROBE_CAPABILITY_TTL_MS`].
+/// `config` and `legacy` entries (or entries without a timestamp) never expire.
+pub(crate) fn is_probe_profile_expired(profile: &ReasoningCompatProfile, now_ms: u64) -> bool {
+    if profile.source.as_deref() != Some("probe_400") {
+        return false;
+    }
+    let Some(verified_at_ms) = profile.verified_at_ms.filter(|&ts| ts > 0) else {
+        return false;
+    };
+    now_ms > verified_at_ms && now_ms.saturating_sub(verified_at_ms) >= PROBE_CAPABILITY_TTL_MS
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct ReasoningCompatProfile {
@@ -40,6 +56,9 @@ pub(crate) struct ReasoningCompatProfile {
     /// reasoning field (placeholder when no real reasoning was captured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_assistant_field: Option<bool>,
+    /// Learned gateway capability: endpoint explicitly rejects the tool `strict` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_unsupported: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,19 +262,126 @@ fn has_missing_required_wording(message: &str) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// Single shared decision for a 400/422 historical-reasoning rejection across
+/// all four protocol adapters. Prevents cross-protocol/foreign history incidents
+/// and ambiguous parameter errors from poisoning a model's global profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryRejectAction {
+    /// History contains foreign/cross-protocol/other-model reasoning blocks.
+    /// Return the error to the kernel so its two-phase `rejected_for` flow
+    /// isolates only the foreign blocks without touching session/global state.
+    RejectForeignBlocksOnly,
+    /// Pure own-scope history, but the rejection wording is ambiguous
+    /// (e.g. bare `"reasoning"` + bare `"invalid"`). Exclude for this session only.
+    SessionExcludeOnly,
+    /// Pure own-scope history with high-confidence field-level rejection.
+    /// Exclude for this session and promote to the global profile (with TTL).
+    PromoteGlobalExclude,
+}
+
+fn has_explicit_history_field_name(message: &str) -> bool {
+    [
+        "reasoning_content",
+        "reasoning content",
+        "reasoning_details",
+        "reasoning details",
+        "encrypted_content",
+        "encrypted content",
+        "thought_signature",
+        "thought signature",
+        "thinking block",
+        "thinking_block",
+        "messages[",
+        "input[",
+        "contents[",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn has_high_confidence_rejection_wording(message: &str) -> bool {
+    [
+        "not allowed",
+        "is not permitted",
+        "are not permitted",
+        "extra inputs",
+        "extra_forbidden",
+        "not supported",
+        "unsupported",
+        "unexpected",
+        "unrecognized",
+        "unknown field",
+        "unknown name",
+        "must not",
+        "should not",
+        "not permitted",
+        "disallowed",
+        "does not support",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn is_non_history_reasoning_param_error(message: &str) -> bool {
+    [
+        "reasoning.summary",
+        "reasoning_summary",
+        "reasoning.effort",
+        "reasoning_effort",
+        "reasoning effort",
+        "reasoning_parameter",
+        "reasoning parameter",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
 /// Deterministic 400/422 classifier: the provider rejected echoed historical
 /// reasoning (e.g. `reasoning_content` / `thinking` / `reasoning_details`).
-/// Callers retry with the effective history policy forced to `Exclude`; a
-/// successful retry is persisted into `ReasoningCompatProfile.history_echo`.
 pub(crate) fn is_reasoning_history_rejection(err: &ProviderError) -> bool {
     if !matches!(err.http_status, Some(400) | Some(422)) || err.is_context_overflow() {
         return false;
     }
     let message = err.message.to_ascii_lowercase();
+    if is_non_history_reasoning_param_error(&message) {
+        return false;
+    }
     mentions_reasoning_history(&message)
         && has_rejection_wording(&message)
         && !has_missing_required_wording(&message)
         && !message.contains("one of")
+}
+
+/// Unified history-rejection scoping classifier shared by Chat, Responses,
+/// Anthropic, and Gemini.
+pub(crate) fn classify_history_rejection(
+    err: &ProviderError,
+    has_foreign_or_cross_model_reasoning: bool,
+) -> Option<HistoryRejectAction> {
+    if !is_reasoning_history_rejection(err) {
+        return None;
+    }
+    if has_foreign_or_cross_model_reasoning {
+        return Some(HistoryRejectAction::RejectForeignBlocksOnly);
+    }
+    let message = err.message.to_ascii_lowercase();
+    if has_explicit_history_field_name(&message) && has_high_confidence_rejection_wording(&message)
+    {
+        Some(HistoryRejectAction::PromoteGlobalExclude)
+    } else {
+        Some(HistoryRejectAction::SessionExcludeOnly)
+    }
+}
+
+/// Deterministic 400/422 classifier: upstream rejected optional prompt-cache TTL
+/// fields (`prompt_cache_retention` or `prompt_cache_options`).
+pub(crate) fn is_prompt_cache_ttl_rejected(err: &ProviderError) -> bool {
+    if !matches!(err.http_status, Some(400) | Some(422)) {
+        return false;
+    }
+    let message = err.message.to_ascii_lowercase();
+    (message.contains("prompt_cache_retention") || message.contains("prompt_cache_options"))
+        && has_rejection_wording(&message)
 }
 
 /// Deterministic 400/422 classifier: an assistant history message is missing a
@@ -375,5 +501,58 @@ mod tests {
             401,
             "reasoning_content not allowed"
         )));
+    }
+
+    #[test]
+    fn classify_history_rejection_separates_foreign_ambiguous_and_high_confidence() {
+        let field_err = err(
+            400,
+            "Extra inputs are not permitted: messages[1].reasoning_content",
+        );
+        assert_eq!(
+            classify_history_rejection(&field_err, true),
+            Some(HistoryRejectAction::RejectForeignBlocksOnly)
+        );
+        assert_eq!(
+            classify_history_rejection(&field_err, false),
+            Some(HistoryRejectAction::PromoteGlobalExclude)
+        );
+
+        let ambiguous = err(400, "invalid reasoning payload");
+        assert_eq!(
+            classify_history_rejection(&ambiguous, false),
+            Some(HistoryRejectAction::SessionExcludeOnly)
+        );
+
+        let param_err = err(400, "invalid reasoning.summary value");
+        assert_eq!(classify_history_rejection(&param_err, false), None);
+
+        let ttl_err = err(400, "Unrecognized request argument: prompt_cache_options");
+        assert!(is_prompt_cache_ttl_rejected(&ttl_err));
+        assert!(!is_prompt_cache_ttl_rejected(&err(
+            400,
+            "invalid temperature"
+        )));
+    }
+
+    #[test]
+    fn probe_profile_ttl_expires_only_probe_400_entries() {
+        let mut p = ReasoningCompatProfile::default();
+        p.source = Some("probe_400".into());
+        p.verified_at_ms = Some(1_000);
+        assert!(!is_probe_profile_expired(
+            &p,
+            1_000 + PROBE_CAPABILITY_TTL_MS - 1
+        ));
+        assert!(is_probe_profile_expired(
+            &p,
+            1_000 + PROBE_CAPABILITY_TTL_MS
+        ));
+
+        p.source = Some("config".into());
+        assert!(!is_probe_profile_expired(
+            &p,
+            1_000 + PROBE_CAPABILITY_TTL_MS * 10
+        ));
     }
 }

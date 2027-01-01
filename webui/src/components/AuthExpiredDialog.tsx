@@ -1,47 +1,47 @@
-// 认证失效遮罩：服务端已换 token，而本页保存的旧凭据被反复拒绝时的唯一出口。
-//
-// 历史实现是在 401 时 `location.reload()`，但旧 token 仍留在 storage 中，刷新后
-// 继续 401，形成无限刷新。这里改成阻塞式重连：粘贴新的访问链接/token，先用
-// /config 校验，成功才写入存储并整页重载。
+// 认证失效全屏锁定页：服务端已作废旧 token / 登录态过期后，彻底卸载业务视图
+// （会话列表、标题与消息均不在 DOM 中），且不可取消或点击遮罩绕过。
 
-import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useT } from '../settings';
-import { applyWebuiToken, isAuthExpired, onAuthExpiredChange } from '../api';
-import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { applyWebuiToken, getAuthLockReason, isAuthExpired, onAuthExpiredChange } from '../api';
 
-export function AuthExpiredDialog() {
+export interface AuthExpiredDialogProps {
+  /** 由 App 的 authLocked 分支直接挂载时传 true，保证首帧即渲染解锁页。 */
+  forceOpen?: boolean;
+}
+
+export function AuthExpiredDialog({ forceOpen = false }: AuthExpiredDialogProps = {}) {
   const t = useT();
   const [expired, setExpired] = useState(isAuthExpired);
-  const [dismissed, setDismissed] = useState(false);
+  const [lockReason, setLockReason] = useState(getAuthLockReason);
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(
-    () =>
-      onAuthExpiredChange((next) => {
-        setExpired(next);
-        if (next) {
-          // 新一轮失效必须重新露出遮罩，并清掉上一轮的错误与输入状态。
-          setDismissed(false);
-          setBusy(false);
-          setError(null);
-        }
-      }),
-    [],
-  );
+  const visible = forceOpen || expired;
 
   useEffect(() => {
-    if (expired && !dismissed) inputRef.current?.focus();
-  }, [expired, dismissed]);
+    const unsubscribe = onAuthExpiredChange((next) => {
+      setExpired(next);
+      setLockReason(getAuthLockReason());
+      if (next) {
+        setBusy(false);
+        setError(null);
+      }
+    });
+    // 订阅后补同步一次，防止 401 在首帧渲染与 useEffect 挂载之间到达而漏通知。
+    if (isAuthExpired()) {
+      setExpired(true);
+      setLockReason(getAuthLockReason());
+    }
+    return unsubscribe;
+  }, []);
 
-  const backdropDismiss = useBackdropDismiss(() => {
-    if (!busy) setDismissed(true);
-  });
+  useEffect(() => {
+    if (visible) inputRef.current?.focus();
+  }, [visible]);
 
-  if (!expired || dismissed) return null;
+  if (!visible) return null;
 
   const submit = async () => {
     if (busy) return;
@@ -51,7 +51,6 @@ export function AuthExpiredDialog() {
     setError(null);
     try {
       await applyWebuiToken(raw);
-      // 新凭据已通过 /config 校验并落盘：整页重载让所有缓存视图与流重新握手。
       window.location.reload();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -60,46 +59,44 @@ export function AuthExpiredDialog() {
     }
   };
 
-  const modal = (
-    <div class="modal-overlay confirm-modal-overlay" {...backdropDismiss}>
+  const lockScreen = (
+    <div class="auth-locked-screen" role="dialog" aria-modal="true" aria-label={t('auth.expiredTitle')}>
       <form
-        class="modal-card modal-card-sm"
-        role="dialog"
-        aria-modal="true"
+        class="modal-card modal-card-sm auth-locked-card"
         onSubmit={(e) => {
           e.preventDefault();
           void submit();
         }}
       >
-        <div class="modal-header">
-          <h3>{t('auth.expiredTitle')}</h3>
-        </div>
-        <div class="modal-body">
-          <p class="field-hint" style="margin: 0 0 10px; line-height: 1.5;">{t('auth.expiredBody')}</p>
-          <div class="modal-input-wrap">
-            <input
-              ref={inputRef}
-              type="text"
-              class="input modal-input"
-              value={value}
-              placeholder={t('auth.tokenPlaceholder')}
-              onInput={(e) => setValue((e.target as HTMLInputElement).value)}
-              disabled={busy}
-              autocomplete="off"
-              spellcheck={false}
-            />
+        <div class="auth-locked-head">
+          <span class="auth-locked-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+          </span>
+          <div>
+            <h3 class="auth-locked-title">{t('auth.expiredTitle')}</h3>
+            <p class="auth-locked-subtitle">
+              {lockReason === 'external_change' ? t('auth.externalChangedBody') : t('auth.expiredBody')}
+            </p>
           </div>
-          {error && <div class="modal-error">{error}</div>}
         </div>
-        <div class="modal-footer">
-          <button
-            type="button"
-            class="btn btn-secondary"
-            onClick={() => setDismissed(true)}
+        <div class="modal-input-wrap">
+          <input
+            ref={inputRef}
+            type="text"
+            class="input modal-input"
+            value={value}
+            placeholder={t('auth.tokenPlaceholder')}
+            onInput={(e) => setValue((e.target as HTMLInputElement).value)}
             disabled={busy}
-          >
-            {t('common.cancel')}
-          </button>
+            autocomplete="off"
+            spellcheck={false}
+          />
+        </div>
+        {error && <div class="modal-error">{error}</div>}
+        <div class="modal-footer auth-locked-footer">
           <button type="submit" class="btn btn-primary" disabled={busy || !value.trim()}>
             {busy ? t('auth.reconnecting') : t('auth.reconnect')}
           </button>
@@ -108,5 +105,6 @@ export function AuthExpiredDialog() {
     </div>
   );
 
-  return typeof document === 'undefined' ? modal : createPortal(modal, document.body);
+  // 直接内联渲染（CSS 已为 position: fixed; inset: 0; z-index: 200000），避免依赖 document.body Portal。
+  return lockScreen;
 }

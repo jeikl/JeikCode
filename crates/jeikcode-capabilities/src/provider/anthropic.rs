@@ -114,6 +114,8 @@ pub struct AnthropicConfig {
     pub extra_body: Option<Value>,
     /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
     pub http_policy: crate::http_pool::ProviderHttpPolicy,
+    /// 为 true 时原样使用 `base_url` 作为完整请求 URL，不再自动补全 `/v1/messages`。
+    pub full_url: bool,
 }
 
 impl AnthropicConfig {
@@ -149,6 +151,7 @@ impl AnthropicConfig {
             extra_headers: None,
             extra_body: None,
             http_policy: Default::default(),
+            full_url: false,
         }
     }
 }
@@ -164,6 +167,8 @@ pub struct AnthropicProvider {
     session_id: std::sync::OnceLock<String>,
     /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为通用字段转译。
     same_host_raw_downgraded: AtomicBool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    session_history_exclude: AtomicBool,
 }
 
 fn anthropic_provider_scope(cfg: &AnthropicConfig) -> String {
@@ -193,7 +198,11 @@ impl AnthropicProvider {
 
     pub fn new(cfg: AnthropicConfig) -> Result<Self, ProviderError> {
         let policy = Self::resolve_policy(&cfg);
-        let url = messages_endpoint_url(&cfg.base_url);
+        let url = if cfg.full_url {
+            cfg.base_url.trim().to_string()
+        } else {
+            messages_endpoint_url(&cfg.base_url)
+        };
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
         let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             cfg.connect_timeout,
@@ -209,6 +218,7 @@ impl AnthropicProvider {
             url,
             session_id: std::sync::OnceLock::new(),
             same_host_raw_downgraded: AtomicBool::new(false),
+            session_history_exclude: AtomicBool::new(false),
         })
     }
 
@@ -217,7 +227,13 @@ impl AnthropicProvider {
     }
 
     fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
-        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+        if let Some(explicit) = self.cfg.reasoning_policy {
+            return explicit;
+        }
+        if self.session_history_exclude.load(Ordering::Relaxed) {
+            return ReasoningPolicy::Exclude;
+        }
+        super::resolve_effective_history_policy(scope, None, self.policy)
     }
 }
 
@@ -248,6 +264,9 @@ impl LlmProvider for AnthropicProvider {
             if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
                 if profile.same_host_raw_downgraded {
                     self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                }
+                if profile.history_exclude {
+                    self.session_history_exclude.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -280,9 +299,13 @@ impl LlmProvider for AnthropicProvider {
             super::load_off_wire_override(&scope).as_deref() == Some("omit");
         let mut thinking_fallback_retried = false;
         let mut history_reasoning_retried = false;
-        let mut learned_history_exclude = false;
+        let mut pending_history_reject_action: Option<
+            super::reasoning_compat::HistoryRejectAction,
+        > = None;
         let has_same_host_raw = history_policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
+        let has_foreign_or_cross_model =
+            super::has_foreign_or_cross_model_reasoning(messages, &scope, None);
 
         let resp = loop {
             let body = build_request_body_full(
@@ -312,8 +335,23 @@ impl LlmProvider for AnthropicProvider {
             .await
             {
                 Ok(resp) => {
-                    if learned_history_exclude {
-                        super::store_history_echo_override(&scope, "exclude");
+                    if let Some(action) = pending_history_reject_action {
+                        match action {
+                            super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                                super::store_history_echo_override(&scope, "exclude");
+                            }
+                            super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                            }
+                            super::reasoning_compat::HistoryRejectAction::RejectForeignBlocksOnly => {}
+                        }
                     }
                     break resp;
                 }
@@ -326,20 +364,33 @@ impl LlmProvider for AnthropicProvider {
                     super::update_session_compat(&session_id, &scope, |p| {
                         p.same_host_raw_downgraded = true;
                     });
-                    super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                     allow_same_host_raw = false;
                 }
                 Err(err)
                     if !history_reasoning_retried
                         && history_policy == ReasoningPolicy::Include
                         && super::messages_have_reasoning_payload(messages)
-                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                        && matches!(
+                            super::reasoning_compat::classify_history_rejection(
+                                &err,
+                                has_foreign_or_cross_model,
+                            ),
+                            Some(
+                                super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly
+                                    | super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude
+                            )
+                        ) =>
                 {
+                    let action = super::reasoning_compat::classify_history_rejection(
+                        &err,
+                        has_foreign_or_cross_model,
+                    );
                     history_policy = ReasoningPolicy::Exclude;
                     history_reasoning_retried = true;
-                    learned_history_exclude = true;
+                    pending_history_reject_action = action;
                     tracing::info!(
                         scope = %scope,
+                        action = ?action,
                         "reasoning compat: Anthropic rejected historical thinking; retrying with history excluded"
                     );
                     continue;
@@ -549,7 +600,17 @@ async fn open_stream(
         let send = match retry::send_with_ttfb(req, open_timeout).await {
             retry::OpenSend::Timeout => {
                 if attempt < policy.max_attempts {
-                    tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                    let wait = retry::compute_backoff(attempt, policy);
+                    super::record_provider_open_retry(
+                        Some(session_id),
+                        "anthropic",
+                        "timeout",
+                        None,
+                        attempt,
+                        wait.as_millis() as u64,
+                        "ttfb open timeout; retrying",
+                    );
+                    tokio::time::sleep(wait).await;
                     attempt += 1;
                     continue;
                 }
@@ -571,6 +632,15 @@ async fn open_stream(
                     {
                         let wait = retry::parse_retry_after(resp.headers())
                             .unwrap_or_else(|| retry::compute_backoff(attempt, policy));
+                        super::record_provider_open_retry(
+                            Some(session_id),
+                            "anthropic",
+                            "retry",
+                            Some(code),
+                            attempt,
+                            wait.as_millis() as u64,
+                            &format!("HTTP {code} open retry"),
+                        );
                         tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;
@@ -1192,6 +1262,8 @@ struct BlockState {
     input_json: String,
     /// `content_block_start` 中已预填充非空 `input` 时置 true；若后续来了 delta 则切换为流式拼接。
     has_prefilled_input: bool,
+    /// 是否已在首条 `ToolCallDelta` 上附带过 `id`/`name`。
+    announced_tool_meta: bool,
     // thinking / redacted_thinking:
     thinking_text: String,
     signature: String,
@@ -1502,8 +1574,8 @@ impl AnthropicSseDecoder {
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let b = self.block_mut(index);
                         if !frag.is_empty() {
-                            let b = self.block_mut(index);
                             if b.has_prefilled_input {
                                 // 若服务端先在 start 发了初始对象后又补流式 delta，切回以流式为准防双拼接。
                                 b.input_json.clear();
@@ -1511,10 +1583,20 @@ impl AnthropicSseDecoder {
                             }
                             b.input_json.push_str(&frag);
                         }
+                        let (delta_id, delta_name) =
+                            if !b.announced_tool_meta && (!b.id.is_empty() || !b.name.is_empty()) {
+                                b.announced_tool_meta = true;
+                                (
+                                    (!b.id.is_empty()).then(|| b.id.clone()),
+                                    (!b.name.is_empty()).then(|| b.name.clone()),
+                                )
+                            } else {
+                                (None, None)
+                            };
                         out.push(StreamEvent::ToolCallDelta {
                             index: index as u32,
-                            id: None,
-                            name: None,
+                            id: delta_id,
+                            name: delta_name,
                             arguments: frag,
                         });
                     }

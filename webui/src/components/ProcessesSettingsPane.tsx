@@ -33,6 +33,10 @@ function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
     },
     tool_timeouts: { ...src.tool_timeouts },
     mcp_session_idle_ttl_secs: src.mcp_session_idle_ttl_secs,
+    mcp_initial_connect_wait_secs: Math.max(
+      20,
+      src.mcp_initial_connect_wait_secs ?? DEFAULT_RUNTIME_SETTINGS.mcp_initial_connect_wait_secs,
+    ),
     coding: { ...src.coding },
     subagent: { ...src.subagent },
     tool_output_no_fold_tools: [...src.tool_output_no_fold_tools],
@@ -49,6 +53,7 @@ function runtimeEqual(a: RuntimeSettingsConfig, b: RuntimeSettingsConfig): boole
     a.tool_timeouts.web_request_secs !== b.tool_timeouts.web_request_secs ||
     a.tool_timeouts.mcp_secs !== b.tool_timeouts.mcp_secs ||
     a.mcp_session_idle_ttl_secs !== b.mcp_session_idle_ttl_secs ||
+    a.mcp_initial_connect_wait_secs !== b.mcp_initial_connect_wait_secs ||
     a.coding.connect_timeout_secs !== b.coding.connect_timeout_secs ||
     a.coding.open_timeout_secs !== b.coding.open_timeout_secs ||
     a.coding.ttft_secs !== b.coding.ttft_secs ||
@@ -477,6 +482,7 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
         bash: draft.bash,
         tool_timeouts: draft.tool_timeouts,
         mcp_session_idle_ttl_secs: draft.mcp_session_idle_ttl_secs,
+        mcp_initial_connect_wait_secs: Math.max(20, draft.mcp_initial_connect_wait_secs),
         coding: draft.coding,
         subagent: draft.subagent,
         tool_output_no_fold_tools: draft.tool_output_no_fold_tools,
@@ -558,7 +564,6 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
         <div class="ds-setting-row">
           <div class="ds-setting-info">
             <span class="ds-setting-title">{t('settings.procWebSearchProviderTitle')}</span>
-            <span class="ds-setting-desc">{t('settings.procWebSearchProviderDesc')}</span>
           </div>
           <div class="ds-setting-control">
             <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.procWebSearchProviderTitle')}>
@@ -819,6 +824,28 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
                 setDraft((prev) => ({
                   ...prev,
                   tool_timeouts: { ...prev.tool_timeouts, mcp_secs: v },
+                }))
+              }
+            />
+          </div>
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procMcpInitialWaitTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procMcpInitialWaitDesc')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <SettingsNumberInput
+              value={draft.mcp_initial_connect_wait_secs}
+              min={20}
+              max={300}
+              unit="s"
+              ariaLabel={t('settings.procMcpInitialWaitTitle')}
+              onCommit={(v) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  mcp_initial_connect_wait_secs: Math.max(20, v),
                 }))
               }
             />

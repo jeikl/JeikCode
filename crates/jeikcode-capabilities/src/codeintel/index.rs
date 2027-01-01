@@ -275,13 +275,13 @@ fn parse_yaml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
                 };
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, key, line_num),
-                    name: key.to_string(),
+                    name: Arc::from(key),
                     kind,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: (line_num + 3).min(lines.len()),
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -290,13 +290,13 @@ fn parse_yaml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
             if !val.is_empty() && val.len() >= 3 && !val.contains(' ') {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, val, line_num),
-                    name: val.to_string(),
+                    name: Arc::from(val),
                     kind: SymbolKind::PluginDeclaration,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -326,13 +326,13 @@ fn parse_toml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
             if !section.is_empty() {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, section, line_num),
-                    name: section.to_string(),
+                    name: Arc::from(section),
                     kind: SymbolKind::ConfigProperty,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -344,13 +344,13 @@ fn parse_toml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
             if !key.is_empty() && key.len() >= 2 && !key.contains(' ') {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, key, line_num),
-                    name: key.to_string(),
+                    name: Arc::from(key),
                     kind: SymbolKind::ConfigProperty,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -376,14 +376,14 @@ fn parse_markdown_doc(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec
             if !title.is_empty() && title.len() >= 2 {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, title, line_num),
-                    name: title.to_string(),
+                    name: Arc::from(title),
                     kind: SymbolKind::Module,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: (line_num + 5).min(lines.len()),
-                    signature: Some(trimmed.to_string()),
-                    docstring: Some(title.to_string()),
+                    signature: Some(trimmed.into()),
+                    docstring: Some(title.into()),
                     ..Default::default()
                 });
             }
@@ -429,13 +429,13 @@ fn parse_json_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
                 };
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, &sym_name, line_num),
-                    name: sym_name.clone(),
+                    name: Arc::from(sym_name.as_str()),
                     kind: SymbolKind::PluginDeclaration,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -505,15 +505,74 @@ fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall
         .iter()
         .map(|s| SymbolNode {
             id: CodeGraph::make_id(path, &s.name, s.start_line),
-            name: s.name.clone(),
+            name: Arc::from(s.name.as_str()),
             kind: classify_symbol_kind(&s.kind),
             visibility: Visibility::Unknown,
-            file: path.to_path_buf(),
+            file: Arc::from(path),
             start_line: s.start_line,
             end_line: s.end_line,
             ..Default::default()
         })
         .collect();
+
+    // `vite.config.ts` / `next.config.mjs` 等 `export default defineConfig({...})`
+    // 配置文件没有常规声明节点；兜底生成模块节点，让注释、字符串与代理等配置词可被检索。
+    if nodes.is_empty() {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_js_ts_config = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+            && (fname.contains(".config.") || fname == "config.ts" || fname == "config.js");
+        if is_js_ts_config && !source.trim().is_empty() {
+            let line_count = source.lines().count().max(1);
+            let stem = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config");
+            nodes.push(SymbolNode {
+                id: CodeGraph::make_id(path, stem, 1),
+                name: Arc::from(stem),
+                kind: SymbolKind::ConfigProperty,
+                visibility: Visibility::Public,
+                file: Arc::from(path),
+                start_line: 1,
+                end_line: line_count,
+                docstring: Some(
+                    source
+                        .lines()
+                        .take(20)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into(),
+                ),
+                ..Default::default()
+            });
+            for (idx, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if let Some(colon) = trimmed.find(':') {
+                    let key = trimmed[..colon].trim().trim_matches('"').trim_matches('\'');
+                    if matches!(
+                        key,
+                        "server" | "proxy" | "build" | "resolve" | "alias" | "plugins" | "define"
+                    ) {
+                        nodes.push(SymbolNode {
+                            id: CodeGraph::make_id(path, key, idx + 1),
+                            name: Arc::from(key),
+                            kind: SymbolKind::ConfigProperty,
+                            visibility: Visibility::Public,
+                            file: Arc::from(path),
+                            start_line: idx + 1,
+                            end_line: (idx + 6).min(line_count),
+                            signature: Some(trimmed.chars().take(120).collect::<String>().into()),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     // Extract comment blocks and bind to symbol nodes by physical line proximity with source inspection
     let comment_blocks = super::comment_index::extract_comment_blocks(source);
@@ -570,10 +629,10 @@ fn parse_sfc(path: &Path, source: &str, _ext: &str) -> Option<(Vec<SymbolNode>, 
             for s in shifted_syms {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, &s.name, s.start_line),
-                    name: s.name.clone(),
+                    name: Arc::from(s.name.as_str()),
                     kind: classify_symbol_kind(&s.kind),
                     visibility: Visibility::Unknown,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: s.start_line,
                     end_line: s.end_line,
                     ..Default::default()
@@ -589,10 +648,10 @@ fn parse_sfc(path: &Path, source: &str, _ext: &str) -> Option<(Vec<SymbolNode>, 
                 let l = s.start_line + start_line - 1;
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, &s.name, l),
-                    name: s.name.clone(),
+                    name: Arc::from(s.name.as_str()),
                     kind: SymbolKind::UiElement,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: l,
                     end_line: s.end_line + start_line - 1,
                     ..Default::default()
@@ -665,9 +724,14 @@ fn enrich_symbol_microstructure(nodes: &mut [SymbolNode], source: &str) {
 
             // SQL / QS predicate detection
             if is_sql_or_qs_clause(trimmed) {
-                let fields = extract_sql_fields(trimmed);
+                let mut raw_clause = trimmed.to_string();
+                truncate_to_char_boundary(&mut raw_clause, MAX_LITERAL_CHARS);
+                let fields: Box<[Box<str>]> = extract_sql_fields(trimmed)
+                    .into_iter()
+                    .map(String::into_boxed_str)
+                    .collect();
                 sqls.push(super::graph::SqlPredicate {
-                    raw_clause: trimmed.to_string(),
+                    raw_clause: raw_clause.into_boxed_str(),
                     target_fields: fields,
                     line: line_num,
                 });
@@ -681,9 +745,6 @@ fn enrich_symbol_microstructure(nodes: &mut [SymbolNode], source: &str) {
             truncate_to_char_boundary(lit, MAX_LITERAL_CHARS);
         }
         keep_priority_sqls(&mut sqls, MAX_SQL_PREDICATES_PER_SYMBOL);
-        for pred in &mut sqls {
-            truncate_to_char_boundary(&mut pred.raw_clause, MAX_LITERAL_CHARS);
-        }
 
         let has_sql = !sqls.is_empty();
         let is_dto = matches!(
@@ -711,8 +772,8 @@ fn enrich_symbol_microstructure(nodes: &mut [SymbolNode], source: &str) {
             is_pure_dto: is_dto,
             is_active_logic: is_active,
         };
-        sym.string_literals = literals;
-        sym.sql_predicates = sqls;
+        sym.string_literals = literals.into_iter().map(String::into_boxed_str).collect();
+        sym.sql_predicates = sqls.into_boxed_slice();
     }
 }
 
@@ -995,10 +1056,10 @@ fn parse_css_styles(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<R
                     if seen.insert(key) {
                         nodes.push(SymbolNode {
                             id: CodeGraph::make_id(path, &name, line_num),
-                            name,
+                            name: Arc::from(name.as_str()),
                             kind: SymbolKind::UiElement,
                             visibility: Visibility::Public,
-                            file: path.to_path_buf(),
+                            file: Arc::from(path),
                             start_line: line_num,
                             end_line: line_num,
                             ..Default::default()
@@ -1028,10 +1089,10 @@ fn parse_css_styles(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<R
                         if seen.insert(key) {
                             nodes.push(SymbolNode {
                                 id: CodeGraph::make_id(path, &name, line_num),
-                                name,
+                                name: Arc::from(name.as_str()),
                                 kind: SymbolKind::UiElement,
                                 visibility: Visibility::Public,
-                                file: path.to_path_buf(),
+                                file: Arc::from(path),
                                 start_line: line_num,
                                 end_line: line_num,
                                 ..Default::default()
@@ -1100,13 +1161,13 @@ fn parse_xml_mapper(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<R
                                 };
                                 nodes.push(SymbolNode {
                                     id: CodeGraph::make_id(path, &sym_name, line_num),
-                                    name: sym_name.clone(),
+                                    name: Arc::from(sym_name.as_str()),
                                     kind: SymbolKind::SqlStatement,
                                     visibility: Visibility::Public,
-                                    file: path.to_path_buf(),
+                                    file: Arc::from(path),
                                     start_line: line_num,
                                     end_line: (line_num + 5).min(lines.len()),
-                                    signature: Some(trimmed.to_string()),
+                                    signature: Some(trimmed.into()),
                                     ..Default::default()
                                 });
                             }
@@ -1683,7 +1744,7 @@ impl<'a> ResolveContext<'a> {
 
     #[inline(always)]
     fn score(&self, n: &SymbolNode) -> i32 {
-        if n.file == self.caller_file {
+        if n.file.as_ref() == self.caller_file {
             4
         } else if self.caller_parent.is_some() && n.file.parent() == self.caller_parent {
             2
@@ -1726,7 +1787,7 @@ fn resolve_callee_with_ctx(g: &CodeGraph, callee: &str, ctx: &ResolveContext) ->
     // Prioritize same-file or same-directory candidates first without scanning full 1000+ candidates.
     if candidates.len() > 64 {
         for n in &candidates {
-            if n.file == ctx.caller_file {
+            if n.file.as_ref() == ctx.caller_file {
                 return Some(n.id);
             }
         }
@@ -1748,7 +1809,7 @@ fn resolve_callee_with_ctx(g: &CodeGraph, callee: &str, ctx: &ResolveContext) ->
             Some(b) => {
                 s > best_score
                     || (s == best_score
-                        && (n.file.as_path(), n.start_line) < (b.file.as_path(), b.start_line))
+                        && (n.file.as_ref(), n.start_line) < (b.file.as_ref(), b.start_line))
             }
         };
         if better {
@@ -1788,13 +1849,6 @@ pub struct DiskCache {
     pub graph: CodeGraph,
 }
 
-fn units_from_disk(units: HashMap<String, FileUnit>) -> HashMap<PathBuf, FileUnit> {
-    units
-        .into_iter()
-        .map(|(p, u)| (normalize_index_path(&PathBuf::from(p)), u))
-        .collect()
-}
-
 /// Migrate legacy empty tombstones created before `parse_failed` existed.
 /// A disk-loaded unit with no nodes/calls for a non-empty, supported code file
 /// may have been produced by a transient read/parse failure; retry it once.
@@ -1813,7 +1867,13 @@ fn heal_empty_code_units(units: &mut HashMap<PathBuf, FileUnit>) {
 /// A crash/partial write can save a new unit without refreshing the graph blob;
 /// reusing that graph would make the new file invisible until touch/init.
 fn graph_covers_units(units: &HashMap<PathBuf, FileUnit>, graph: &CodeGraph) -> bool {
-    !units.is_empty() && units.keys().all(|p| graph.file_mtimes.contains_key(p))
+    !units.is_empty()
+        && units.iter().all(|(p, u)| {
+            graph
+                .file_mtimes
+                .get(p)
+                .is_some_and(|&gm| gm == (u.mtime_ns / 1_000_000_000) as u64)
+        })
 }
 
 /// Re-key an in-memory unit map so lookups never miss due to slash / drive
@@ -1838,11 +1898,18 @@ struct DiskLoadTimings {
     walk_fp_ms: u64,
 }
 
-fn load_disk_cache(root: &Path) -> Option<DiskCache> {
+struct LoadedDiskCache {
+    walk_fp: u64,
+    units: HashMap<PathBuf, FileUnit>,
+    graph: CodeGraph,
+    headers_only: bool,
+}
+
+fn load_disk_cache(root: &Path) -> Option<LoadedDiskCache> {
     load_disk_cache_timed(root).0
 }
 
-fn load_disk_cache_timed(root: &Path) -> (Option<DiskCache>, DiskLoadTimings) {
+fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimings) {
     let mut timings = DiskLoadTimings::default();
     let db_path = super::index_db::disk_cache_path_db(root);
     if !db_path.is_file() {
@@ -1854,33 +1921,65 @@ fn load_disk_cache_timed(root: &Path) -> (Option<DiskCache>, DiskLoadTimings) {
         return (None, timings);
     };
     timings.open_ms = duration_ms_u64(t_open.elapsed());
+    crate::session::perf_trace::record_phase_mem("ci_disk_open");
+
+    // Load and shrink the composed graph BEFORE reading file_units so cold
+    // restart can stream metadata-only unit headers instead of holding every
+    // file's full AST payload alongside the graph (~80+ MiB peak saved).
+    let t_graph = Instant::now();
+    let graph_dirty = db.is_graph_dirty();
+    let mut graph_opt = if graph_dirty {
+        crate::session::perf_trace::record_phase_mem("ci_graph_dirty_recompose");
+        None
+    } else {
+        db.load_graph().filter(|g| g.node_count() > 0)
+    };
+    timings.graph_ms = duration_ms_u64(t_graph.elapsed());
+    crate::session::perf_trace::record_phase_mem("ci_load_graph");
+    if let Some(ref mut g) = graph_opt {
+        g.shrink_to_fit();
+        crate::session::perf_trace::record_phase_mem("ci_graph_shrink");
+    }
 
     let t_units = Instant::now();
-    let units_map = db.load_units();
+    let (units, graph, headers_only) = if let Some(g) = graph_opt {
+        let mut headers = db.load_unit_headers();
+        // Strip out-of-root tombstones BEFORE coverage check so a single stale
+        // external path never forces a full `load_units()` payload decode.
+        let purged_hdr = strip_out_of_root_units(root, &mut headers, None);
+        if !purged_hdr.is_empty() {
+            persist_units_incremental(root, &[], &purged_hdr);
+        }
+        if !headers.is_empty() && graph_covers_units(&headers, &g) {
+            crate::session::perf_trace::record_phase_mem("ci_headers_ok");
+            (headers, g, true)
+        } else {
+            crate::session::perf_trace::record_phase_mem("ci_headers_fallback");
+            drop(headers);
+            let full = db.load_units();
+            (full, g, false)
+        }
+    } else {
+        crate::session::perf_trace::record_phase_mem("ci_no_graph_full");
+        let full = db.load_units();
+        (full, CodeGraph::new(), false)
+    };
     timings.units_ms = duration_ms_u64(t_units.elapsed());
-    if units_map.is_empty() {
+    crate::session::perf_trace::record_phase_mem("ci_load_units");
+    if units.is_empty() {
         return (None, timings);
     }
-    let mut unit_str_map = HashMap::with_capacity(units_map.len());
-    for (p, u) in units_map {
-        unit_str_map.insert(normalize_index_path(&p).to_string_lossy().into_owned(), u);
-    }
-
-    let t_graph = Instant::now();
-    let graph = db.load_graph().unwrap_or_else(CodeGraph::new);
-    timings.graph_ms = duration_ms_u64(t_graph.elapsed());
 
     let t_fp = Instant::now();
     let walk_fp = db.get_walk_fp().unwrap_or(0);
     timings.walk_fp_ms = duration_ms_u64(t_fp.elapsed());
 
     (
-        Some(DiskCache {
-            version: DISK_CACHE_VERSION,
-            root: root.display().to_string(),
+        Some(LoadedDiskCache {
             walk_fp,
-            units: unit_str_map,
+            units,
             graph,
+            headers_only,
         }),
         timings,
     )
@@ -2000,7 +2099,9 @@ fn persist_derived_sidecars(
 fn load_idf_stats_sqlite(root: &Path) -> Option<super::retrieval::IdfStats> {
     let db = super::index_db::IndexDb::open_shared(root).ok()?;
     let bytes = db.get_meta_blob(META_IDF_STATS)?;
-    serde_json::from_slice(&bytes).ok()
+    let mut stats: super::retrieval::IdfStats = serde_json::from_slice(&bytes).ok()?;
+    stats.shrink_to_fit();
+    Some(stats)
 }
 
 /// Delete leftover pre-SQLite snapshot files if a workspace still has them.
@@ -2602,10 +2703,19 @@ fn restat_known_units(
     focus: Option<&Path>,
     policy: Option<&IgnorePolicy>,
 ) -> (Vec<Walked>, Vec<PathBuf>) {
-    let mut results: Vec<Result<Walked, PathBuf>> = units
-        .par_iter()
-        .map(|(path, unit)| restat_one(path, unit, focus, policy))
-        .collect();
+    let mut results: Vec<Result<Walked, PathBuf>> = if focus.is_some() {
+        // Scoped restats check only a small subtree; avoid queueing on the global
+        // rayon pool behind concurrent candidate_index/IDF builds.
+        units
+            .iter()
+            .map(|(path, unit)| restat_one(path, unit, focus, policy))
+            .collect()
+    } else {
+        units
+            .par_iter()
+            .map(|(path, unit)| restat_one(path, unit, focus, policy))
+            .collect()
+    };
     let mut walked = Vec::with_capacity(results.len());
     let mut missing = Vec::new();
     for r in results.drain(..) {
@@ -3544,6 +3654,8 @@ pub struct CodeIndex {
     cv: Condvar,
     /// Background refresher already spawned for this index instance.
     watcher_started: AtomicBool,
+    /// 编辑/写入发生时无锁递增；阻止途中落盘的编辑被并发 `restat` 结束后误写成“全仓干净”。
+    restat_epoch: std::sync::atomic::AtomicU64,
 }
 
 struct IndexState {
@@ -3579,11 +3691,25 @@ struct IndexState {
     /// to every candidate set so a new/renamed symbol is never missed without
     /// rebuilding the whole index on each agent edit.
     candidate_pending: HashSet<SymbolId>,
+    /// True while one thread builds `candidate_index` so concurrent queries wait
+    /// instead of building duplicate multi-MB postings indexes in parallel.
+    building_candidates: bool,
+    /// True while one thread loads/builds `idf_stats` so concurrent queries share
+    /// a single build instead of multiplying peak RSS by query concurrency.
+    building_idf: bool,
+    /// True while one thread runs a full (`focus == None`) warm NTFS restat + discover
+    /// so concurrent queries coalesce instead of multiplying filesystem pressure.
+    restating_full: bool,
+    /// Last instant a full (`focus == None`) warm restat saw zero dirty/missing/new files.
+    last_full_restat_ok: Option<Instant>,
     building: bool,
     /// Stats from the most recent refresh (for `jeikcode init` reporting).
     last_stats: Option<RefreshStats>,
     /// Last instant an edit or incremental update occurred (for background debouncing).
     last_update_instant: Option<Instant>,
+    /// Last instant a query/lookup accessed the index (drives 2-tier idle eviction;
+    /// diagnostic reads like `last_stats`/`memory_stats_json` must NOT update this).
+    last_access_instant: Option<Instant>,
     /// True after `update_single_file` patched memory. The next `get()` must
     /// return that graph without walking the workspace — otherwise every agent
     /// edit is followed by a 10s+ "incremental" reindex of every file.
@@ -3603,9 +3729,14 @@ impl Default for IndexState {
             concept_vectors: None,
             candidate_index: None,
             candidate_pending: HashSet::new(),
+            building_candidates: false,
+            building_idf: false,
+            restating_full: false,
+            last_full_restat_ok: None,
             building: false,
             last_stats: None,
             last_update_instant: None,
+            last_access_instant: None,
             fast_patch_pending: false,
         }
     }
@@ -3617,13 +3748,327 @@ impl Default for CodeIndex {
             inner: Mutex::new(IndexState::default()),
             cv: Condvar::new(),
             watcher_started: AtomicBool::new(false),
+            restat_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
 
+#[derive(Default)]
+struct SymbolMemBreakdown {
+    name_sig_doc_bytes: u64,
+    path_bytes: u64,
+    seen_path_ptrs: HashSet<usize>,
+    inline_comments_bytes: u64,
+    comments_bytes: u64,
+    comments_count: usize,
+    string_literals_bytes: u64,
+    string_literals_count: usize,
+    sql_predicates_bytes: u64,
+    sql_predicates_count: usize,
+    vec_cap_bytes: u64,
+}
+
+impl SymbolMemBreakdown {
+    fn add(&mut self, sym: &SymbolNode) {
+        self.name_sig_doc_bytes = self
+            .name_sig_doc_bytes
+            .saturating_add(sym.name.len() as u64)
+            .saturating_add(sym.signature.as_ref().map_or(0, |s| s.len()) as u64)
+            .saturating_add(sym.docstring.as_ref().map_or(0, |s| s.len()) as u64);
+        // `sym.file` 为按文件驻留的 `Arc<Path>`，按数据指针去重统计真实堆占用。
+        let ptr = Arc::as_ptr(&sym.file) as *const u8 as usize;
+        if self.seen_path_ptrs.insert(ptr) {
+            self.path_bytes = self
+                .path_bytes
+                .saturating_add(sym.file.as_os_str().len() as u64);
+        }
+        for s in sym.inline_comments.iter() {
+            self.inline_comments_bytes = self.inline_comments_bytes.saturating_add(s.len() as u64);
+        }
+        self.comments_count = self.comments_count.saturating_add(sym.comments.len());
+        for c in sym.comments.iter() {
+            self.comments_bytes = self.comments_bytes.saturating_add(c.text.len() as u64);
+            if let super::graph::CommentScope::BranchInline { ref branch_kind } = c.scope {
+                self.comments_bytes = self
+                    .comments_bytes
+                    .saturating_add(branch_kind.capacity() as u64);
+            }
+        }
+        self.string_literals_count = self
+            .string_literals_count
+            .saturating_add(sym.string_literals.len());
+        for s in sym.string_literals.iter() {
+            self.string_literals_bytes = self.string_literals_bytes.saturating_add(s.len() as u64);
+        }
+        self.sql_predicates_count = self
+            .sql_predicates_count
+            .saturating_add(sym.sql_predicates.len());
+        for p in sym.sql_predicates.iter() {
+            self.sql_predicates_bytes = self
+                .sql_predicates_bytes
+                .saturating_add(p.raw_clause.len() as u64);
+            for f in p.target_fields.iter() {
+                self.sql_predicates_bytes =
+                    self.sql_predicates_bytes.saturating_add(f.len() as u64);
+            }
+        }
+        self.vec_cap_bytes = self
+            .vec_cap_bytes
+            .saturating_add((sym.inline_comments.len() * std::mem::size_of::<Box<str>>()) as u64)
+            .saturating_add(
+                (sym.comments.len() * std::mem::size_of::<super::graph::StructuredComment>())
+                    as u64,
+            )
+            .saturating_add((sym.string_literals.len() * std::mem::size_of::<Box<str>>()) as u64)
+            .saturating_add(
+                (sym.sql_predicates.len() * std::mem::size_of::<super::graph::SqlPredicate>())
+                    as u64,
+            );
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.name_sig_doc_bytes
+            .saturating_add(self.path_bytes)
+            .saturating_add(self.inline_comments_bytes)
+            .saturating_add(self.comments_bytes)
+            .saturating_add(self.string_literals_bytes)
+            .saturating_add(self.sql_predicates_bytes)
+            .saturating_add(self.vec_cap_bytes)
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "total_bytes": self.total_bytes(),
+            "name_sig_doc_bytes": self.name_sig_doc_bytes,
+            "path_bytes": self.path_bytes,
+            "inline_comments_bytes": self.inline_comments_bytes,
+            "comments_count": self.comments_count,
+            "comments_bytes": self.comments_bytes,
+            "string_literals_count": self.string_literals_count,
+            "string_literals_bytes": self.string_literals_bytes,
+            "sql_predicates_count": self.sql_predicates_count,
+            "sql_predicates_bytes": self.sql_predicates_bytes,
+            "vec_cap_bytes": self.vec_cap_bytes,
+        })
+    }
+}
+
+/// Serializes cold SQLite graph loads across concurrent pool slots so two
+/// workspaces waking at the same instant do not double peak RSS. Warm queries
+/// never acquire this gate.
+static COLD_BUILD_GATE: Mutex<()> = Mutex::new(());
+
 impl CodeIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_building_any(&self) -> bool {
+        let Ok(state) = self.inner.try_lock() else {
+            return true;
+        };
+        state.building || state.building_candidates || state.building_idf || state.restating_full
+    }
+
+    pub(crate) fn last_access_instant(&self) -> Option<Instant> {
+        self.inner
+            .try_lock()
+            .ok()
+            .and_then(|s| s.last_access_instant)
+    }
+
+    pub(crate) fn approx_resident_bytes(&self) -> u64 {
+        let Ok(state) = self.inner.try_lock() else {
+            return 0;
+        };
+        let mut total = 0u64;
+        if let Some(ref g) = state.graph {
+            let (_, _, _, text_arena_bytes) = g.compact_text_stats();
+            total = total
+                .saturating_add(
+                    (g.nodes.capacity()
+                        * (std::mem::size_of::<SymbolId>()
+                            + std::mem::size_of::<SymbolNode>()
+                            + 16)) as u64,
+                )
+                .saturating_add(g.edges_cap_bytes())
+                .saturating_add(text_arena_bytes)
+                .saturating_add(
+                    (g.edge_map_capacity()
+                        + g.file_symbols.capacity()
+                        + g.file_mtimes.capacity()
+                        + g.by_name.capacity()) as u64
+                        * 48,
+                );
+        }
+        if let Some(ref cand) = state.candidate_index {
+            total = total.saturating_add(
+                cand.memory_stats_json()
+                    .get("approx_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        if let Some(ref idf) = state.idf_stats {
+            total = total.saturating_add(
+                idf.memory_stats_json()
+                    .get("approx_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        if let Some(ref dir) = state.dirindex {
+            total = total.saturating_add(
+                dir.memory_stats_json()
+                    .get("approx_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    /// Non-blocking memory occupancy estimate for `JEIKCODE_PERF_TRACE`.
+    pub fn memory_stats_json(&self) -> serde_json::Value {
+        let Ok(state) = self.inner.try_lock() else {
+            return serde_json::json!({ "initialized": true, "contended": true });
+        };
+        let mut units_nodes: usize = 0;
+        let mut units_calls: usize = 0;
+        let mut units_breakdown = SymbolMemBreakdown::default();
+        let mut units_call_bytes: u64 = 0;
+        for (path, unit) in &state.units {
+            units_breakdown.path_bytes = units_breakdown
+                .path_bytes
+                .saturating_add(path.as_os_str().len() as u64);
+            units_nodes = units_nodes.saturating_add(unit.nodes.len());
+            units_calls = units_calls.saturating_add(unit.calls.len());
+            for sym in &unit.nodes {
+                units_breakdown.add(sym);
+            }
+            for call in &unit.calls {
+                units_call_bytes = units_call_bytes
+                    .saturating_add(call.caller_name.capacity() as u64)
+                    .saturating_add(call.callee_name.capacity() as u64);
+            }
+        }
+        let graph_stats = if let Some(ref g) = state.graph {
+            let edges_out = g.edges_out_count();
+            let edges_in = g.edges_in_count();
+            let edges_cap_bytes = g.edges_cap_bytes();
+            let (arena_bytes, arena_dead_bytes, arena_nodes, arena_approx_bytes) =
+                g.compact_text_stats();
+            let mut node_breakdown = SymbolMemBreakdown::default();
+            for n in g.nodes.values() {
+                node_breakdown.add(n);
+                let (sig_doc, c_cnt, c_bytes, l_cnt, l_bytes, s_cnt, s_bytes) =
+                    g.compact_node_stats_add(n);
+                node_breakdown.name_sig_doc_bytes =
+                    node_breakdown.name_sig_doc_bytes.saturating_add(sig_doc);
+                node_breakdown.comments_count = node_breakdown.comments_count.saturating_add(c_cnt);
+                node_breakdown.comments_bytes =
+                    node_breakdown.comments_bytes.saturating_add(c_bytes);
+                node_breakdown.string_literals_count =
+                    node_breakdown.string_literals_count.saturating_add(l_cnt);
+                node_breakdown.string_literals_bytes =
+                    node_breakdown.string_literals_bytes.saturating_add(l_bytes);
+                node_breakdown.sql_predicates_count =
+                    node_breakdown.sql_predicates_count.saturating_add(s_cnt);
+                node_breakdown.sql_predicates_bytes =
+                    node_breakdown.sql_predicates_bytes.saturating_add(s_bytes);
+            }
+            // `by_name` 的键与 `node.name` 共享同一份 `Arc<str>` 堆分配，无额外字符串拷贝开销。
+            let by_name_key_bytes: u64 = 0;
+            let by_name_vec_bytes: u64 = g
+                .by_name
+                .values()
+                .map(|v| (v.capacity() * std::mem::size_of::<SymbolId>()) as u64)
+                .sum();
+            let file_symbols_bytes: u64 = g
+                .file_symbols
+                .iter()
+                .map(|(p, v)| {
+                    p.as_os_str().len() as u64
+                        + (v.capacity() * std::mem::size_of::<SymbolId>()) as u64
+                })
+                .sum();
+            let file_mtimes_bytes: u64 = g
+                .file_mtimes
+                .keys()
+                .map(|p| p.as_os_str().len() as u64 + 16)
+                .sum();
+            let map_overhead_bytes = (g.edge_map_capacity()
+                + g.file_symbols.capacity()
+                + g.file_mtimes.capacity()
+                + g.by_name.capacity()) as u64
+                * 48;
+            let struct_bytes = (g.nodes.capacity()
+                * (std::mem::size_of::<SymbolId>() + std::mem::size_of::<SymbolNode>() + 16))
+                as u64
+                + edges_cap_bytes
+                + by_name_key_bytes
+                + by_name_vec_bytes
+                + file_symbols_bytes
+                + file_mtimes_bytes
+                + map_overhead_bytes;
+            serde_json::json!({
+                "present": true,
+                "nodes": g.nodes.len(),
+                "nodes_cap": g.nodes.capacity(),
+                "edges_out": edges_out,
+                "edges_in": edges_in,
+                "edges_cap_bytes": edges_cap_bytes,
+                "edges_csr_flat": g.edge_map_capacity() > 0 && edges_cap_bytes > 0,
+                "compact_text_arena_bytes": arena_bytes,
+                "compact_text_dead_bytes": arena_dead_bytes,
+                "compact_text_nodes": arena_nodes,
+                "compact_text_approx_bytes": arena_approx_bytes,
+                "file_symbols": g.file_symbols.len(),
+                "file_symbols_bytes": file_symbols_bytes,
+                "file_mtimes_bytes": file_mtimes_bytes,
+                "by_name": g.by_name.len(),
+                "by_name_key_bytes": by_name_key_bytes,
+                "by_name_vec_bytes": by_name_vec_bytes,
+                "map_overhead_bytes": map_overhead_bytes,
+                "approx_struct_and_edge_bytes": struct_bytes,
+                "node_breakdown": node_breakdown.to_json(),
+            })
+        } else {
+            serde_json::json!({ "present": false })
+        };
+        let (concept_entries, concept_floats) = match state.concept_vectors.as_ref() {
+            Some(map) => (map.len(), map.values().map(Vec::len).sum::<usize>()),
+            None => (0, 0),
+        };
+        let root_name = state
+            .root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let (ts_threads, ts_instances) = super::symbols::ts_parser_stats();
+        serde_json::json!({
+            "initialized": true,
+            "root_name": root_name,
+            "graph_revision": state.graph_revision,
+            "building": state.building,
+            "units_count": state.units.len(),
+            "units_nodes": units_nodes,
+            "units_calls": units_calls,
+            "units_call_bytes": units_call_bytes,
+            "units_breakdown": units_breakdown.to_json(),
+            "graph": graph_stats,
+            "dirindex": state.dirindex.as_ref().map(|d| d.memory_stats_json()),
+            "idf_stats": state.idf_stats.as_ref().map(|s| s.memory_stats_json()),
+            "concept_vectors_entries": concept_entries,
+            "concept_vectors_bytes": (concept_floats * 4) as u64,
+            "candidate_index": state.candidate_index.as_ref().map(|c| c.memory_stats_json()),
+            "candidate_pending_count": state.candidate_pending.len(),
+            "ts_parsers": {
+                "threads": ts_threads,
+                "instances": ts_instances,
+            },
+        })
     }
 
     /// Start a cheap background poller that incrementally refreshes the last-used
@@ -3635,6 +4080,67 @@ impl CodeIndex {
         // in-memory updates via `update_single_file` with SQLite WAL write-through.
         // Periodic background disk-scanning polling is intentionally disabled to eliminate
         // lock contention and CPU/IO jitter.
+    }
+
+    /// 两档闲置休眠：
+    /// - 第一档（`derived_ttl`，默认 3 分钟）卸载派生检索索引（`candidate_index`、`idf_stats`、`concept_vectors`、`dirindex`）。
+    /// - 第二档（`graph_ttl`，默认 10 分钟）卸载 `graph` 与 `units` 并清空 `code_explore` 结果缓存，
+    ///   同时保留 `root` 与 `walk_fp`，保证休眠期间 `update_single_file` 仍增量直写 SQLite、下次查询无 `--force` 冷载入。
+    pub fn evict_idle_tiers(&self, derived_ttl: Duration, graph_ttl: Duration) -> (bool, bool) {
+        let (dropped_derived, dropped_graph) = {
+            let Ok(mut guard) = self.inner.try_lock() else {
+                return (false, false);
+            };
+            if guard.building
+                || guard.building_candidates
+                || guard.building_idf
+                || guard.restating_full
+            {
+                return (false, false);
+            }
+            let Some(last_access) = guard.last_access_instant else {
+                return (false, false);
+            };
+            let idle = last_access.elapsed();
+            let mut dropped_derived = false;
+            if idle >= derived_ttl {
+                if guard.candidate_index.take().is_some() {
+                    dropped_derived = true;
+                }
+                if !guard.candidate_pending.is_empty() {
+                    guard.candidate_pending.clear();
+                    guard.candidate_pending.shrink_to_fit();
+                    dropped_derived = true;
+                }
+                if guard.idf_stats.take().is_some() {
+                    dropped_derived = true;
+                }
+                if guard.concept_vectors.take().is_some() {
+                    dropped_derived = true;
+                }
+                if guard.dirindex.take().is_some() {
+                    dropped_derived = true;
+                }
+            }
+            let mut dropped_graph = false;
+            if idle >= graph_ttl {
+                if guard.graph.take().is_some() {
+                    dropped_graph = true;
+                }
+                if !guard.units.is_empty() {
+                    guard.units.clear();
+                    guard.units.shrink_to_fit();
+                    dropped_graph = true;
+                }
+                guard.last_full_restat_ok = None;
+                guard.fast_patch_pending = false;
+            }
+            (dropped_derived, dropped_graph)
+        };
+        if dropped_graph {
+            super::explore::clear_query_cache();
+        }
+        (dropped_derived, dropped_graph)
     }
 
     /// Notify the code index that a file was modified, triggering a fast
@@ -3669,6 +4175,12 @@ impl CodeIndex {
             .map(is_indexed_ext)
             .unwrap_or(false);
         if !ext_ok || is_generated_source(&norm_path) || path_under_skip_dir(&norm_path) {
+            return false;
+        }
+
+        if guard.graph.is_none() {
+            // 二档休眠期间跳过内存/单表写入，保留 SQLite `file_units` 与 `graph_meta` 一致；
+            // 下次唤醒会通过 `restat_known_units` 自动增量重解析。
             return false;
         }
 
@@ -3708,6 +4220,7 @@ impl CodeIndex {
                     });
                     guard.graph_revision = guard.graph_revision.wrapping_add(1);
                     guard.last_update_instant = Some(Instant::now());
+                    guard.last_full_restat_ok = None;
                     guard.fast_patch_pending = true;
                     drop(guard);
                     persist_units_incremental(&root, &[], &[norm_path]);
@@ -3783,6 +4296,7 @@ impl CodeIndex {
             ..Default::default()
         });
         guard.last_update_instant = Some(Instant::now());
+        guard.last_full_restat_ok = None;
         guard.fast_patch_pending = true;
         guard.graph_revision = guard.graph_revision.wrapping_add(1);
         drop(guard);
@@ -3794,6 +4308,16 @@ impl CodeIndex {
     /// Mark that an edit occurred on `path`, recording the debounce timestamp.
     pub fn notify_file_changed(&self, path: &Path) {
         let _ = self.update_single_file(path, None);
+    }
+
+    /// 仅失效短时全仓 `restat` 冷却时间戳，不在编辑期解析 AST、克隆图谱或唤醒休眠索引。
+    pub(crate) fn invalidate_warm_restat(&self) {
+        self.restat_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut guard) = self.inner.try_lock() {
+            guard.last_full_restat_ok = None;
+            guard.fast_patch_pending = false;
+        }
     }
 
     /// Cached graph lookup with no progress callbacks (tests / internal).
@@ -3855,6 +4379,10 @@ impl CodeIndex {
     /// Postings index for candidate pruning. Built lazily once per graph
     /// revision; small graphs return `None` so the caller keeps the simpler
     /// full scan (the postings overhead is not worth it below ~4k symbols).
+    ///
+    /// Must NOT be called from inside a global `rayon` worker thread because
+    /// concurrent callers wait on `self.cv` while the builder runs `par_chunks`
+    /// on the global `rayon` pool.
     pub fn get_candidate_index(
         &self,
         root: &Path,
@@ -3862,23 +4390,59 @@ impl CodeIndex {
         const MIN_CANDIDATE_GRAPH_SYMBOLS: usize = 4_000;
         let root = super::canonical(root);
         let (graph, revision) = {
-            let guard = self.inner.lock().unwrap();
-            if guard.root.as_ref() != Some(&root) {
-                return None;
+            let mut guard = self.inner.lock().unwrap();
+            loop {
+                if guard.root.as_ref() != Some(&root) {
+                    return None;
+                }
+                if let Some(index) = guard.candidate_index.clone() {
+                    guard.last_access_instant = Some(Instant::now());
+                    return Some(index);
+                }
+                if guard.building || guard.building_candidates {
+                    guard = self.cv.wait(guard).unwrap();
+                    continue;
+                }
+                let graph = guard.graph.clone()?;
+                if graph.node_count() < MIN_CANDIDATE_GRAPH_SYMBOLS {
+                    return None;
+                }
+                guard.building_candidates = true;
+                break (graph, guard.graph_revision);
             }
-            if let Some(index) = guard.candidate_index.clone() {
-                return Some(index);
-            }
-            let graph = guard.graph.clone()?;
-            if graph.node_count() < MIN_CANDIDATE_GRAPH_SYMBOLS {
-                return None;
-            }
-            (graph, guard.graph_revision)
         };
 
+        // Ensure `building_candidates` is always cleared even if building panics.
+        struct ResetBuildingCandidates<'a>(&'a CodeIndex);
+        impl Drop for ResetBuildingCandidates<'_> {
+            fn drop(&mut self) {
+                let mut guard = match self.0.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.building_candidates {
+                    guard.building_candidates = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let reset_guard = ResetBuildingCandidates(self);
+
         // Build outside the lock; a stale build is discarded below.
+        crate::session::perf_trace::record_phase_mem("ci_cand_start");
         let started = Instant::now();
-        let built = Arc::new(super::retrieval::CandidateIndex::build(&graph));
+        let mut raw_candidates = super::retrieval::CandidateIndex::build(&graph);
+        crate::session::perf_trace::record_phase_mem("ci_cand_built");
+        raw_candidates.shrink_to_fit();
+        crate::session::perf_trace::record_phase_mem("ci_cand_shrink");
+        let built = Arc::new(raw_candidates);
+        let build_ms = started.elapsed().as_secs_f64() * 1000.0;
+        crate::session::perf_trace::record_op(
+            "codeindex_build_candidates",
+            None,
+            built.total_symbols() as u64,
+            build_ms,
+        );
         super::index_log::log_derived_rebuild(
             &root,
             "candidate_index",
@@ -3887,14 +4451,20 @@ impl CodeIndex {
         );
 
         let mut guard = self.inner.lock().unwrap();
-        if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
-            return None;
-        }
-        if let Some(existing) = guard.candidate_index.clone() {
-            return Some(existing);
-        }
-        guard.candidate_index = Some(built.clone());
-        Some(built)
+        guard.building_candidates = false;
+        let result = if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
+            None
+        } else if let Some(existing) = guard.candidate_index.clone() {
+            Some(existing)
+        } else {
+            guard.candidate_index = Some(built.clone());
+            guard.last_access_instant = Some(Instant::now());
+            Some(built)
+        };
+        self.cv.notify_all();
+        drop(guard);
+        std::mem::forget(reset_guard);
+        result
     }
 
     /// Last refresh statistics for `root` (cache hit / reparsed count), if available.
@@ -3912,8 +4482,11 @@ impl CodeIndex {
     /// Returns `None` if no graph is loaded for `root`.
     pub fn get_dirindex(&self, root: &Path) -> Option<Arc<super::retrieval::DirIndex>> {
         let root = super::canonical(root);
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
         if guard.root.as_ref() == Some(&root) {
+            if guard.dirindex.is_some() {
+                guard.last_access_instant = Some(Instant::now());
+            }
             guard.dirindex.clone()
         } else {
             None
@@ -3924,23 +4497,51 @@ impl CodeIndex {
     /// SQLite meta; if missing/stale it builds from the graph once and caches
     /// in memory so every subsequent query (any session sharing this
     /// `CodeIndex`) reuses it instead of re-scanning all symbols.
+    ///
+    /// Must NOT be called from inside a global `rayon` worker thread because
+    /// concurrent callers wait on `self.cv` while the builder runs `par_*` work
+    /// on the global `rayon` pool.
     pub fn get_idf_stats(&self, root: &Path) -> Option<Arc<super::retrieval::IdfStats>> {
         let root = super::canonical(root);
         let (g, revision) = {
-            let guard = self.inner.lock().unwrap();
-            if guard.root.as_ref() != Some(&root) {
-                return None;
+            let mut guard = self.inner.lock().unwrap();
+            loop {
+                if guard.root.as_ref() != Some(&root) {
+                    return None;
+                }
+                if let Some(stats) = guard.idf_stats.clone() {
+                    guard.last_access_instant = Some(Instant::now());
+                    return Some(stats);
+                }
+                if guard.building || guard.building_idf {
+                    guard = self.cv.wait(guard).unwrap();
+                    continue;
+                }
+                let Some(g) = guard.graph.clone() else {
+                    return None;
+                };
+                guard.building_idf = true;
+                break (g, guard.graph_revision);
             }
-            if let Some(stats) = guard.idf_stats.clone() {
-                return Some(stats);
-            }
-            let Some(g) = guard.graph.clone() else {
-                return None;
-            };
-            (g, guard.graph_revision)
         };
 
-        // 释放互斥锁后再执行 SQLite 读取与并行构建，避免阻塞同工作区并行读取并支持并发预构建。
+        struct ResetBuildingIdf<'a>(&'a CodeIndex);
+        impl Drop for ResetBuildingIdf<'_> {
+            fn drop(&mut self) {
+                let mut guard = match self.0.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.building_idf {
+                    guard.building_idf = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let reset_guard = ResetBuildingIdf(self);
+
+        // 释放互斥锁后再执行 SQLite 读取与并行构建，避免阻塞同工作区并行读取并保证单飞不重复建多份。
+        crate::session::perf_trace::record_phase_mem("ci_idf_start");
         let built_stats = Arc::new(match load_idf_stats_sqlite(&root) {
             Some(loaded) if loaded.total_symbols as usize == g.node_count() => loaded,
             _ => {
@@ -3956,16 +4557,23 @@ impl CodeIndex {
                 built
             }
         });
+        crate::session::perf_trace::record_phase_mem("ci_idf_done");
 
         let mut guard = self.inner.lock().unwrap();
-        if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
-            return Some(built_stats);
-        }
-        if let Some(existing) = guard.idf_stats.clone() {
-            return Some(existing);
-        }
-        guard.idf_stats = Some(built_stats.clone());
-        Some(built_stats)
+        guard.building_idf = false;
+        let result = if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
+            Some(built_stats)
+        } else if let Some(existing) = guard.idf_stats.clone() {
+            Some(existing)
+        } else {
+            guard.idf_stats = Some(built_stats.clone());
+            guard.last_access_instant = Some(Instant::now());
+            Some(built_stats)
+        };
+        self.cv.notify_all();
+        drop(guard);
+        std::mem::forget(reset_guard);
+        result
     }
 
     /// Per-symbol concept vectors for `root`, lazily built once and cached in
@@ -3982,6 +4590,7 @@ impl CodeIndex {
             return None;
         }
         if let Some(vectors) = guard.concept_vectors.clone() {
+            guard.last_access_instant = Some(Instant::now());
             return Some(vectors);
         }
         let Some(g) = guard.graph.clone() else {
@@ -3995,9 +4604,11 @@ impl CodeIndex {
                 super::retrieval::concept_projection(&node.name, &HashSet::new()),
             );
         }
+        map.shrink_to_fit();
         let n = map.len();
         let vectors = Arc::new(map);
         guard.concept_vectors = Some(vectors.clone());
+        guard.last_access_instant = Some(Instant::now());
         super::index_log::log_derived_rebuild(
             &root,
             "concept_vectors",
@@ -4069,6 +4680,7 @@ impl CodeIndex {
                     });
                 }
                 let g = guard.graph.clone().unwrap();
+                guard.last_access_instant = Some(Instant::now());
                 drop(guard);
                 diag.maybe_log_slow_hit(&root, "fast_patch_slow", kept_hint, elapsed);
                 return g;
@@ -4085,6 +4697,50 @@ impl CodeIndex {
                     diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
                     continue;
                 }
+                // Cooldown + singleflight for full-workspace warm restats:
+                // 6 concurrent `code_explore(path=".")` calls pass `Some(root)`, not `None`,
+                // so treat both `None` and `Some(root)` as full-workspace scope.
+                // Internal `edit`/`write` calls bump `restat_epoch` and clear
+                // `last_full_restat_ok` immediately, so a 15s TTL keeps back-to-back
+                // unchanged queries under a few ms while still catching external edits soon.
+                let is_full_scope = focus.is_none_or(|f| f == root.as_path());
+                const WARM_FULL_RESTAT_TTL: Duration = Duration::from_secs(15);
+                struct ResetRestatingFull<'a>(&'a CodeIndex);
+                impl Drop for ResetRestatingFull<'_> {
+                    fn drop(&mut self) {
+                        let mut guard = match self.0.inner.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if guard.restating_full {
+                            guard.restating_full = false;
+                            self.0.cv.notify_all();
+                        }
+                    }
+                }
+                let restat_epoch_start =
+                    self.restat_epoch.load(std::sync::atomic::Ordering::Acquire);
+                let restat_guard = if is_full_scope {
+                    if guard
+                        .last_full_restat_ok
+                        .is_some_and(|t| t.elapsed() < WARM_FULL_RESTAT_TTL)
+                    {
+                        guard.last_access_instant = Some(Instant::now());
+                        let g = guard.graph.clone().unwrap();
+                        drop(guard);
+                        return g;
+                    }
+                    if guard.restating_full {
+                        let t_wait = Instant::now();
+                        guard = self.cv.wait(guard).unwrap();
+                        diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
+                        continue;
+                    }
+                    guard.restating_full = true;
+                    Some(ResetRestatingFull(self))
+                } else {
+                    None
+                };
                 let snapshot: Vec<(PathBuf, u128, u64)> = guard
                     .units
                     .iter()
@@ -4095,10 +4751,11 @@ impl CodeIndex {
                 drop(guard);
 
                 let t_restat = Instant::now();
-                let (dirty, missing) = snapshot
-                    .par_iter()
-                    .filter(|(path, _, _)| path_in_focus(path, focus))
-                    .map(|(path, mtime_ns, len)| match std::fs::metadata(path) {
+                let check_entry = |(path, mtime_ns, len): &(PathBuf, u128, u64)| {
+                    if !path_in_focus(path, focus) {
+                        return (0usize, 0usize);
+                    }
+                    match std::fs::metadata(path) {
                         _ if ignore_policy.is_ignored_for_graph(path) => (0, 1),
                         Ok(md) => {
                             let disk_mtime = md
@@ -4114,8 +4771,20 @@ impl CodeIndex {
                             }
                         }
                         Err(_) => (0, 1),
-                    })
-                    .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    }
+                };
+                let (dirty, missing) = if focus.is_some() {
+                    // Run scoped restats inline so they never stall behind global rayon builds.
+                    snapshot
+                        .iter()
+                        .map(check_entry)
+                        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                } else {
+                    snapshot
+                        .par_iter()
+                        .map(check_entry)
+                        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                };
                 diag.restat_ms = duration_ms_u64(t_restat.elapsed());
 
                 if dirty == 0 && missing == 0 {
@@ -4147,12 +4816,23 @@ impl CodeIndex {
                         if guard.root.as_ref() == Some(&root) && guard.graph.is_some() {
                             if guard.fast_patch_pending {
                                 guard.fast_patch_pending = false;
+                                if is_full_scope {
+                                    if self.restat_epoch.load(std::sync::atomic::Ordering::Acquire)
+                                        == restat_epoch_start
+                                    {
+                                        guard.last_full_restat_ok = Some(Instant::now());
+                                    }
+                                    guard.restating_full = false;
+                                    self.cv.notify_all();
+                                    std::mem::forget(restat_guard);
+                                }
                                 let elapsed = started.elapsed();
                                 diag.total_ms = duration_ms_u64(elapsed);
                                 if let Some(stats) = guard.last_stats.as_mut() {
                                     stats.diagnostics = Some(diag.clone());
                                 }
                                 let g = guard.graph.clone().unwrap();
+                                guard.last_access_instant = Some(Instant::now());
                                 drop(guard);
                                 diag.maybe_log_slow_hit(
                                     &root,
@@ -4180,13 +4860,26 @@ impl CodeIndex {
                                 ..Default::default()
                             });
                             guard.last_update_instant = Some(Instant::now());
+                            guard.last_access_instant = Some(Instant::now());
+                            if is_full_scope {
+                                if self.restat_epoch.load(std::sync::atomic::Ordering::Acquire)
+                                    == restat_epoch_start
+                                {
+                                    guard.last_full_restat_ok = Some(Instant::now());
+                                }
+                                guard.restating_full = false;
+                                self.cv.notify_all();
+                                std::mem::forget(restat_guard);
+                            }
                             let g = guard.graph.clone().unwrap_or(warm_graph);
                             drop(guard);
                             diag.maybe_log_slow_hit(&root, "hit_slow", kept_hint, elapsed);
                             return g;
                         }
                         drop(guard);
+                        drop(restat_guard);
                     } else {
+                        drop(restat_guard);
                         return self.reconcile_known_files_with_diag(
                             &root,
                             focus,
@@ -4197,6 +4890,7 @@ impl CodeIndex {
                         );
                     }
                 } else {
+                    drop(restat_guard);
                     return self.reconcile_known_files_with_diag(
                         &root,
                         focus,
@@ -4239,6 +4933,8 @@ impl CodeIndex {
             // look like a guaranteed rebuild even when the db already existed.
             let mut prev_graph = prev_graph;
             if units.is_empty() {
+                // Serialize cold disk loads across pool slots without holding `self.inner`.
+                let _cold_gate = COLD_BUILD_GATE.lock().unwrap_or_else(|e| e.into_inner());
                 let (disk_opt, disk_timings) = load_disk_cache_timed(&root);
                 diag.disk_open_ms = disk_timings.open_ms;
                 diag.disk_units_ms = disk_timings.units_ms;
@@ -4247,21 +4943,34 @@ impl CodeIndex {
 
                 if let Some(disk) = disk_opt {
                     let disk_fp = disk.walk_fp;
-                    let mut loaded = units_from_disk(disk.units);
+                    let headers_only = disk.headers_only;
+                    let mut loaded = disk.units;
                     let mut disk_graph = disk.graph;
                     let purged_ext =
                         strip_out_of_root_units(&root, &mut loaded, Some(&mut disk_graph));
                     if !purged_ext.is_empty() {
                         persist_units_incremental(&root, &[], &purged_ext);
+                        disk_graph.shrink_to_fit();
+                        crate::session::perf_trace::record_phase_mem("ci_graph_shrink");
                     }
+                    crate::session::perf_trace::record_op(
+                        "codeindex_load_disk",
+                        None,
+                        loaded.len() as u64,
+                        (disk_timings.open_ms + disk_timings.units_ms + disk_timings.graph_ms)
+                            as f64,
+                    );
 
                     let t_heal = Instant::now();
-                    heal_empty_code_units(&mut loaded);
+                    if !headers_only {
+                        heal_empty_code_units(&mut loaded);
+                    }
                     diag.disk_heal_ms = duration_ms_u64(t_heal.elapsed());
 
                     let t_cover = Instant::now();
-                    let disk_graph_ok =
-                        disk_graph.node_count() > 0 && graph_covers_units(&loaded, &disk_graph);
+                    let disk_graph_ok = headers_only
+                        || (disk_graph.node_count() > 0
+                            && graph_covers_units(&loaded, &disk_graph));
                     diag.disk_cover_check_ms = duration_ms_u64(t_cover.elapsed());
 
                     if !loaded.is_empty() {
@@ -4297,12 +5006,15 @@ impl CodeIndex {
                             }
                             // Graph already holds the symbols. Drop node/call
                             // payloads so a 15k-file restart is not 2× RSS.
-                            for u in loaded.values_mut() {
-                                u.nodes.clear();
-                                u.nodes.shrink_to_fit();
-                                u.calls.clear();
-                                u.calls.shrink_to_fit();
+                            if !headers_only {
+                                for u in loaded.values_mut() {
+                                    u.nodes.clear();
+                                    u.nodes.shrink_to_fit();
+                                    u.calls.clear();
+                                    u.calls.shrink_to_fit();
+                                }
                             }
+                            crate::session::perf_trace::record_phase_mem("ci_units_clear");
                             Arc::new(disk_graph)
                         } else {
                             on_progress(&format!(
@@ -4331,6 +5043,7 @@ impl CodeIndex {
                             guard.units = loaded;
                             guard.graph = Some(g.clone());
                             guard.fast_patch_pending = false;
+                            guard.last_access_instant = Some(Instant::now());
                             guard.last_stats = Some(RefreshStats {
                                 reparsed: 0,
                                 removed: 0,
@@ -4342,6 +5055,7 @@ impl CodeIndex {
                             guard.building = false;
                             self.cv.notify_all();
                             drop(guard);
+                            crate::session::perf_trace::record_phase_mem("ci_cold_done");
                             diag.maybe_log_slow_hit(&root, "hit_cold_slow", n_files, elapsed);
                             return g;
                         }
@@ -4472,6 +5186,7 @@ impl CodeIndex {
                     if let Some(stats) = guard.last_stats.as_mut() {
                         stats.diagnostics = Some(diag.clone());
                     }
+                    guard.last_access_instant = Some(Instant::now());
                     drop(guard);
                     diag.maybe_log_slow_hit(root, "wait_hit_slow", kept_hint, elapsed);
                     return g;
@@ -4778,7 +5493,9 @@ impl CodeIndex {
                     "Code graph: unit update - reparsed {reparsed}, removed {removed}, kept {kept}."
                 ));
             }
-            let res = Arc::new(compose_graph(root, &mut units, on_progress));
+            let mut composed = compose_graph(root, &mut units, on_progress);
+            composed.shrink_to_fit();
+            let res = Arc::new(composed);
             compose_dur = t_compose.elapsed();
             diag.compose_ms = duration_ms_u64(compose_dur);
             res
@@ -4803,6 +5520,10 @@ impl CodeIndex {
             if let Ok(db) = super::index_db::IndexDb::open_shared(root) {
                 if need_compose {
                     let _ = db.save_graph_only(fp, g.as_ref());
+                } else {
+                    // 增量 patch 跳过整图序列化，必须显式标脏；下次冷加载/休眠唤醒时
+                    // 会从最新 `file_units` 一次重合成 `graph_meta`，避免新解析符号静默丢失。
+                    let _ = db.set_graph_dirty(true);
                 }
                 let _ = db.set_walk_fp(fp);
             }
@@ -4883,10 +5604,45 @@ impl CodeIndex {
         guard.graph = Some(g.clone());
         if reparsed > 0 || removed > 0 || need_compose {
             guard.graph_revision = guard.graph_revision.wrapping_add(1);
-            guard.candidate_index = None;
-            guard.candidate_pending.clear();
+            // Small incremental patches keep the existing postings index and
+            // fold reparsed symbols into `candidate_pending` (union'd at query
+            // time; deleted IDs are skipped by `graph.nodes.values()`).
+            const MAX_CANDIDATE_PATCH_FILES: usize = 64;
+            const MAX_CANDIDATE_PENDING_SYMBOLS: usize = 2_000;
+            let can_keep_candidates = can_patch
+                && !need_compose
+                && guard.candidate_index.is_some()
+                && reparsed_files.len() <= MAX_CANDIDATE_PATCH_FILES;
+            if can_keep_candidates {
+                let mut added = 0usize;
+                let mut overflow = false;
+                for path in &reparsed_files {
+                    if let Some(unit) = guard.units.get(path) {
+                        added += unit.nodes.len();
+                        if guard.candidate_pending.len() + added > MAX_CANDIDATE_PENDING_SYMBOLS {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if overflow {
+                    guard.candidate_index = None;
+                    guard.candidate_pending.clear();
+                } else {
+                    for path in &reparsed_files {
+                        if let Some(unit) = guard.units.get(path) {
+                            let ids: Vec<SymbolId> = unit.nodes.iter().map(|n| n.id).collect();
+                            guard.candidate_pending.extend(ids);
+                        }
+                    }
+                }
+            } else {
+                guard.candidate_index = None;
+                guard.candidate_pending.clear();
+            }
         }
         guard.fast_patch_pending = false;
+        guard.last_full_restat_ok = None;
         if need_compose && !can_patch {
             let t_di = Instant::now();
             guard.dirindex = Some(Arc::new(super::retrieval::DirIndex::build(&g)));
@@ -4900,8 +5656,10 @@ impl CodeIndex {
             guard.concept_vectors = None;
         }
         guard.last_stats = Some(stats);
+        guard.last_access_instant = Some(Instant::now());
         guard.building = false;
         self.cv.notify_all();
+        crate::session::perf_trace::record_phase_mem("ci_reconcile_done");
         g
     }
 }
@@ -4998,11 +5756,11 @@ function claimCoupon() {
         let button = g
             .nodes
             .values()
-            .find(|n| n.name == "el-button")
+            .find(|n| n.name.as_ref() == "el-button")
             .expect("el-button must be extracted from <template>");
         assert_eq!(button.kind, SymbolKind::UiElement);
         assert!(
-            g.nodes.values().any(|n| n.name == "el-dialog"),
+            g.nodes.values().any(|n| n.name.as_ref() == "el-dialog"),
             "el-dialog must also be extracted"
         );
         // No double-count from re-parse: exactly one claimCoupon.
@@ -5034,7 +5792,7 @@ export function CouponPanel() {
             .nodes
             .values()
             .filter(|n| n.kind == SymbolKind::UiElement)
-            .map(|n| n.name.clone())
+            .map(|n| n.name.as_ref().to_string())
             .collect();
         assert!(
             names.contains(&"el-button".to_string()),
@@ -5067,7 +5825,7 @@ export function CouponPanel() {
             .nodes
             .values()
             .filter(|n| n.kind == SymbolKind::UiElement)
-            .map(|n| n.name.clone())
+            .map(|n| n.name.as_ref().to_string())
             .collect();
         assert!(
             names.contains(&"coupon-panel".to_string()),
@@ -5110,7 +5868,7 @@ export function CouponPanel() {
             .nodes
             .values()
             .filter(|n| n.kind == SymbolKind::UiElement)
-            .map(|n| n.name.clone())
+            .map(|n| n.name.as_ref().to_string())
             .collect();
         assert!(
             names.contains(&"fadeIn".to_string()),
@@ -5824,8 +6582,14 @@ public class OrderController
         let alpha = g.find_by_name("alpha").into_iter().next().expect("alpha");
         let beta = g.find_by_name("beta").into_iter().next().expect("beta");
 
-        let a_callees = g.callees(a_handler.id).cloned().unwrap_or_default();
-        let b_callees = g.callees(b_handler.id).cloned().unwrap_or_default();
+        let a_callees = g
+            .callees(a_handler.id)
+            .map(<[Edge]>::to_vec)
+            .unwrap_or_default();
+        let b_callees = g
+            .callees(b_handler.id)
+            .map(<[Edge]>::to_vec)
+            .unwrap_or_default();
 
         assert!(
             a_callees.iter().any(|e| e.to == alpha.id),
@@ -6643,7 +7407,7 @@ public class OrderController
         let joined: String = n
             .sql_predicates
             .iter()
-            .map(|p| p.raw_clause.as_str())
+            .map(|p| p.raw_clause.as_ref())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -6811,7 +7575,7 @@ public class OrderController
                 name: "stale_external_sym".into(),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: ext_file.clone(),
+                file: Arc::from(ext_file.as_path()),
                 start_line: 1,
                 end_line: 1,
                 ..Default::default()
@@ -6916,5 +7680,140 @@ public class OrderController
                 .is_some_and(|edges| edges.iter().any(|e| e.to == sym_a.id)),
             "批量并行修补应建出 b -> a 调用边"
         );
+    }
+
+    #[test]
+    fn evict_idle_tiers_drops_derived_then_graph_and_keeps_root_incremental() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.rs");
+        std::fs::write(&a, "pub fn alpha() {}\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        let idx = CodeIndex::new();
+        let _ = idx.get(d.path());
+        let _ = idx.get_idf_stats(d.path());
+        assert!(idx.get_idf_stats(d.path()).is_some());
+
+        // 模拟超过第一档 TTL 但未到第二档 TTL：仅卸载派生索引，图谱仍在内存。
+        // 避免使用 `Instant::now() - Duration`（刚开机的 Windows CI VM 运行时间不足 11 分钟会下溢 panic）。
+        std::thread::sleep(Duration::from_millis(50));
+        let (t1, t2) = idx.evict_idle_tiers(Duration::from_millis(10), Duration::from_secs(60));
+        assert!(t1 && !t2);
+        {
+            let g = idx.inner.lock().unwrap();
+            assert!(g.idf_stats.is_none());
+            assert!(g.dirindex.is_none());
+            assert!(g.candidate_index.is_none());
+            assert!(g.graph.is_some());
+            assert!(!g.units.is_empty());
+        }
+
+        // 模拟超过第二档 TTL：卸载图谱与 units，保留 root 与 walk_fp。
+        let (_t1, t2) = idx.evict_idle_tiers(Duration::from_millis(10), Duration::from_millis(10));
+        assert!(t2);
+        let root_after;
+        let fp_after;
+        {
+            let g = idx.inner.lock().unwrap();
+            assert!(g.graph.is_none());
+            assert!(g.units.is_empty());
+            root_after = g.root.clone();
+            fp_after = g.walk_fp;
+        }
+        assert!(root_after.is_some());
+        assert_ne!(fp_after, 0);
+
+        // 休眠期间触发单文件变更：跳过残缺写入，保留 SQLite `file_units`/`graph_meta` 一致。
+        std::fs::write(&a, "pub fn alpha() {}\npub fn beta() {}\n").unwrap();
+        assert!(!idx.update_single_file(&a, None));
+        {
+            let g = idx.inner.lock().unwrap();
+            assert!(g.graph.is_none());
+            assert!(g.units.is_empty());
+        }
+
+        // 再次查询时应直接从 SQLite 增量载入并看见新增符号 `beta`。
+        let reloaded = idx.get(d.path());
+        assert!(!reloaded.find_by_name("beta").is_empty());
+    }
+
+    #[test]
+    fn full_scope_root_path_reuses_warm_restat_ttl() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        let root = super::super::canonical(d.path());
+        let idx = CodeIndex::new();
+        let _ = idx.get_scoped(&root, Some(&root));
+        // 第一次冷载入后尚未建立 warm full-restat 时间戳；再调一次以 Some(&root) 走热路径。
+        let _ = idx.get_scoped(&root, Some(&root));
+        let warm_ts = {
+            let g = idx.inner.lock().unwrap();
+            g.last_full_restat_ok
+                .expect("Some(&root) must populate last_full_restat_ok")
+        };
+        // TTL 内再次以 Some(&root) 查询应直接命中复用，不刷新时间戳。
+        let _ = idx.get_scoped(&root, Some(&root));
+        let warm_ts_after = idx.inner.lock().unwrap().last_full_restat_ok.unwrap();
+        assert_eq!(warm_ts, warm_ts_after);
+
+        // 编辑失效通知应无锁递增 restat_epoch 并清空冷却时间戳。
+        let epoch_before = idx.restat_epoch.load(std::sync::atomic::Ordering::Acquire);
+        idx.invalidate_warm_restat();
+        assert_eq!(
+            idx.restat_epoch.load(std::sync::atomic::Ordering::Acquire),
+            epoch_before + 1
+        );
+        assert!(idx.inner.lock().unwrap().last_full_restat_ok.is_none());
+    }
+
+    #[test]
+    fn graph_dirty_flag_forces_recompose_from_file_units_on_cold_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = super::super::canonical(dir.path());
+        let db = super::super::index_db::IndexDb::open_shared(&root).unwrap();
+        let f = root.join("vite.config.ts");
+        let unit = FileUnit {
+            mtime_ns: 10_000_000_000,
+            len: 100,
+            nodes: vec![SymbolNode {
+                id: CodeGraph::make_id(&f, "proxy", 5),
+                name: "proxy".into(),
+                kind: SymbolKind::ConfigProperty,
+                visibility: Visibility::Public,
+                file: Arc::from(f.as_path()),
+                start_line: 5,
+                end_line: 8,
+                ..Default::default()
+            }],
+            calls: Vec::new(),
+            parse_failed: false,
+        };
+        let mut stale_graph = CodeGraph::new();
+        stale_graph.file_mtimes.insert(f.clone(), 10);
+        // 故意不放 proxy 符号进 stale_graph，模拟增量 patch 跳过 save_graph_only 后的旧快照。
+        stale_graph.add_symbol(SymbolNode {
+            id: 999,
+            name: "other".into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            file: Arc::from(root.join("other.ts").as_path()),
+            start_line: 1,
+            end_line: 2,
+            ..Default::default()
+        });
+        db.save_graph_only(1, &stale_graph).unwrap();
+        assert!(!db.is_graph_dirty());
+        persist_units_incremental(&root, &[(f.clone(), unit)], &[]);
+        db.set_graph_dirty(true).unwrap();
+        assert!(db.is_graph_dirty());
+
+        // 冷加载必须跳过 stale_graph 并加载完整 units（headers_only = false）以便重合成。
+        let loaded = load_disk_cache(&root).expect("must load from units");
+        assert!(!loaded.headers_only);
+        assert_eq!(loaded.graph.node_count(), 0);
+        assert_eq!(loaded.units.get(&f).unwrap().nodes.len(), 1);
+        super::super::index_db::IndexDb::drop_shared(&root);
     }
 }

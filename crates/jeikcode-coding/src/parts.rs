@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jeikcode_capabilities::cc_hooks::{CCExternalHooks, HookConfig};
-use jeikcode_capabilities::mcp::{self, McpRegistry};
+use jeikcode_capabilities::mcp::McpRegistry;
 use jeikcode_capabilities::memory::MemoryHook;
 
 use jeikcode_capabilities::session::snapshot::SnapshotPersistenceStatus;
@@ -42,7 +42,6 @@ use jeikcode_kernel::agent::Agent;
 use jeikcode_kernel::checkpoint::CompactionCheckpoint;
 use jeikcode_kernel::hook::LifecycleHooks;
 use jeikcode_kernel::message::{Message, Role, SessionSnapshot};
-use jeikcode_kernel::middleware::ToolMiddleware;
 use jeikcode_kernel::provider::LlmProvider;
 use jeikcode_kernel::tool::{MountedTools, MountedToolsPublisher, ToolRegistry};
 use jeikcode_review::SharedReviewProvider;
@@ -131,6 +130,10 @@ pub struct PrepareOptions {
     pub reuse_bash_runtime: Option<Arc<BashRuntimeState>>,
     /// Daemon 进程级启动标识，用于写入 `.tasks.json` 并在重启后按 `boot_id != current` 对账。
     pub daemon_boot_id: Option<String>,
+    /// 是否允许 `SessionMode::Resume` 自动重放上次崩溃遗留的单条 `replay_safe` 用户提问。
+    /// 外部快照接入路径（WebUI/compat `/chat`、实时附着与切会话）关闭该标志，
+    /// 避免新提问与陈旧重放撞车并制造重复消息。
+    pub replay_pending_resume_prompt: bool,
 }
 
 impl std::fmt::Debug for PrepareOptions {
@@ -148,6 +151,10 @@ impl std::fmt::Debug for PrepareOptions {
             .field("rate_limit_source", &self.rate_limit_source.is_some())
             .field("reuse_bash_runtime", &self.reuse_bash_runtime.is_some())
             .field("daemon_boot_id", &self.daemon_boot_id)
+            .field(
+                "replay_pending_resume_prompt",
+                &self.replay_pending_resume_prompt,
+            )
             .finish()
     }
 }
@@ -167,6 +174,7 @@ impl Default for PrepareOptions {
             rate_limit_source: None,
             reuse_bash_runtime: None,
             daemon_boot_id: None,
+            replay_pending_resume_prompt: true,
         }
     }
 }
@@ -193,13 +201,10 @@ struct McpWorkGuard {
     registry: Option<Arc<McpRegistry>>,
     owns_registry: bool,
     _session_lease: Option<jeikcode_capabilities::mcp::SessionMcpLease>,
-    publication_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for McpWorkGuard {
     fn drop(&mut self) {
-        self.publication_enabled
-            .store(false, std::sync::atomic::Ordering::Release);
         if self.owns_registry {
             if let Some(registry) = &self.registry {
                 registry.cancel_pending_work();
@@ -220,13 +225,10 @@ pub struct CodingParts {
     /// 后台任务生命周期协调器（与 `bash_runtime` 绑定，并在同会话重建间复用）。
     pub(crate) task_coordinator: Arc<jeikcode_kernel::task_coordinator::TaskCoordinator>,
     request_user_input_enabled: bool,
-    mcp_tool_names: Arc<std::sync::RwLock<Vec<String>>>,
     mounted_tools: Option<MountedTools>,
     mounted_tools_publisher: Option<MountedToolsPublisher>,
-    mcp_publish_lock: Arc<tokio::sync::Mutex<()>>,
-    mcp_publication_enabled: Arc<std::sync::atomic::AtomicBool>,
-    /// True only after the publisher has reconciled every initial connection into
-    /// the mounted kernel catalog. This is distinct from transport readiness.
+    /// True after initial MCP discovery has reconciled the server catalog.
+    /// This is distinct from transport readiness.
     mcp_catalog_ready: tokio::sync::watch::Sender<bool>,
     _mcp_work_guard: McpWorkGuard,
     /// The approval gate, handle EXPOSED: respawning on the same parts keeps every
@@ -578,10 +580,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             .map(|s| s.to_string()),
     );
 
-    // MCP readiness is supplemental: start connections now, but never await them on
-    // the session candidate path. `mount()` publishes each connected server's tools
-    // atomically for the next turn, then publishes once more when the initial pass
-    // reaches its bounded terminal state.
+    // MCP connections are supplemental. Discovery feeds the server catalog and
+    // future search/call tools without mounting external schemas in `tools[]`.
     let (mcp_registry, owns_mcp_registry) = if !opts.mcp {
         (None, false)
     } else if let Some(shared) = opts.shared_mcp_registry.clone() {
@@ -592,7 +592,6 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             .await;
         (Some(registry), false)
     };
-    let mcp_tool_names = Arc::new(std::sync::RwLock::new(Vec::new()));
 
     // Session binding: the id's single owner.
     let session = match &opts.session {
@@ -660,6 +659,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             let (loaded, pending_resume_prompt) = manager
                 .load_native_session_for_resume(&lease)
                 .map_err(io::Error::from)?;
+            let pending_resume_prompt = opts
+                .replay_pending_resume_prompt
+                .then_some(pending_resume_prompt)
+                .flatten();
             // A version-mismatched snapshot must FAIL here, not fall through to the
             // kernel's empty-start seam — that would silently fresh-start under the
             // SAME session id and corrupt on-disk state.
@@ -727,6 +730,27 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     let session_mcp_registry = session_mcp_lease
         .as_ref()
         .map(jeikcode_capabilities::mcp::SessionMcpLease::registry);
+    let mcp_has_enabled_servers = mcp_registry
+        .iter()
+        .chain(session_mcp_registry.iter())
+        .any(|registry| !registry.configured_server_names().is_empty());
+    if mcp_has_enabled_servers {
+        let registries = mcp_registry
+            .iter()
+            .chain(session_mcp_registry.iter())
+            .cloned()
+            .collect();
+        let search = Arc::new(jeikcode_capabilities::mcp::McpToolSearch::with_project_dir(
+            registries,
+            Some(cfg.working_dir.clone()),
+        ));
+        registry.register(search.clone());
+        registry.register(Arc::new(jeikcode_capabilities::mcp::McpToolCall::new(
+            &search,
+        )));
+        names.push("mcp_search".to_string());
+        names.push("mcp_call".to_string());
+    }
 
     // Hooks in the CANONICAL ORDER (registration order = HookChain execution order):
     // 1. SessionContextHook — session_start: inject project-instructions (AGENTS.md /
@@ -778,11 +802,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         .chain(session_mcp_registry.iter())
         .cloned()
         .collect();
-    if !mcp_registries.is_empty() {
-        hooks.push(Arc::new(McpInstructionsHook::new(
-            mcp_registries,
-            Arc::clone(&mcp_tool_names),
-        )));
+    if opts.mcp {
+        hooks.push(Arc::new(McpInstructionsHook::new(mcp_registries)));
     }
     // Todo hook (native runtime path — the live TUI + webui): per-turn <system-reminder> of the
     // current list so the model keeps it accurate after compaction, PLUS an `offer_continuation`
@@ -791,10 +812,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // CRITICAL: Registered BEFORE SnapshotHook so that on turn_complete, TodoHook's
     // close_todo_board_if_complete runs first, allowing SnapshotHook to observe the converged
     // board closure and delete completed .todo sidecars during commit_native_runtime_mutation.
-    hooks.push(Arc::new(match todo_live {
-        Some(live) => crate::todo::TodoHook::with_live(live),
-        None => crate::todo::TodoHook::new(),
-    }));
+    hooks.push(Arc::new(
+        match todo_live {
+            Some(live) => crate::todo::TodoHook::with_live(live),
+            None => crate::todo::TodoHook::new(),
+        }
+        .with_request_user_input_enabled(request_user_input_enabled),
+    ));
     if let Some(b) = &session {
         let wd = cfg.working_dir.to_string_lossy().into_owned();
         let snapshot_hook = Arc::new(
@@ -875,12 +899,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             Some(cc)
         }
     };
-    let mcp_publication_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mcp_work_guard = McpWorkGuard {
         registry: mcp_registry.clone(),
         owns_registry: owns_mcp_registry,
         _session_lease: session_mcp_lease,
-        publication_enabled: Arc::clone(&mcp_publication_enabled),
     };
 
     Ok(CodingParts {
@@ -907,11 +929,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         registry,
         tool_names: names,
         request_user_input_enabled,
-        mcp_tool_names,
         mounted_tools: None,
         mounted_tools_publisher: None,
-        mcp_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
-        mcp_publication_enabled,
         mcp_catalog_ready: tokio::sync::watch::channel(
             mcp_registry.is_none() && session_mcp_registry.is_none(),
         )
@@ -1178,17 +1197,8 @@ impl CodingParts {
             .cloned()
             .collect();
         if !mcp_registries.is_empty() {
-            let tool_registry = self.registry.clone();
-            let base_names = self.tool_names.clone();
-            let mcp_tool_names = Arc::clone(&self.mcp_tool_names);
-            let catalog_publisher = publisher.clone();
-            let publish_lock = Arc::clone(&self.mcp_publish_lock);
-            let publication_enabled = Arc::clone(&self.mcp_publication_enabled);
             let catalog_ready = self.mcp_catalog_ready.clone();
             tokio::spawn(async move {
-                // Project and session registries become one model-visible catalog.
-                // Wait for both scopes to reach an initial terminal state so a
-                // session-scoped browser tool never disappears from turn one.
                 let waits = mcp_registries.iter().map(|registry| async move {
                     if registry.initial_connections_complete() {
                         return true;
@@ -1203,16 +1213,9 @@ impl CodingParts {
                     .into_iter()
                     .all(|ready| ready)
                 {
-                    publish_ready_mcp_tools(
-                        mcp_registries,
-                        tool_registry,
-                        base_names,
-                        mcp_tool_names,
-                        catalog_publisher,
-                        publish_lock,
-                        publication_enabled,
-                    )
-                    .await;
+                    for registry in &mcp_registries {
+                        let _ = registry.list_all_tools_cached().await;
+                    }
                     catalog_ready.send_replace(true);
                 }
             });
@@ -1223,13 +1226,7 @@ impl CodingParts {
     }
 
     fn selected_tool_names(&self) -> Vec<String> {
-        let mut names = self.tool_names.clone();
-        let dynamic = match self.mcp_tool_names.read() {
-            Ok(names) => names,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        names.extend(dynamic.iter().cloned());
-        names
+        self.tool_names.clone()
     }
 
     /// Readiness receiver for non-interactive surfaces whose first turn should
@@ -1257,22 +1254,19 @@ impl CodingParts {
         )
     }
 
-    /// Fail-closed cutover used before a capability reload reads mutable MCP
-    /// config/trust/auth state. Once disabled, this scope's late connection events
-    /// cannot republish tools even if the replacement candidate fails.
+    /// Republish the built-in toolset after a capability cutover, removing
+    /// `mcp_search` and `mcp_call` fail-closed along with any legacy aliases.
     pub(crate) async fn withdraw_mcp_tools(&mut self) {
-        self.mcp_publication_enabled
-            .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(strategy) = &self.compaction_strategy {
+            strategy.cancel_precompute_for_capability_reload();
+        }
         if self._mcp_work_guard.owns_registry {
             if let Some(registry) = &self.mcp_registry {
                 registry.cancel_pending_work();
             }
         }
-        let _publish_guard = self.mcp_publish_lock.lock().await;
-        match self.mcp_tool_names.write() {
-            Ok(mut names) => names.clear(),
-            Err(poisoned) => poisoned.into_inner().clear(),
-        }
+        self.tool_names
+            .retain(|name| !matches!(name.as_str(), "mcp_search" | "mcp_call"));
         if let Some(publisher) = &self.mounted_tools_publisher {
             let refs: Vec<&str> = self.tool_names.iter().map(String::as_str).collect();
             publisher.publish(&self.registry, &refs);
@@ -1295,16 +1289,10 @@ impl CodingParts {
     }
 
     pub(crate) fn mcp_tools_for_server(&self, server: &str) -> Vec<String> {
-        let names = match self.mcp_tool_names.read() {
-            Ok(names) => names,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let published: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
         self.mcp_registry
             .iter()
             .chain(self.session_mcp_registry.iter())
             .flat_map(|registry| registry.tool_aliases_for_server(server))
-            .filter(|alias| published.contains(alias.as_str()))
             .collect()
     }
 
@@ -1318,59 +1306,6 @@ impl CodingParts {
         }
         self.registry.register(tool);
     }
-}
-
-async fn publish_ready_mcp_tools(
-    mcp_registries: Vec<Arc<McpRegistry>>,
-    mut tool_registry: ToolRegistry,
-    base_names: Vec<String>,
-    mcp_tool_names: Arc<std::sync::RwLock<Vec<String>>>,
-    catalog_publisher: MountedToolsPublisher,
-    publish_lock: Arc<tokio::sync::Mutex<()>>,
-    publication_enabled: Arc<std::sync::atomic::AtomicBool>,
-) {
-    if !publication_enabled.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    // Discovery is network I/O. Keep it outside the publication lock so a
-    // fail-closed withdrawal is never delayed by an MCP server timeout.
-    let mut adapters: Vec<Arc<dyn jeikcode_kernel::tool::Tool>> = Vec::new();
-    let mut aliases = std::collections::HashSet::new();
-    for mcp_registry in mcp_registries {
-        let tool_infos = tokio::select! {
-            tools = mcp_registry.list_all_tools_cached() => tools,
-            _ = mcp_registry.wait_for_cancellation() => return,
-        };
-        for info in tool_infos {
-            match jeikcode_capabilities::mcp::McpToolAdapter::new(mcp_registry.clone(), info) {
-                Ok(adapter) if aliases.insert(adapter.full_name().to_string()) => {
-                    adapters.push(Arc::new(adapter) as Arc<dyn jeikcode_kernel::tool::Tool>);
-                }
-                Ok(adapter) => {
-                    eprintln!(
-                        "[mcp] cross-scope tool alias collision skipped: {}",
-                        adapter.full_name()
-                    );
-                }
-                Err(error) => eprintln!("[mcp] tool publication skipped: {error}"),
-            }
-        }
-    }
-    // Serialize only the in-memory commit. Re-check after locking because a
-    // capability reload may have revoked this publication while discovery ran.
-    let _publish_guard = publish_lock.lock().await;
-    if !publication_enabled.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let discovered = mcp::register_mcp_tools(&mut tool_registry, adapters);
-    match mcp_tool_names.write() {
-        Ok(mut names) => *names = discovered.clone(),
-        Err(poisoned) => *poisoned.into_inner() = discovered.clone(),
-    }
-    let mut selected = base_names;
-    selected.extend(discovered);
-    let refs: Vec<&str> = selected.iter().map(String::as_str).collect();
-    catalog_publisher.publish(&tool_registry, &refs);
 }
 
 /// Phase 2 — composition: parts + provider → a runnable [`Agent`].
@@ -1504,10 +1439,11 @@ pub fn assemble(
     // can retrieve large outputs via `artifact://<artifact_id>`, and prepare the middleware
     // that intercepts oversized tool results and spills them to disk. No session → no artifact I/O.
     let artifact_store: Option<Arc<ArtifactStore>> = parts.session.as_ref().and_then(|b| {
+        let blobs_dir = jeikcode_capabilities::session::default_blobs_dir_for(b.manager.root());
         b.manager
             .artifacts_dir(&b.id)
             .ok()
-            .map(|dir| Arc::new(ArtifactStore::new(dir)))
+            .map(|dir| Arc::new(ArtifactStore::new_global(dir, blobs_dir)))
     });
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
@@ -1544,6 +1480,25 @@ pub fn assemble(
         // Repair model-produced arguments before any observer or policy gate reads them.
         // Approval must inspect the same bytes that the tool executes.
         .middleware(Arc::new(RepairToolArgsMiddleware));
+    let call_target_tracker = parts
+        .cc_external_hooks
+        .as_ref()
+        .map(|hooks| hooks.tracker())
+        .unwrap_or_default();
+    // Capture logical dispatcher targets before any gate can short-circuit the chain.
+    builder = builder.middleware(Arc::new(
+        jeikcode_capabilities::tools::CallTargetMiddleware {
+            tracker: call_target_tracker.clone(),
+        },
+    ));
+    // Capture logical dispatcher targets and image source paths before any gate
+    // can short-circuit the chain; image results are still processed before folding.
+    builder = builder.middleware(Arc::new(
+        jeikcode_capabilities::tools::ToolImagePipelineMiddleware::new(Arc::clone(
+            &parts.shared_compaction_config,
+        ))
+        .with_target_tracker(call_target_tracker.clone()),
+    ));
     if let Some(trace_hook) = &parts.trace_hook {
         // 开始计量工具耗时、切换间隔与脱敏目标摘要：置于修复后、策略与审批门前以捕获所有调用。
         builder = builder.middleware(Arc::new(trace_hook.start_middleware()));
@@ -1634,14 +1589,21 @@ pub fn assemble(
             // successor at `artifact://<id>` for exact code/errors/tool output.
             if let Some(binding) = &parts.session {
                 if let Ok(dir) = binding.manager.artifacts_dir(&binding.id) {
+                    let blobs_dir = jeikcode_capabilities::session::default_blobs_dir_for(
+                        binding.manager.root(),
+                    );
                     strategy = strategy.with_archive(Arc::new(
-                        jeikcode_capabilities::tools::output_artifact::ArtifactStore::new(dir),
+                        jeikcode_capabilities::tools::output_artifact::ArtifactStore::new_global(
+                            dir, blobs_dir,
+                        ),
                     ));
                 }
                 if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {
                     strategy = strategy.with_precompute_path(pre_path);
                 }
-                strategy = strategy.with_session_id(&binding.id);
+                strategy = strategy
+                    .with_session_id(&binding.id)
+                    .with_telemetry_sessions_root(binding.manager.root().to_path_buf());
             }
             strategy = strategy
                 .with_compaction_config(Arc::clone(&parts.shared_compaction_config))
@@ -1755,16 +1717,11 @@ pub fn assemble(
     // Compression thresholds: `None` → window-adaptive 4-tier defaults (`16/24/32/40 KiB`
     // P0.2 工具出口预算：`general_fold_bytes` 按窗口连续缩放（16~42 KiB），`bash`/`grep` 保留旧版
     // `16/20 KiB` 双档；`Shared` 窗口句柄确保运行期热切模型立即生效，仅保留 env 显式覆盖优先。
-    // 多模态工具图统一扫描与比例压缩中间件必须在产物折叠之前执行，避免内联 data:image 被当作超大文本误折叠进产物文件。
-    builder = builder.middleware(Arc::new(
-        jeikcode_capabilities::tools::ToolImagePipelineMiddleware::new(Arc::clone(
-            &parts.shared_compaction_config,
-        )),
-    ));
     if let Some(store) = artifact_store {
         let mut mw = ArtifactMiddleware::new(store)
             .with_shared_context_window(Arc::clone(&parts.context_window))
-            .with_no_fold_tools(cfg.tool_output_no_fold_tools.clone());
+            .with_no_fold_tools(cfg.tool_output_no_fold_tools.clone())
+            .with_target_tracker(call_target_tracker.clone());
         if let Some(threshold) = cfg.tool_output_max_bytes {
             mw = mw.with_threshold_bytes(threshold);
         }
@@ -1773,6 +1730,11 @@ pub fn assemble(
         }
         builder = builder.middleware(Arc::new(mw));
     }
+    builder = builder.middleware(Arc::new(
+        jeikcode_capabilities::tools::CallTargetCleanupMiddleware {
+            tracker: call_target_tracker,
+        },
+    ));
     // After artifact folding so a wander reminder is not trimmed off a large
     // grep/glob/read_file payload. Per-session meter lives on this shared handle.
     builder = builder.middleware(parts.code_tools_first.clone());
@@ -2010,10 +1972,14 @@ pub use jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN;
 
 fn build_workspace_migration_reminder() -> Message {
     let body = "The user has switched this session to a new working directory. System prompts, \
-        project instructions, and related context blocks may have been updated. Treat these \
-        updated context blocks as established ground truth without repeatedly re-confirming \
-        whether a directory switch occurred, and follow the new workspace rules and environment \
-        for all subsequent tasks.";
+        project instructions, available skills (`<available_skills>`), MCP server catalog \
+        (`<mcp_server_instructions>`), and related context blocks have been updated for the \
+        new workspace. Treat these updated context blocks as established ground truth without \
+        repeatedly re-confirming whether a directory switch occurred, and follow the new \
+        workspace rules and environment for all subsequent tasks. Do not rely on prior \
+        workspace-specific skills, MCP tools/schemas, or stateful project/session MCP \
+        process state from earlier turns or prior summaries unless they remain present in \
+        the current catalogs; verify MCP tools via `mcp_search` when needed.";
     let mut msg = Message::synthetic_user(jeikcode_capabilities::reminder::system_reminder(body));
     msg.internal_origin = Some(WORKSPACE_MIGRATED_ORIGIN.to_string());
     msg
@@ -2169,13 +2135,12 @@ pub async fn reconcile_forked_snapshot_for_workspace(
         let skill_hook = SkillCatalogHook::new(skills.render_catalog());
         skill_hook.session_start(&mut convo, true).await;
 
-        let mcp_hook = if let Some(reg) = dest_mcp_registry {
-            let mounted = Arc::new(std::sync::RwLock::new(reg.connected_tool_aliases()));
-            McpInstructionsHook::new(vec![Arc::clone(reg)], mounted)
-        } else {
-            McpInstructionsHook::new(Vec::new(), Arc::new(std::sync::RwLock::new(Vec::new())))
-        };
-        mcp_hook.session_start(&mut convo, true).await;
+        crate::mcp_instructions::reconcile_offline_workspace_catalog(
+            &mut convo,
+            dest_dir,
+            dest_mcp_registry,
+        )
+        .await;
 
         let memory_hook = MemoryHook::for_project(dest_dir);
         memory_hook.refresh_in_place(&mut convo);
@@ -2609,23 +2574,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capability_reload_withdraws_old_mcp_tools_fail_closed() {
+    async fn capability_reload_keeps_legacy_mcp_tools_out_of_the_catalog() {
         let project = tempfile::tempdir().unwrap();
         let cfg = CodingAgentConfig::new("k", "http://localhost", "m", project.path());
         let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
         parts.registry.register(Arc::new(TestMcpTool));
-        parts
-            .mcp_tool_names
-            .write()
-            .unwrap()
-            .push("mcp__test__echo".into());
         let mounted = parts.mount();
-        assert!(mounted.get("mcp__test__echo").is_some());
+        assert!(mounted.get("mcp__test__echo").is_none());
 
         parts.withdraw_mcp_tools().await;
 
         assert!(mounted.get("mcp__test__echo").is_none());
-        assert!(parts.mcp_tool_names.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_discovery_registers_aliases_without_mounting_tools() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TestMcpTool));
+        let (mounted, publisher) = reg.mount_updatable(&[]);
+        let registry = McpRegistry::new();
+        registry
+            .register_discovered_tool_alias("test", "echo")
+            .unwrap();
+
+        publisher.publish(&reg, &[]);
+
+        assert!(mounted.get("mcp__test__echo").is_none());
+        assert_eq!(
+            registry.tool_aliases_for_server("test"),
+            vec!["mcp__test__echo".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -2634,18 +2612,10 @@ mod tests {
         let cfg = CodingAgentConfig::new("k", "http://localhost", "m", project.path());
         let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
         let registry = Arc::new(McpRegistry::new());
-        let info = jeikcode_capabilities::mcp::McpToolInfo {
-            server_name: "docs space".into(),
-            tool_name: "read.file".into(),
-            description: String::new(),
-            input_schema: serde_json::json!({}),
-            read_only: false,
-        };
-        let adapter =
-            jeikcode_capabilities::mcp::McpToolAdapter::new(registry.clone(), info).unwrap();
-        let alias = jeikcode_kernel::tool::Tool::name(&adapter).to_string();
+        let alias = registry
+            .register_discovered_tool_alias("docs space", "read.file")
+            .unwrap();
         parts.mcp_registry = Some(registry);
-        parts.mcp_tool_names.write().unwrap().push(alias.clone());
 
         assert_eq!(parts.mcp_tools_for_server("docs space"), vec![alias]);
         assert!(parts.mcp_tools_for_server("docs-space").is_empty());
@@ -2667,6 +2637,65 @@ mod tests {
             rate_limit_source: None,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_wrappers_mount_only_with_enabled_servers() {
+        let project = tempfile::tempdir().unwrap();
+        let cfg = CodingAgentConfig::new("k", "http://localhost", "m", project.path());
+        let empty = Arc::new(McpRegistry::new());
+        let mut opts = io_free_opts();
+        opts.mcp = true;
+        opts.shared_mcp_registry = Some(Arc::clone(&empty));
+        let parts = prepare(&cfg, opts).await.unwrap();
+        assert!(!parts
+            .selected_tool_names()
+            .iter()
+            .any(|name| name == "mcp_search"));
+        assert!(!parts
+            .selected_tool_names()
+            .iter()
+            .any(|name| name == "mcp_call"));
+
+        let enabled = Arc::new(McpRegistry::new());
+        enabled
+            .add_server(jeikcode_capabilities::mcp::McpServerConfig {
+                name: "enabled".to_string(),
+                disabled: false,
+                description: String::new(),
+                config: jeikcode_capabilities::mcp::McpTransportConfig::Stdio {
+                    command: "jeikcode-nonexistent-mcp-test-binary".to_string(),
+                    args: vec![],
+                    env: Default::default(),
+                    timeout_ms: Some(50),
+                },
+                source: jeikcode_capabilities::mcp::config::McpConfigSource::User,
+                trust: false,
+                auto_approve: vec![],
+                max_concurrent_calls: 1,
+                scope: jeikcode_capabilities::mcp::McpScope::Project,
+            })
+            .await
+            .ok();
+        let mut opts = io_free_opts();
+        opts.mcp = true;
+        opts.shared_mcp_registry = Some(enabled);
+        let mut parts = prepare(&cfg, opts).await.unwrap();
+        assert!(parts
+            .selected_tool_names()
+            .iter()
+            .any(|name| name == "mcp_search"));
+        assert!(parts
+            .selected_tool_names()
+            .iter()
+            .any(|name| name == "mcp_call"));
+
+        let mounted = parts.mount();
+        assert!(mounted.get("mcp_search").is_some());
+        assert!(mounted.get("mcp_call").is_some());
+        parts.withdraw_mcp_tools().await;
+        assert!(mounted.get("mcp_search").is_none());
+        assert!(mounted.get("mcp_call").is_none());
     }
 
     #[tokio::test]
@@ -3857,6 +3886,139 @@ mod tests {
             .contains("Current session ID: sid-gamma-copy"));
     }
 
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn reconcile_forked_snapshot_rebuilds_cold_workspace_mcp_catalog_offline() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        std::fs::write(
+            home.path().join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "global-docs": {
+                        "command": "jeikcode-never-spawn-global",
+                        "scope": "global",
+                        "description": "Global documentation lookup"
+                    },
+                    "global-session-browser": {
+                        "command": "jeikcode-never-spawn-session",
+                        "scope": "session",
+                        "description": "Per-session headless browser"
+                    },
+                    "global-disabled": {
+                        "command": "jeikcode-never-spawn-disabled",
+                        "disabled": true,
+                        "description": "Should stay hidden"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dest_dir = home.path().join("cold-dest");
+        let empty_dir = home.path().join("empty-dest");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(
+            dest_dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "untrusted-proj": {
+                        "command": "jeikcode-never-spawn-untrusted",
+                        "scope": "project",
+                        "description": "Untrusted project server"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            empty_dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "global-docs": { "disabled": true },
+                    "global-session-browser": { "disabled": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut snapshot = SessionSnapshot::new(vec![
+            Message::system(
+                "<environment>\n- Project working directory: `C:/old-src`.\n</environment>",
+            ),
+            Message::synthetic_user(
+                "<mcp_server_instructions>\n- stale-src-mcp\n</mcp_server_instructions>",
+            ),
+            Message::user(
+                "hello\n\n<system-reminder>\nCurrent session ID: src-001\n</system-reminder>",
+            ),
+            Message::assistant("ok", Vec::new()),
+        ]);
+
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &dest_dir,
+            "dst-002",
+            true,
+            "deepseek-chat",
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+
+        let mcp_block = snapshot
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == Role::User
+                    && m.synthetic
+                    && m.text
+                        .starts_with(crate::mcp_instructions::MCP_INSTRUCTIONS_HEADER)
+            })
+            .expect("cold workspace must synthesize MCP catalog from disk offline");
+        assert!(mcp_block
+            .text
+            .contains("- global-docs: Global documentation lookup"));
+        assert!(mcp_block
+            .text
+            .contains("- global-session-browser: Per-session headless browser"));
+        assert!(!mcp_block.text.contains("stale-src-mcp"));
+        assert!(!mcp_block.text.contains("global-disabled"));
+        assert!(!mcp_block.text.contains("untrusted-proj"));
+
+        let reminder = snapshot.messages.last().unwrap();
+        assert_eq!(
+            reminder.internal_origin.as_deref(),
+            Some(WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert!(reminder.text.contains("<available_skills>"));
+        assert!(reminder.text.contains("<mcp_server_instructions>"));
+        assert!(reminder.text.contains("mcp_search"));
+
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &empty_dir,
+            "dst-003",
+            true,
+            "deepseek-chat",
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        assert!(snapshot.messages.iter().all(|m| {
+            !m.text
+                .starts_with(crate::mcp_instructions::MCP_INSTRUCTIONS_HEADER)
+        }));
+    }
+
     #[test]
     fn child_isolated_bash_runtime_rejects_parent_coordinator_binding() {
         let isolated = Arc::new(BashRuntimeState::child_isolated());
@@ -3865,5 +4027,72 @@ mod tests {
         isolated.bind_session("parent-session-should-ignore");
         assert!(isolated.coordinator().is_none());
         assert!(isolated.session_id().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn resume_respects_replay_pending_resume_prompt_option() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let cfg = CodingAgentConfig::new("k", "http://localhost", "m", project.path());
+        let manager = SessionManager::for_project(project.path());
+        let id = "resume-replay-flag";
+        let base_user = Message::user("hello");
+        let canonical = SessionSnapshot::new(vec![base_user.clone()]);
+        let mut meta = SessionMeta::new(id, project.path().to_string_lossy(), 1);
+        meta.owner = StorageOwner::Native;
+        let lease = manager.acquire_lease(id).unwrap();
+        manager
+            .commit_native_import(
+                &lease,
+                Some(&canonical),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        let mut interrupted = Message::user("nih");
+        interrupted.id = Some("1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6".into());
+        let mut inflight_convo = jeikcode_kernel::message::Conversation {
+            messages: vec![base_user, interrupted],
+            cache_epoch: 0,
+            compaction_baseline_tokens: None,
+        };
+        let hook = SnapshotHook::new(
+            Arc::new(SessionManager::for_project(project.path())),
+            id,
+            project.path().to_string_lossy().to_string(),
+        )
+        .with_lease(lease);
+        jeikcode_kernel::hook::LifecycleHooks::turn_start(&hook, &mut inflight_convo).await;
+        hook.drain_inflight_jobs().await;
+        drop(hook);
+
+        let mut opts_no_replay = io_free_opts();
+        opts_no_replay.session = SessionMode::Resume(id.into());
+        opts_no_replay.replay_pending_resume_prompt = false;
+        let parts_no_replay = prepare(&cfg, opts_no_replay).await.unwrap();
+        assert!(parts_no_replay
+            .session
+            .as_ref()
+            .unwrap()
+            .pending_resume_prompt
+            .is_none());
+        drop(parts_no_replay);
+
+        let mut opts_replay = io_free_opts();
+        opts_replay.session = SessionMode::Resume(id.into());
+        opts_replay.replay_pending_resume_prompt = true;
+        let parts_replay = prepare(&cfg, opts_replay).await.unwrap();
+        assert_eq!(
+            parts_replay
+                .session
+                .as_ref()
+                .unwrap()
+                .pending_resume_prompt
+                .as_ref()
+                .and_then(|m| m.id.as_deref()),
+            Some("1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6")
+        );
     }
 }

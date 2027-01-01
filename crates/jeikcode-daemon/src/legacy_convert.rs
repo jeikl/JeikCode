@@ -1095,17 +1095,64 @@ pub(crate) fn repair_catalog_names_for_display_in_root(
     sessions_root: &std::path::Path,
     entries: &mut [jeikcode_capabilities::session::CatalogEntry],
 ) {
+    type NameRepairKey = (std::path::PathBuf, String);
+    type NameRepairVal = (i64, usize, String);
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<NameRepairKey, NameRepairVal>>,
+    > = std::sync::OnceLock::new();
+    const MAX_MEMO_ENTRIES: usize = 2048;
+
+    let memo = MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     for entry in entries {
         if !SessionMeta::name_needs_fallback(&entry.name, &entry.id) {
             continue;
         }
+        // 占位名会话若上次已按相同的 (updated_at_ms, message_count) 校验过，
+        // 直接复用结果，避免每次 GET /projects/:hash/sessions (含 304 轮询)
+        // 都重读完整会话快照造成 +8~14MB 内存抖动和百毫秒延迟。
+        let can_cache = entry.updated_at_ms > 0;
+        let key = (sessions_root.to_path_buf(), entry.id.clone());
+        if can_cache {
+            if let Ok(guard) = memo.lock() {
+                if let Some((ts, cnt, cached_name)) = guard.get(&key) {
+                    if *ts == entry.updated_at_ms && *cnt == entry.message_count {
+                        entry.name = cached_name.clone();
+                        continue;
+                    }
+                }
+            }
+        }
         match load_catalog_session_view_in_root(sessions_root, entry) {
-            Ok(view) => entry.name = view.meta.name,
-            Err(error) => tracing::warn!(
-                session_id = %entry.id,
-                error = %error,
-                "session placeholder name repair failed; keeping catalog entry"
-            ),
+            Ok(view) => {
+                let resolved = view.meta.name;
+                entry.name = resolved.clone();
+                if can_cache {
+                    if let Ok(mut guard) = memo.lock() {
+                        if guard.len() >= MAX_MEMO_ENTRIES && !guard.contains_key(&key) {
+                            guard.clear();
+                        }
+                        guard.insert(key, (entry.updated_at_ms, entry.message_count, resolved));
+                    }
+                }
+            }
+            Err(error) => {
+                if can_cache {
+                    if let Ok(mut guard) = memo.lock() {
+                        if guard.len() >= MAX_MEMO_ENTRIES && !guard.contains_key(&key) {
+                            guard.clear();
+                        }
+                        guard.insert(
+                            key,
+                            (entry.updated_at_ms, entry.message_count, entry.name.clone()),
+                        );
+                    }
+                }
+                tracing::warn!(
+                    session_id = %entry.id,
+                    error = %error,
+                    "session placeholder name repair failed; keeping catalog entry"
+                );
+            }
         }
     }
 }
@@ -1415,6 +1462,27 @@ pub(crate) fn delete_catalog_project_in_root(
     project_bucket: &str,
 ) -> anyhow::Result<()> {
     validate_project_bucket(project_bucket)?;
+    if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+            sessions_root,
+        )
+    {
+        let store = jeikcode_capabilities::session::sqlite_repo::SqliteSessionStore::open_shared(
+            &data_dir,
+        )?;
+        for sid in store.list_bucket_session_ids(project_bucket)? {
+            store.delete_session_hard(&sid)?;
+            let tpath = jeikcode_capabilities::session::default_telemetry_db_path_for(
+                &sessions_root.join(project_bucket),
+            );
+            if tpath.exists() {
+                if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_shared(tpath) {
+                    db.delete_session(&sid);
+                }
+            }
+            jeikcode_capabilities::tools::purge_todo_board(&sid);
+        }
+    }
     let bucket_dir = sessions_root.join(project_bucket);
     if bucket_dir.exists() {
         std::fs::remove_dir_all(bucket_dir)?;
@@ -1449,13 +1517,8 @@ pub fn persist_pre_runtime_terminal(
 ) -> anyhow::Result<()> {
     let manager = SessionManager::for_project(working_dir);
     let lease = manager.acquire_lease(id)?;
-    let has_existing = [
-        manager.meta_path(id)?,
-        manager.snapshot_path(id)?,
-        manager.legacy_path(id)?,
-    ]
-    .iter()
-    .any(|path| path.exists());
+    use jeikcode_capabilities::session::SessionRepo;
+    let has_existing = manager.has_existing_session(id);
     let mut native_snapshot = snapshot.clone();
     if has_existing {
         let outcome = converge_session(&manager, &lease)?;
@@ -1527,22 +1590,29 @@ pub(crate) fn delete_catalog_session_in_root(
     validate_project_bucket(project_bucket)?;
     let manager = SessionManager::with_root(sessions_root.join(project_bucket));
     let lease = manager.acquire_lease(id)?;
-    let targets = [
-        manager.snapshot_path(id)?,
-        manager.meta_path(id)?,
-        manager.jsonl_path(id)?,
-        manager.display_path(id)?,
-        manager.display_meta_path(id)?,
-        manager.presentation_path(id)?,
-        manager.legacy_path(id)?,
-    ];
-    let mut found = false;
-    for path in &targets {
-        found |= path.try_exists()?;
+    let mut found = if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+            sessions_root,
+        ) {
+        jeikcode_capabilities::session::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .ok()
+            .and_then(|store| store.session_belongs_to_bucket(id, project_bucket).ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !found {
+        for spec in jeikcode_capabilities::session::SESSION_SIDECAR_SPECS {
+            if spec.delete_on_session_delete {
+                let ext = spec.suffix.trim_start_matches('.');
+                let target = manager.root().join(format!("{id}.{ext}"));
+                found |= target.try_exists()?;
+            }
+        }
     }
     if !found {
         return Err(SessionStoreError::NotFound {
-            path: manager.meta_path(id)?,
+            path: manager.root().join(format!("{id}.meta")),
         }
         .into());
     }
@@ -1624,31 +1694,7 @@ fn reject_matching_catalog_diagnostic(
 
 fn catalog_diagnostic_session_id(path: &std::path::Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    // Longest suffixes first: display artifacts and rewind sidecars would
-    // otherwise shrink to `<id>.display*` / `<id>.rewind*` and stop matching
-    // the owning session id.
-    [
-        ".display.idx.jsonl",
-        ".display.jsonl",
-        ".display.meta.json",
-        ".toolmetrics.jsonl",
-        ".model-switches.jsonl",
-        ".trace.jsonl",
-        ".trace.jsonl.old",
-        ".images.json",
-        ".pending_permission.json",
-        ".precompact.json",
-        ".rewind.txn.json",
-        ".rewind.json",
-        ".snapshot",
-        ".jsonl",
-        ".meta",
-        ".ui.json",
-        ".tasks.json",
-        ".json",
-    ]
-    .into_iter()
-    .find_map(|suffix| name.strip_suffix(suffix))
+    jeikcode_capabilities::session::strip_session_suffix(name).map(|(id, _)| id)
 }
 
 fn rename_catalog_entry_in_root(

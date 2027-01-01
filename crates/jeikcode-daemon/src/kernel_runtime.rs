@@ -13,6 +13,18 @@ pub(crate) type SharedSessionBashRuntimes = Arc<Mutex<HashMap<String, Arc<BashRu
 
 static DAEMON_BOOT_ID: OnceLock<String> = OnceLock::new();
 static SHARED_SESSION_BASH_RUNTIMES: OnceLock<SharedSessionBashRuntimes> = OnceLock::new();
+static SHARED_SESSION_BASH_LAST_TOUCH: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    OnceLock::new();
+
+fn shared_session_bash_last_touch() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    SHARED_SESSION_BASH_LAST_TOUCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn touch_session_bash_runtime(session_id: &str) {
+    if let Ok(mut map) = shared_session_bash_last_touch().try_lock() {
+        map.insert(session_id.to_string(), std::time::Instant::now());
+    }
+}
 
 /// 记录当前进程启动批次 `boot_id`（优先由 `start_server` 显式注入）。
 ///
@@ -29,6 +41,24 @@ pub(crate) fn init_daemon_boot_id(id: &str) -> String {
     daemon_boot_id()
 }
 
+/// 按会话创建者判定是否挂载 `request_user_input`：
+/// API 端点创建的会话（`SessionOrigin::Protocol`）无论从哪个入口恢复或续聊都定死卸载；
+/// 其他来源（WebUI/TUI `Manual`、新建会话、`Scheduled`）保持挂载，
+/// 仍与进程级 `--yolo` / `JEIKCODE_REQUEST_USER_INPUT` 总开关叠加。
+pub(crate) fn session_allows_request_user_input(
+    working_dir: &std::path::Path,
+    session: &SessionMode,
+) -> bool {
+    let session_id = match session {
+        SessionMode::Resume(id) | SessionMode::ExternalSnapshot { id, .. } => id.as_str(),
+        SessionMode::Draft { .. } | SessionMode::Fresh | SessionMode::Disabled => return true,
+    };
+    jeikcode_capabilities::session::SessionManager::for_project(working_dir)
+        .read_meta(session_id)
+        .map(|meta| meta.origin != jeikcode_capabilities::session::SessionOrigin::Protocol)
+        .unwrap_or(true)
+}
+
 /// 构造统一的原生 runtime `PrepareOptions`，确保 TUI 初始 runtime、`/resume` 恢复 runtime
 /// 与 daemon server 共享同一套 `daemon_boot_id`、`rate_limit_source` 与插件技能目录注入逻辑。
 pub fn native_prepare_options(
@@ -39,8 +69,9 @@ pub fn native_prepare_options(
     reuse_bash_runtime: Option<Arc<BashRuntimeState>>,
     review: bool,
 ) -> PrepareOptions {
+    let request_user_input = session_allows_request_user_input(working_dir, &session);
     PrepareOptions {
-        request_user_input: true,
+        request_user_input,
         session,
         skill_dirs: None,
         plugin_skill_dirs: crate::gather_plugin_skill_dirs_for(working_dir),
@@ -52,6 +83,7 @@ pub fn native_prepare_options(
         rate_limit_source: Some(crate::coding_plan_rate_limit_source()),
         reuse_bash_runtime,
         daemon_boot_id: Some(daemon_boot_id()),
+        replay_pending_resume_prompt: true,
     }
 }
 
@@ -69,6 +101,7 @@ pub(crate) fn shared_session_bash_runtimes() -> &'static SharedSessionBashRuntim
 
 /// 获取或创建指定会话的跨回合 `BashRuntimeState`。
 pub(crate) fn get_or_create_shared_bash_runtime(session_id: &str) -> Arc<BashRuntimeState> {
+    touch_session_bash_runtime(session_id);
     let mut map = shared_session_bash_runtimes()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -80,11 +113,15 @@ pub(crate) fn get_or_create_shared_bash_runtime(session_id: &str) -> Arc<BashRun
 
 /// 仅查询指定会话当前已登记的 `BashRuntimeState`（不新建）。
 pub(crate) fn peek_shared_bash_runtime(session_id: &str) -> Option<Arc<BashRuntimeState>> {
-    shared_session_bash_runtimes()
+    let found = shared_session_bash_runtimes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(session_id)
-        .cloned()
+        .cloned();
+    if found.is_some() {
+        touch_session_bash_runtime(session_id);
+    }
+    found
 }
 
 /// 从注册表中移除并彻底终止指定会话的所有后台进程（仅用于删除会话 / 清空项目）。
@@ -93,8 +130,66 @@ pub(crate) fn remove_and_cancel_session_bash_runtime(session_id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(session_id);
+    if let Ok(mut touch) = shared_session_bash_last_touch().lock() {
+        touch.remove(session_id);
+    }
     if let Some(state) = removed {
         state.cancel_all_live_bash();
+    }
+}
+
+/// 回收闲置且无任何活跃子进程/外部强引用的会话级 `BashRuntimeState`。
+pub(crate) fn sweep_idle_session_bash_runtimes(ttl: std::time::Duration) -> usize {
+    let now = std::time::Instant::now();
+    let mut map = match shared_session_bash_runtimes().try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    let mut touch = match shared_session_bash_last_touch().try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    let expired: Vec<String> = map
+        .iter()
+        .filter(|(sid, state)| {
+            Arc::strong_count(state) == 1
+                && state.live_process_count() == 0
+                && state.active_background_tasks().is_empty()
+                && touch
+                    .get(*sid)
+                    .is_some_and(|last| now.duration_since(*last) >= ttl)
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    let mut evicted = 0usize;
+    for sid in expired {
+        map.remove(&sid);
+        touch.remove(&sid);
+        evicted += 1;
+    }
+    if map.is_empty() && map.capacity() > 0 {
+        map.shrink_to_fit();
+    }
+    touch.retain(|sid, _| map.contains_key(sid));
+    evicted
+}
+
+/// 无阻塞采集会话级 `BashRuntimeState` 注册表计数（供 `perf_trace` 排查常驻内存）。
+pub(crate) fn session_bash_runtime_stats_json(
+    runtimes: &SharedSessionBashRuntimes,
+) -> serde_json::Value {
+    match runtimes.try_lock() {
+        Ok(guard) => {
+            let with_live_bash = guard
+                .values()
+                .filter(|state| state.live_process_count() > 0)
+                .count();
+            serde_json::json!({
+                "total": guard.len(),
+                "with_live_bash": with_live_bash,
+            })
+        }
+        Err(_) => serde_json::Value::Null,
     }
 }
 
@@ -143,6 +238,7 @@ async fn start_native_runtime_with_session_bootstrap(
 ) -> Result<(jeikcode_coding::CodingRuntime, CodingAgentConfig), jeikcode_coding::RuntimeStartError>
 {
     let coding_cfg = coding_config_from_runtime(&cfg);
+    let allow_inflight_replay = !matches!(&session, SessionMode::ExternalSnapshot { .. });
     let (session, imported_lease) = match session {
         SessionMode::Resume(id) => {
             let manager = jeikcode_capabilities::session::SessionManager::for_project(
@@ -159,18 +255,8 @@ async fn start_native_runtime_with_session_bootstrap(
                 &coding_cfg.working_dir,
             );
             let lease = manager.acquire_lease(&id).map_err(map_lease_error)?;
-            let has_existing = [
-                manager.meta_path(&id),
-                manager.snapshot_path(&id),
-                manager.legacy_path(&id),
-            ]
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| {
-                jeikcode_coding::RuntimeStartError::Prepare(std::io::Error::from(error))
-            })?
-            .iter()
-            .any(|path| path.exists());
+            use jeikcode_capabilities::session::SessionRepo;
+            let has_existing = manager.has_existing_session(&id);
             if has_existing {
                 crate::legacy_convert::converge_session(&manager, &lease).map_err(|error| {
                     jeikcode_coding::RuntimeStartError::Prepare(std::io::Error::other(error))
@@ -252,7 +338,7 @@ async fn start_native_runtime_with_session_bootstrap(
         | SessionMode::ExternalSnapshot { id, .. } => Some(get_or_create_shared_bash_runtime(id)),
         SessionMode::Fresh | SessionMode::Disabled => None,
     };
-    let prepare = native_prepare_options(
+    let mut prepare = native_prepare_options(
         session,
         &cfg.working_dir,
         cfg.mcp,
@@ -260,6 +346,7 @@ async fn start_native_runtime_with_session_bootstrap(
         reuse_bash_runtime,
         true,
     );
+    prepare.replay_pending_resume_prompt = allow_inflight_replay;
     let start = jeikcode_coding::CodingRuntimeStart {
         agent: coding_cfg.clone(),
         prepare,
@@ -338,9 +425,8 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
         let session_mode = {
             let manager =
                 jeikcode_capabilities::session::SessionManager::for_project(&cfg.working_dir);
-            let has_existing = manager.meta_path(&id).ok().is_some_and(|p| p.exists())
-                || manager.snapshot_path(&id).ok().is_some_and(|p| p.exists())
-                || manager.legacy_path(&id).ok().is_some_and(|p| p.exists());
+            use jeikcode_capabilities::session::SessionRepo;
+            let has_existing = manager.has_existing_session(&id);
             if snapshot.messages.is_empty() && !has_existing {
                 // TUI/WebUI `/new` draft: do not write an empty catalog row.
                 // 草稿槽中的思考档位随 Draft 模式带入 staged meta，首轮落盘即持久化。
@@ -814,5 +900,57 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), second_tx.closed())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn native_prepare_options_disables_request_user_input_only_for_protocol_sessions() {
+        use jeikcode_capabilities::session::{
+            PresentationFile, SessionManager, SessionMeta, SessionOrigin, StorageOwner,
+        };
+
+        let _home = ScopedHome::new();
+        let working_dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::for_project(working_dir.path());
+        let wd_str = working_dir.path().to_string_lossy().to_string();
+
+        let seed_session = |id: &str, origin: SessionOrigin| {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, wd_str.clone(), 100);
+            meta.owner = StorageOwner::Native;
+            meta.origin = origin;
+            manager
+                .commit_native_import(
+                    &lease,
+                    Some(&jeikcode_kernel::message::SessionSnapshot::new(Vec::new())),
+                    Some(&PresentationFile::default()),
+                    &meta,
+                )
+                .unwrap();
+        };
+
+        seed_session("sess-manual", SessionOrigin::Manual);
+        seed_session("sess-protocol", SessionOrigin::Protocol);
+        seed_session("sess-scheduled", SessionOrigin::Scheduled);
+
+        let check = |session: SessionMode| {
+            native_prepare_options(session, working_dir.path(), false, None, None, false)
+                .request_user_input
+        };
+
+        assert!(check(SessionMode::Fresh));
+        assert!(check(SessionMode::Disabled));
+        assert!(check(SessionMode::Draft {
+            id: "sess-draft".into(),
+            reasoning_effort: None,
+            thinking_budget: None,
+        }));
+        assert!(check(SessionMode::Resume("sess-missing".into())));
+        assert!(check(SessionMode::Resume("sess-manual".into())));
+        assert!(check(SessionMode::Resume("sess-scheduled".into())));
+        assert!(!check(SessionMode::Resume("sess-protocol".into())));
+        assert!(!check(SessionMode::ExternalSnapshot {
+            id: "sess-protocol".into(),
+            snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
+        }));
     }
 }

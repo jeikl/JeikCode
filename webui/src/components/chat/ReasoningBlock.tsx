@@ -27,6 +27,7 @@ export function ReasoningBlock({
   // Follow latest tokens at the bottom until the user scrolls up (same policy
   // as the main timeline: sticky follow, release on manual up-scroll).
   const followBottomRef = useRef(true);
+  const scrollFrameRef = useRef<number | null>(null);
   const REASONING_BOTTOM_SLACK = 48;
   const recomputeFollow = () => {
     const el = bodyRef.current;
@@ -35,11 +36,23 @@ export function ReasoningBlock({
       el.scrollHeight - el.scrollTop - el.clientHeight <= REASONING_BOTTOM_SLACK;
   };
   useEffect(() => {
-    if (!expanded) return;
-    const el = bodyRef.current;
-    if (!el || !followBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    if (!expanded || !followBottomRef.current || scrollFrameRef.current !== null) return;
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      const el = bodyRef.current;
+      if (!el || !followBottomRef.current) return;
+      el.scrollTop = el.scrollHeight;
+    });
   }, [text, expanded]);
+  useEffect(
+    () => () => {
+      if (scrollFrameRef.current !== null) {
+        cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
+      }
+    },
+    [],
+  );
   if (!text.trim()) return null;
   const preview = latestReasoningSingleLine(text);
   return (

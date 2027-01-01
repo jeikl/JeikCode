@@ -6,12 +6,12 @@ JeikCode هو وكيل برمجي بالذكاء الاصطناعي مبني ب�
 
 يعمل مع النماذج الموجّهة للأدوات من الخفيفة إلى الرائدة، بما في ذلك Claude وGrok وDeepSeek وStep، وكذلك النماذج الموجّهة للطرفية مثل GPT وMimo.
 
-## متعدد المنصات
+## متعدد المنصات واستهلاك ذاكرة ضئيل
 
-يدعم JeikCode أنظمة Windows وLinux وmacOS وOpenWrt وiStoreOS ومعظم المنصات الشائعة تقريبًا. يعمل على سطح المكتب، وواجهة الطرفية التفاعلية (TUI)، والويب (WebUI)، ويمكنه حتى العمل على موجه (Router) عادي بذاكرة 512MB، وأجهزة Amlogic، وRaspberry Pi، وأجهزة NAS، والخوادم منخفضة المواصفات. كما يدعم الوصول عن بُعد عبر HTTP وHTTPS.
+يدعم JeikCode أنظمة Windows وLinux وmacOS وOpenWrt وiStoreOS ومعظم المنصات الشائعة تقريبًا. بدون ربط أي خوادم MCP يبدأ الخادم الخلفي بذاكرة لا تتجاوز 20MB فقط. يعمل على سطح المكتب، وواجهة الطرفية التفاعلية (TUI)، والويب (WebUI)، ويمكنه حتى العمل على موجه (Router) عادي بذاكرة 256MB، وأجهزة Amlogic، وRaspberry Pi، وأجهزة NAS، والخوادم منخفضة المواصفات. كما يدعم الوصول عن بُعد عبر HTTP وHTTPS.
 
 <ProductFigure
-  src="/images/product/desktop-workspace.png"
+  src="/images/product/desktop-workspace.png?v=2"
   alt="مساحة عمل سطح المكتب في JeikCode مع الجلسات ورسم الشيفرة البياني وعناصر تحكم Git"
   title="مساحة عمل سطح المكتب"
   description="تجمع مساحة عمل واحدة بين الجلسات والرسوم البيانية للشيفرة وعمليات Git والمحرّر."
@@ -27,10 +27,10 @@ JeikCode هو وكيل برمجي بالذكاء الاصطناعي مبني ب�
 
 ## كفاءة عالية في التخزين المؤقت
 
-يتبع كل طلب في JeikCode سلوك البروتوكولات الأربعة الرئيسية للذكاء الاصطناعي. يمكن أن تصل نسب إصابة التخزين المؤقت (Cache hit rate) إلى 97% أو أكثر، مما يحافظ على سرعة الرمز الأول ويبقي التكاليف تحت السيطرة.
+يتبع كل طلب في JeikCode سلوك البروتوكولات الأربعة الرئيسية للذكاء الاصطناعي. يمكن أن تصل نسب إصابة التخزين المؤقت (Cache hit rate) إلى 99% أو أكثر، مما يحافظ على سرعة الرمز الأول ويبقي التكاليف تحت السيطرة.
 
 <ProductFigure
-  src="/images/product/cache-hit-rate.png"
+  src="/images/product/cache-hit-rate.png?v=2"
   alt="لوحة استهلاك الرموز والتخزين المؤقت في JeikCode"
   title="إصابات التخزين المؤقت واستهلاك الرموز"
   description="افحص استهلاك السياق والمدخلات والتخزين المؤقت والمخرجات مباشرة بعد كل طلب."
@@ -51,19 +51,19 @@ JeikCode هو وكيل برمجي بالذكاء الاصطناعي مبني ب�
 <ProductFigureGrid
   :items="[
     {
-      src: '/images/product/prompt-customization.png',
+      src: '/images/product/prompt-customization.png?v=2',
       alt: 'إعدادات القواعد والموجّهات في JeikCode',
       title: 'الموجّهات والقواعد',
       description: 'اضبط قواعد النظام واستراتيجية التنفيذ وتغليف الموجّهات على المستوى العام أو لكل مساحة عمل.',
     },
     {
-      src: '/images/product/mcp-configuration.png',
+      src: '/images/product/mcp-configuration.png?v=2',
       alt: 'إدارة خوادم MCP في JeikCode',
       title: 'خوادم MCP',
       description: 'أدِر الأدوات الخارجية وصحة الاتصال والنطاق في مكان واحد.',
     },
     {
-      src: '/images/product/skills-management.png',
+      src: '/images/product/context-compact.png?v=2',
       alt: 'إدارة Skills في JeikCode',
       title: 'Skills',
       description: 'حوّل المعرفة المتخصصة إلى سير عمل قابل لإعادة الاستخدام يُفعَّل عند الطلب.',
@@ -80,7 +80,7 @@ JeikCode هو وكيل برمجي بالذكاء الاصطناعي مبني ب�
 بمجرد أن تعتاد على JeikCode، ستبدأ بالتذمر من تصميم الاختصارات في كل وكيل آخر.
 
 <ProductFigure
-  src="/images/product/tui-session.png"
+  src="/images/product/tui-session.png?v=2"
   alt="جلسة واجهة الطرفية TUI في JeikCode"
   title="واجهة الطرفية TUI"
   description="تبقى الأوامر وتنفيذ الأدوات وسجل المحادثة في تدفق واحد يعتمد على لوحة المفاتيح أولًا."

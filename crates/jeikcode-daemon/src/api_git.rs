@@ -40,11 +40,30 @@ struct RepoMetaCacheEntry {
     timestamp: Instant,
 }
 
+#[derive(Clone)]
+struct CachedBranchesEntry {
+    response: GitBranchesResponse,
+    timestamp: Instant,
+}
+
+#[derive(Clone)]
+struct CachedStatusEntry {
+    response: GitStatusResponse,
+    timestamp: Instant,
+}
+
+const GIT_CACHE_MAX_ENTRIES: usize = 16;
+const GIT_SHORT_TTL: Duration = Duration::from_millis(2500);
+
 static REPOS_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, ReposCacheEntry>>> =
     OnceLock::new();
 static GRAPH_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, GraphCacheEntry>>> =
     OnceLock::new();
 static REPO_META_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, RepoMetaCacheEntry>>> =
+    OnceLock::new();
+static BRANCHES_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, CachedBranchesEntry>>> =
+    OnceLock::new();
+static STATUS_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, CachedStatusEntry>>> =
     OnceLock::new();
 
 fn get_repos_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, ReposCacheEntry>> {
@@ -59,6 +78,45 @@ fn get_repo_meta_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, Re
     REPO_META_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+fn get_branches_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, CachedBranchesEntry>> {
+    BRANCHES_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn get_status_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, CachedStatusEntry>> {
+    STATUS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn evict_if_over_cap<V>(map: &mut std::collections::HashMap<PathBuf, V>, cap: usize) {
+    if map.len() >= cap {
+        if let Some(k) = map.keys().next().cloned() {
+            map.remove(&k);
+        }
+    }
+}
+
+/// Non-blocking summary of daemon Git caches (`repos`, `graph`, `repo_meta`, `branches`, `status`).
+pub(crate) fn cache_stats_json() -> serde_json::Value {
+    let repos_entries = get_repos_cache().try_lock().ok().map(|g| g.len());
+    let (graph_entries, graph_commits_total) = match get_graph_cache().try_lock() {
+        Ok(g) => (
+            Some(g.len()),
+            Some(g.values().map(|v| v.response.commits.len()).sum::<usize>()),
+        ),
+        Err(_) => (None, None),
+    };
+    let repo_meta_entries = get_repo_meta_cache().try_lock().ok().map(|g| g.len());
+    let branches_entries = get_branches_cache().try_lock().ok().map(|g| g.len());
+    let status_entries = get_status_cache().try_lock().ok().map(|g| g.len());
+    serde_json::json!({
+        "repos_cache_entries": repos_entries,
+        "graph_cache_entries": graph_entries,
+        "graph_commits_total": graph_commits_total,
+        "repo_meta_cache_entries": repo_meta_entries,
+        "branches_cache_entries": branches_entries,
+        "status_cache_entries": status_entries,
+    })
+}
+
 pub fn invalidate_git_cache(dir: &Path) {
     if let Ok(mut g) = get_graph_cache().lock() {
         g.remove(dir);
@@ -68,6 +126,12 @@ pub fn invalidate_git_cache(dir: &Path) {
     }
     if let Ok(mut m) = get_repo_meta_cache().lock() {
         m.remove(dir);
+    }
+    if let Ok(mut b) = get_branches_cache().lock() {
+        b.remove(dir);
+    }
+    if let Ok(mut s) = get_status_cache().lock() {
+        s.remove(dir);
     }
 }
 
@@ -93,7 +157,7 @@ pub struct GitReposResponse {
     pub repos: Vec<GitRepoInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct GitBranchesResponse {
     pub is_repo: bool,
     pub repo_root: Option<String>,
@@ -575,6 +639,7 @@ pub async fn get_git_repos(
         }
 
         if let Ok(mut cache) = get_repos_cache().lock() {
+            evict_if_over_cap(&mut cache, GIT_CACHE_MAX_ENTRIES);
             cache.insert(
                 base_dir.clone(),
                 ReposCacheEntry {
@@ -606,7 +671,24 @@ pub async fn get_git_branches(
     Query(q): Query<GitQuery>,
 ) -> impl IntoResponse {
     run_blocking_git(move || {
+        let trace_start =
+            jeikcode_capabilities::session::perf_trace::perf_trace_enabled().then(Instant::now);
         let dir = resolve_target_dir(q.cwd.as_deref());
+        if let Ok(cache) = get_branches_cache().lock() {
+            if let Some(entry) = cache.get(&dir) {
+                if entry.timestamp.elapsed() < GIT_SHORT_TTL {
+                    if let Some(st) = trace_start {
+                        jeikcode_capabilities::session::perf_trace::record_op(
+                            "git:branches:hit",
+                            None,
+                            0,
+                            st.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                    return Json(entry.response.clone()).into_response();
+                }
+            }
+        }
         if !is_git_repo(&dir) {
             return Json(GitBranchesResponse {
                 is_repo: false,
@@ -746,15 +828,33 @@ pub async fn get_git_branches(
             }
         }
 
-        Json(GitBranchesResponse {
+        let response = GitBranchesResponse {
             is_repo: true,
             repo_root,
             remote_url,
             current: current_branch,
             local: local_branches,
             remote: remote_branches,
-        })
-        .into_response()
+        };
+        if let Ok(mut cache) = get_branches_cache().lock() {
+            evict_if_over_cap(&mut cache, GIT_CACHE_MAX_ENTRIES);
+            cache.insert(
+                dir.clone(),
+                CachedBranchesEntry {
+                    response: response.clone(),
+                    timestamp: Instant::now(),
+                },
+            );
+        }
+        if let Some(st) = trace_start {
+            jeikcode_capabilities::session::perf_trace::record_op(
+                "git:branches",
+                None,
+                (response.local.len() + response.remote.len()) as u64,
+                st.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        Json(response).into_response()
     })
     .await
 }
@@ -988,6 +1088,7 @@ pub async fn get_git_graph(
 
     if let Some(head) = head_commit {
         if let Ok(mut cache) = get_graph_cache().lock() {
+            evict_if_over_cap(&mut cache, GIT_CACHE_MAX_ENTRIES);
             cache.insert(
                 dir.clone(),
                 GraphCacheEntry {
@@ -1311,7 +1412,7 @@ pub struct GitStatusItem {
     pub staged: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct GitStatusResponse {
     pub is_repo: bool,
     pub current_branch: Option<String>,
@@ -1399,7 +1500,24 @@ pub async fn get_git_status(
     Query(q): Query<GitQuery>,
 ) -> impl IntoResponse {
     run_blocking_git(move || {
+        let trace_start =
+            jeikcode_capabilities::session::perf_trace::perf_trace_enabled().then(Instant::now);
         let dir = resolve_target_dir(q.cwd.as_deref());
+        if let Ok(cache) = get_status_cache().lock() {
+            if let Some(entry) = cache.get(&dir) {
+                if entry.timestamp.elapsed() < GIT_SHORT_TTL {
+                    if let Some(st) = trace_start {
+                        jeikcode_capabilities::session::perf_trace::record_op(
+                            "git:status:hit",
+                            None,
+                            0,
+                            st.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                    return Json(entry.response.clone()).into_response();
+                }
+            }
+        }
         if !is_git_repo(&dir) {
             return Json(GitStatusResponse {
                 is_repo: false,
@@ -1499,7 +1617,7 @@ pub async fn get_git_status(
             }
         }
 
-        Json(GitStatusResponse {
+        let response = GitStatusResponse {
             is_repo: true,
             current_branch,
             tracking_branch,
@@ -1508,8 +1626,26 @@ pub async fn get_git_status(
             staged,
             unstaged,
             untracked,
-        })
-        .into_response()
+        };
+        if let Ok(mut cache) = get_status_cache().lock() {
+            evict_if_over_cap(&mut cache, GIT_CACHE_MAX_ENTRIES);
+            cache.insert(
+                dir.clone(),
+                CachedStatusEntry {
+                    response: response.clone(),
+                    timestamp: Instant::now(),
+                },
+            );
+        }
+        if let Some(st) = trace_start {
+            jeikcode_capabilities::session::perf_trace::record_op(
+                "git:status",
+                None,
+                (response.staged.len() + response.unstaged.len() + response.untracked.len()) as u64,
+                st.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        Json(response).into_response()
     })
     .await
 }

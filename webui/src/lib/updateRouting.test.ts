@@ -119,6 +119,26 @@ test('local desktop prefers Path A when shell did not change and binary is writa
   assert.equal(plan.pathBEngine, 'tauri_native');
 });
 
+test('local desktop still prefers Path A when optional shell update is available', () => {
+  const plan = resolveUpdatePlan({
+    info: makeInfo({
+      desktop_host: makeDesktopHost({
+        shell_changed: true,
+        shell_has_update: true,
+        shell_update_required: false,
+      }),
+    }),
+    targetVersion: 'v7.5.3',
+    isLatestPick: true,
+    forceReinstall: false,
+    inDesktopWindow: true,
+    hasTauriIpc: true,
+  });
+  assert.equal(plan.defaultMode, 'binary');
+  assert.equal(plan.canPathA, true);
+  assert.equal(plan.canPathB, true);
+});
+
 test('local desktop enforces Path B when shell_update_required or AppImage read-only', () => {
   const plan = resolveUpdatePlan({
     info: makeInfo({

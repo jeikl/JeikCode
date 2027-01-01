@@ -163,6 +163,20 @@ impl RateLimitDecision {
     }
 }
 
+/// Structured observation emitted for an LLM request retry, silent backoff, timeout, cancel, or failure.
+#[derive(Clone, Debug, Default)]
+pub struct LlmAttemptReport {
+    /// `"retry" | "silent_retry" | "error" | "timeout" | "cancelled" | "rate_limit"`
+    pub status: &'static str,
+    pub http_status: Option<u16>,
+    pub retry_attempt: u32,
+    pub backoff_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub provider_model: Option<String>,
+}
+
 /// TURN-level lifecycle seam (session / turn / request / response / error). The
 /// "inject into the loop" side, distinct from the read-only AgentEvent stream.
 /// TOOL-level concerns (gate/rewrite/transform a tool call) live in
@@ -325,6 +339,7 @@ pub trait LifecycleHooks: Send + Sync {
         &self,
         _report: &crate::message::CompactReport,
         _notice: &crate::event::SystemNotice,
+        _metrics: Option<&crate::message::CompactionMetrics>,
         _ctx: Option<&TurnCtx>,
     ) {
     }
@@ -350,6 +365,29 @@ pub trait LifecycleHooks: Send + Sync {
     /// was called. PURE OBSERVATION — cannot alter flow. (Provider/stream errors
     /// are not routed here in this build.)
     async fn on_error(&self, _error: &str) {}
+
+    /// Observe an LLM request attempt failure, timeout, cancellation, or retry backoff.
+    async fn on_llm_attempt(&self, _report: &LlmAttemptReport, _ctx: &TurnCtx) {}
+
+    /// Observe an ephemeral (`persist: false`) system notice for telemetry without persisting it to chat transcript.
+    async fn on_system_notice_telemetry(
+        &self,
+        _notice: &crate::event::SystemNotice,
+        _ctx: &TurnCtx,
+    ) {
+    }
+
+    /// Observe a compaction commit/checkpoint failure.
+    async fn on_compaction_failed(
+        &self,
+        _trigger: &crate::message::CompactTrigger,
+        _error: &str,
+        _ctx: Option<&TurnCtx>,
+    ) {
+    }
+
+    /// Observe a prompt rejected by `user_prompt_submit`.
+    async fn on_prompt_rejected(&self, _reason: &str, _ctx: &TurnCtx) {}
 
     /// Called when the provider returns a 429. The host (which CAN see usage
     /// windows) returns `Some(decision)`; `None` means "no opinion" and the kernel
@@ -553,10 +591,11 @@ impl LifecycleHooks for HookChain {
         &self,
         report: &crate::message::CompactReport,
         notice: &crate::event::SystemNotice,
+        metrics: Option<&crate::message::CompactionMetrics>,
         ctx: Option<&TurnCtx>,
     ) {
         for h in &self.hooks {
-            h.post_compaction(report, notice, ctx).await;
+            h.post_compaction(report, notice, metrics, ctx).await;
         }
     }
 
@@ -569,6 +608,35 @@ impl LifecycleHooks for HookChain {
     async fn on_error(&self, error: &str) {
         for h in &self.hooks {
             h.on_error(error).await;
+        }
+    }
+
+    async fn on_llm_attempt(&self, report: &LlmAttemptReport, ctx: &TurnCtx) {
+        for h in &self.hooks {
+            h.on_llm_attempt(report, ctx).await;
+        }
+    }
+
+    async fn on_system_notice_telemetry(&self, notice: &crate::event::SystemNotice, ctx: &TurnCtx) {
+        for h in &self.hooks {
+            h.on_system_notice_telemetry(notice, ctx).await;
+        }
+    }
+
+    async fn on_compaction_failed(
+        &self,
+        trigger: &crate::message::CompactTrigger,
+        error: &str,
+        ctx: Option<&TurnCtx>,
+    ) {
+        for h in &self.hooks {
+            h.on_compaction_failed(trigger, error, ctx).await;
+        }
+    }
+
+    async fn on_prompt_rejected(&self, reason: &str, ctx: &TurnCtx) {
+        for h in &self.hooks {
+            h.on_prompt_rejected(reason, ctx).await;
         }
     }
 

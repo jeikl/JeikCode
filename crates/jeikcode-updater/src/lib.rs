@@ -480,7 +480,7 @@ pub fn ensure_writable(exe: &Path) -> Result<()> {
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow!("executable has no parent directory: {}", exe.display()))?;
-    let probe = dir.join(".jeikcode.writable-probe");
+    let probe = dir.join(format!(".jeikcode.writable-probe-{}", std::process::id()));
     match std::fs::File::create(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
@@ -1128,6 +1128,10 @@ pub const DESKTOP_PID_ENV: &str = "JEIKCODE_DESKTOP_PID";
 /// eliminating unconditional respawn loops in the desktop supervisor.
 pub const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
 
+/// Dedicated exit code used when a detached desktop installer has been launched
+/// successfully and the supervising desktop shell should exit gracefully.
+pub const DESKTOP_INSTALLER_EXIT_CODE: i32 = 76;
+
 pub fn pid_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -1658,7 +1662,7 @@ where
         }
 
         if let Some(h) = new_host {
-            if arg_str == "--host" {
+            if arg_str == "--host" || arg_str == "--hosts" {
                 out.push(arg.clone());
                 out.push(std::ffi::OsString::from(h));
                 host_patched = true;
@@ -1668,6 +1672,11 @@ where
                 }
             } else if arg_str.starts_with("--host=") {
                 out.push(std::ffi::OsString::from(format!("--host={h}")));
+                host_patched = true;
+                i += 1;
+                continue;
+            } else if arg_str.starts_with("--hosts=") {
+                out.push(std::ffi::OsString::from(format!("--hosts={h}")));
                 host_patched = true;
                 i += 1;
                 continue;
@@ -2436,16 +2445,36 @@ pub fn restart_process_with_config(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let mut flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
-        if !is_desktop_managed() && std::env::var_os("JEIKCODE_DESKTOP").is_none() {
-            flags |= CREATE_BREAKAWAY_FROM_JOB;
-        }
+        let base_flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        let breakaway = !is_desktop_managed() && std::env::var_os("JEIKCODE_DESKTOP").is_none();
+        let flags = if breakaway {
+            base_flags | CREATE_BREAKAWAY_FROM_JOB
+        } else {
+            base_flags
+        };
         cmd.creation_flags(flags);
+        match cmd.spawn() {
+            Ok(_) => {}
+            Err(err) if breakaway && err.raw_os_error() == Some(5) => {
+                // 兼容受限 Job Object（未允许 BREAKAWAY_OK 的终端/计划任务），避免原地重启报 ERROR_ACCESS_DENIED
+                cmd.creation_flags(base_flags);
+                cmd.spawn()
+                    .with_context(|| format!("spawning replacement binary {}", exe.display()))?;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("spawning replacement binary {}", exe.display()));
+            }
+        }
+        std::process::exit(0);
     }
 
-    cmd.spawn()
-        .with_context(|| format!("spawning replacement binary {}", exe.display()))?;
-    std::process::exit(0);
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
+            .with_context(|| format!("spawning replacement binary {}", exe.display()))?;
+        std::process::exit(0);
+    }
 }
 
 async fn fetch_json_with_retries<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
@@ -2517,6 +2546,85 @@ pub fn staged_desktop_dir() -> PathBuf {
     staged_dir().join("desktop")
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedDesktopInstallerMetadata {
+    path: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+fn prepared_desktop_installer_metadata_path() -> PathBuf {
+    staged_desktop_dir().join("prepared-installer.json")
+}
+
+fn persist_prepared_desktop_installer_at(
+    metadata_path: &Path,
+    path: &Path,
+    version: &str,
+) -> Result<()> {
+    if let Some(dir) = metadata_path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let metadata = PreparedDesktopInstallerMetadata {
+        path: path.to_string_lossy().into_owned(),
+        version: Some(normalize_version_tag(version)),
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = metadata_path.with_file_name(format!(
+        ".prepared-installer-{}-{}.json.tmp",
+        std::process::id(),
+        stamp
+    ));
+    std::fs::write(&temp, serde_json::to_vec_pretty(&metadata)?)?;
+    let result = atomic_copy_replace(&temp, metadata_path)
+        .with_context(|| format!("replacing {}", metadata_path.display()));
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
+fn prepared_desktop_installer_path_at(
+    metadata_path: &Path,
+    current_version: &str,
+) -> Option<PathBuf> {
+    let bytes = std::fs::read(metadata_path).ok()?;
+    let Ok(metadata) = serde_json::from_slice::<PreparedDesktopInstallerMetadata>(&bytes) else {
+        let _ = std::fs::remove_file(metadata_path);
+        return None;
+    };
+    let path = PathBuf::from(&metadata.path);
+    let valid_version = metadata
+        .version
+        .as_deref()
+        .is_some_and(|ver| version_is_newer(ver, current_version));
+    if !valid_version || !path.is_file() {
+        let _ = std::fs::remove_file(metadata_path);
+        return None;
+    }
+    Some(path)
+}
+
+/// 记录已完成校验的桌面安装包及目标版本，便于应用重启后继续手动恢复安装
+pub fn persist_prepared_desktop_installer(path: &Path, version: &str) -> Result<()> {
+    persist_prepared_desktop_installer_at(
+        &prepared_desktop_installer_metadata_path(),
+        path,
+        version,
+    )
+}
+
+/// 读取仍然存在、版本严格高于当前运行版本且已校验完成的桌面安装包路径
+pub fn prepared_desktop_installer_path(current_version: &str) -> Option<PathBuf> {
+    prepared_desktop_installer_path_at(&prepared_desktop_installer_metadata_path(), current_version)
+}
+
+/// 清理已记录的待安装桌面包元数据（不删除安装包文件本身，留给安装器或用户清理）
+pub fn clear_prepared_desktop_installer() {
+    let _ = std::fs::remove_file(prepared_desktop_installer_metadata_path());
+}
+
 /// 下载并校验桌面端安装包（用于存量旧壳或未配置 minisign 公钥时的 SHA256 兜底安装链路）。
 pub async fn download_desktop_installer_verified(
     url: &str,
@@ -2567,8 +2675,10 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
-/// 启动已校验通过的桌面端安装包（Windows NSIS `/P /UPDATE /R` 脱离运行，macOS 原子替换 `.app` 或打开 `.dmg`）。
-pub fn launch_desktop_installer(installer_path: &Path, desktop_pid: Option<u32>) -> Result<()> {
+/// 启动已校验通过的桌面端安装包。
+/// 返回 `Ok(true)` 表示已分离启动自动安装/替换并将在旧进程退出后重启，调用方应优雅退出；
+/// 返回 `Ok(false)` 表示仅用系统工具打开安装包供用户手动操作，调用方必须保持运行。
+pub fn launch_desktop_installer(installer_path: &Path, desktop_pid: Option<u32>) -> Result<bool> {
     #[cfg(not(target_os = "windows"))]
     let lower = installer_path
         .file_name()
@@ -2581,16 +2691,58 @@ pub fn launch_desktop_installer(installer_path: &Path, desktop_pid: Option<u32>)
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = desktop_pid;
-        let mut cmd = std::process::Command::new(installer_path);
-        cmd.args(["/P", "/UPDATE", "/R"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        cmd.spawn()
-            .with_context(|| format!("spawning desktop installer {}", installer_path.display()))?;
-        return Ok(());
+        // 通过短生命周期 PowerShell 启动器代起 NSIS 安装器并立即退出：
+        // 既脱离桌面壳的 Job Object，也切断 PPID 进程树，避免 hooks.nsh 的
+        // `taskkill /IM "jeikcode-desktop.exe" /T` 误杀安装器；同时避免直接
+        // `taskkill /F` 杀掉桌面壳导致 Job Object 提前强杀当前 daemon。
+        let run_launcher = |flags: u32| -> std::io::Result<std::process::ExitStatus> {
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:JEIK_INSTALLER_PATH -ArgumentList '/P','/UPDATE','/R'",
+                ])
+                .env("JEIK_INSTALLER_PATH", installer_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(flags)
+                .status()
+        };
+        let status = match run_launcher(
+            CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW,
+        ) {
+            Ok(status) => status,
+            Err(err) if err.raw_os_error() == Some(5) => {
+                // 兼容极早期未设置 JOB_OBJECT_LIMIT_BREAKAWAY_OK 的旧桌面壳
+                run_launcher(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW).with_context(|| {
+                    format!(
+                        "launching detached desktop installer {}",
+                        installer_path.display()
+                    )
+                })?
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "launching detached desktop installer {}",
+                        installer_path.display()
+                    )
+                });
+            }
+        };
+        if !status.success() {
+            bail!(
+                "desktop installer launcher exited with status {status} for {}",
+                installer_path.display()
+            );
+        }
+        return Ok(true);
     }
 
     #[cfg(target_os = "macos")]
@@ -2611,6 +2763,7 @@ pub fn launch_desktop_installer(installer_path: &Path, desktop_pid: Option<u32>)
                             .status()
                             .context("extracting macOS .app.tar.gz")?;
                         if !status.success() {
+                            let _ = std::fs::remove_dir_all(&unpack_dir);
                             bail!("tar extraction failed with status {status}");
                         }
                         let mut extracted_app = None;
@@ -2623,13 +2776,16 @@ pub fn launch_desktop_installer(installer_path: &Path, desktop_pid: Option<u32>)
                                 }
                             }
                         }
-                        let new_app = extracted_app
-                            .ok_or_else(|| anyhow!("no .app bundle found inside archive"))?;
+                        let Some(new_app) = extracted_app else {
+                            let _ = std::fs::remove_dir_all(&unpack_dir);
+                            bail!("no .app bundle found inside archive");
+                        };
                         let pid_arg = desktop_pid.unwrap_or(0);
                         let script = r#"
 pid="$1"
 old_app="$2"
 new_app="$3"
+unpack_dir="$4"
 bak_app="${old_app}.bak"
 if [ "$pid" -gt 0 ] 2>/dev/null; then
   i=0
@@ -2639,22 +2795,32 @@ if [ "$pid" -gt 0 ] 2>/dev/null; then
   done
   if kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || true
-    sleep 1
+    j=0
+    while kill -0 "$pid" 2>/dev/null && [ $j -lt 25 ]; do
+      sleep 0.2
+      j=$((j + 1))
+    done
   fi
 fi
 rm -rf "$bak_app"
 if mv "$old_app" "$bak_app"; then
   if mv "$new_app" "$old_app"; then
-    rm -rf "$bak_app"
+    rm -rf "$bak_app" "$unpack_dir"
     open -n "$old_app"
     exit 0
   else
     mv "$bak_app" "$old_app" || true
+    rm -rf "$unpack_dir"
     exit 1
   fi
 fi
+rm -rf "$unpack_dir"
 exit 1
 "#;
+                        use std::os::unix::process::CommandExt;
+                        extern "C" {
+                            fn setsid() -> i32;
+                        }
                         let mut cmd = std::process::Command::new("/bin/sh");
                         cmd.arg("-c")
                             .arg(script)
@@ -2662,12 +2828,19 @@ exit 1
                             .arg(pid_arg.to_string())
                             .arg(&app_bundle)
                             .arg(&new_app)
+                            .arg(&unpack_dir)
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null());
+                        unsafe {
+                            cmd.pre_exec(|| {
+                                let _ = setsid();
+                                Ok(())
+                            });
+                        }
                         cmd.spawn()
                             .context("spawning macOS app replacement helper")?;
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
@@ -2676,28 +2849,101 @@ exit 1
             .arg(installer_path)
             .spawn()
             .with_context(|| format!("opening {}", installer_path.display()))?;
-        return Ok(());
+        return Ok(false);
     }
 
     #[cfg(target_os = "linux")]
     {
         if lower.ends_with(".appimage") {
             if let Some(target_appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
-                if let Some(parent) = target_appimage.parent() {
-                    if dir_is_writable(parent) {
-                        atomic_copy_replace(installer_path, &target_appimage)
-                            .context("replacing AppImage on disk")?;
-                        let _ = std::process::Command::new(&target_appimage)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                        if let Some(pid) = desktop_pid.filter(|p| *p > 0) {
-                            let _ = std::process::Command::new("kill")
-                                .args(["-TERM", &pid.to_string()])
-                                .status();
+                if target_appimage.is_absolute() && target_appimage.is_file() {
+                    if let Some(parent) = target_appimage.parent() {
+                        if dir_is_writable(parent) {
+                            atomic_copy_replace(installer_path, &target_appimage)
+                                .context("replacing AppImage on disk")?;
+                            let pid_arg = desktop_pid.unwrap_or(0);
+                            let old_appdir = std::env::var("APPDIR").unwrap_or_default();
+                            // 脱离当前会话等待旧桌面壳与旧 daemon 完全退出释放端口与 FUSE 挂载后再启动新 AppImage，
+                            // 并清除旧挂载点注入的环境变量，防止新进程误加载旧挂载目录内的动态库或资源。
+                            let script = r#"
+pid="$1"
+new_appimage="$2"
+old_appdir="$3"
+if [ "$pid" -gt 0 ] 2>/dev/null; then
+  i=0
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    j=0
+    while kill -0 "$pid" 2>/dev/null && [ "$j" -lt 25 ]; do
+      sleep 0.2
+      j=$((j + 1))
+    done
+  fi
+fi
+strip_prefix_entries() {
+  val="$1"
+  prefix="$2"
+  out=""
+  old_ifs="$IFS"
+  IFS=:
+  set -f
+  for entry in $val; do
+    case "$entry" in
+      ""|"$prefix"|"$prefix"/*) ;;
+      *) out="${out:+$out:}$entry" ;;
+    esac
+  done
+  set +f
+  IFS="$old_ifs"
+  printf '%s' "$out"
+}
+unset APPIMAGE APPDIR ARGV0 OWD
+if [ -n "$old_appdir" ]; then
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    cleaned=$(strip_prefix_entries "$LD_LIBRARY_PATH" "$old_appdir")
+    if [ -n "$cleaned" ]; then export LD_LIBRARY_PATH="$cleaned"; else unset LD_LIBRARY_PATH; fi
+  fi
+  if [ -n "${XDG_DATA_DIRS:-}" ]; then
+    cleaned=$(strip_prefix_entries "$XDG_DATA_DIRS" "$old_appdir")
+    if [ -n "$cleaned" ]; then export XDG_DATA_DIRS="$cleaned"; else unset XDG_DATA_DIRS; fi
+  fi
+  for var in GSETTINGS_SCHEMA_DIR GDK_PIXBUF_MODULE_FILE GDK_PIXBUF_MODULEDIR GI_TYPELIB_PATH GTK_DATA_PREFIX GTK_EXE_PREFIX GTK_PATH GST_PLUGIN_SYSTEM_PATH_1_0 PYTHONHOME; do
+    eval "val=\${$var:-}"
+    case "$val" in
+      "$old_appdir"|"$old_appdir"/*) unset "$var" ;;
+    esac
+  done
+fi
+exec "$new_appimage"
+"#;
+                            use std::os::unix::process::CommandExt;
+                            extern "C" {
+                                fn setsid() -> i32;
+                            }
+                            let mut cmd = std::process::Command::new("/bin/sh");
+                            cmd.arg("-c")
+                                .arg(script)
+                                .arg("jeikcode-appimage-updater")
+                                .arg(pid_arg.to_string())
+                                .arg(&target_appimage)
+                                .arg(&old_appdir)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null());
+                            unsafe {
+                                cmd.pre_exec(|| {
+                                    let _ = setsid();
+                                    Ok(())
+                                });
+                            }
+                            cmd.spawn()
+                                .context("spawning Linux AppImage relaunch helper")?;
+                            return Ok(true);
                         }
-                        return Ok(());
                     }
                 }
             }
@@ -2706,7 +2952,7 @@ exit 1
             .arg(installer_path)
             .spawn()
             .with_context(|| format!("opening {}", installer_path.display()))?;
-        return Ok(());
+        return Ok(false);
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -2986,11 +3232,14 @@ where
     const ATTEMPTS: u32 = 5;
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..ATTEMPTS {
-        // A locked / leftover destination makes the replace-existing rename
-        // fail; try to clear it (and its read-only attr) before each try.
+        // 仅在 Windows 且重试时尝试清理残留目标；Unix 的 rename(2) 本身是原子替换，
+        // 提前 remove_file(to) 会在 rename 失败时丢失原二进制。
         if to.exists() {
             clear_readonly(to);
-            let _ = std::fs::remove_file(to);
+            #[cfg(windows)]
+            if attempt > 0 {
+                let _ = std::fs::remove_file(to);
+            }
         }
         match rename(from, to) {
             Ok(()) => return Ok(()),
@@ -3093,26 +3342,48 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
     // Clean up any leftover .rolling from a prior interrupted upgrade.
     try_remove_stale(&rolling);
 
-    // Step 1: live binary → rolling (Windows allows renaming a running exe).
-    // `robust_rename` retries through transient AV/indexer locks that
-    // otherwise surface as ERROR_ACCESS_DENIED (os error 5) here.
-    robust_rename(exe, &rolling).with_context(|| {
-        format!(
-            "renaming current binary {} -> {} (swap step 1)",
-            exe.display(),
-            rolling.display()
-        )
-    })?;
+    // Unix 优先使用硬链接留存回滚副本并直接原子 rename 覆盖 exe，确保任何时刻 exe 都不会瞬时消失；
+    // 文件系统不支持硬链接时回退到三段式交换。
+    #[cfg(unix)]
+    let replaced_atomically = if std::fs::hard_link(exe, &rolling).is_ok() {
+        match robust_rename(new_bin, exe) {
+            Ok(()) => true,
+            Err(e) => {
+                let _ = std::fs::remove_file(&rolling);
+                return Err(anyhow!(
+                    "moving new binary into place failed ({}). Previous version kept intact.",
+                    e
+                ));
+            }
+        }
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let replaced_atomically = false;
 
-    // Step 2: new binary → live (the actual upgrade)
-    if let Err(e) = robust_rename(new_bin, exe) {
-        // Best-effort unwind of step 1 so the user isn't left without
-        // a live binary.
-        let _ = std::fs::rename(&rolling, exe);
-        return Err(anyhow!(
-            "moving new binary into place failed ({}). Previous version restored.",
-            e
-        ));
+    if !replaced_atomically {
+        // Step 1: live binary → rolling (Windows allows renaming a running exe).
+        // `robust_rename` retries through transient AV/indexer locks that
+        // otherwise surface as ERROR_ACCESS_DENIED (os error 5) here.
+        robust_rename(exe, &rolling).with_context(|| {
+            format!(
+                "renaming current binary {} -> {} (swap step 1)",
+                exe.display(),
+                rolling.display()
+            )
+        })?;
+
+        // Step 2: new binary → live (the actual upgrade)
+        if let Err(e) = robust_rename(new_bin, exe) {
+            // Best-effort unwind of step 1 so the user isn't left without
+            // a live binary.
+            let _ = std::fs::rename(&rolling, exe);
+            return Err(anyhow!(
+                "moving new binary into place failed ({}). Previous version restored.",
+                e
+            ));
+        }
     }
 
     // Step 3: best-effort — remove old .bak so we can rename .rolling→.bak.
@@ -3225,10 +3496,17 @@ pub async fn run_upgrade_with_manifest(
     let expected_sha = entry.sha256.as_str();
     let got = file_sha256_hex(&exe)?;
     if !got.eq_ignore_ascii_case(expected_sha) {
+        let backup = backup_path(&exe);
+        let rolling = rolling_path(&exe);
+        if backup.exists() {
+            let _ = robust_rename(&backup, &exe);
+        } else if rolling.exists() {
+            let _ = robust_rename(&rolling, &exe);
+        }
         return Err(UpgradeFailure::new(
             UpgradeFailureKind::ChecksumMismatch,
             anyhow!(
-                "replaced {} but sha256 is {got}, expected {expected_sha}",
+                "replaced {} but sha256 is {got}, expected {expected_sha}; attempted rollback",
                 exe.display()
             ),
         ));
@@ -3262,11 +3540,7 @@ pub async fn run_upgrade_with_manifest(
     // binary. On Windows, `current_exe()` would now return `.jeikcode.rolling`
     // instead of the original `jeikcode.exe`, so we must pass this saved
     // value through to `re_exec_self`.
-    let original_exe = if exe.extension().and_then(|e| e.to_str()) == Some("rolling") {
-        exe.with_extension(if cfg!(windows) { "exe" } else { "" })
-    } else {
-        exe
-    };
+    let original_exe = normalize_live_exe_path(exe);
 
     let summary = UpgradeSummary {
         version: manifest.version,
@@ -3416,7 +3690,15 @@ pub struct AppliedUpgrade {
 /// time. Kept under the same root as `history` / `recent_dirs` so nothing
 /// new appears in `$HOME`.
 pub fn staged_dir() -> PathBuf {
-    jeikcode_config::config::Config::config_dir().join("staged")
+    jeikcode_config::config::Config::config_dir()
+        .join("cache")
+        .join("staged")
+}
+
+fn legacy_staged_pending_path() -> PathBuf {
+    jeikcode_config::config::Config::config_dir()
+        .join("staged")
+        .join("pending.json")
 }
 
 fn pending_json_path() -> PathBuf {
@@ -3434,7 +3716,12 @@ fn staged_binary_path(version: &str, target: &str) -> PathBuf {
 /// returns an error so callers can delete it and retry; `apply_pending_upgrade`
 /// does exactly that.
 pub fn read_pending() -> Result<Option<PendingUpgrade>> {
-    let path = pending_json_path();
+    let primary = pending_json_path();
+    let path = if primary.exists() {
+        primary
+    } else {
+        legacy_staged_pending_path()
+    };
     if !path.exists() {
         return Ok(None);
     }
@@ -4107,6 +4394,50 @@ mod tests {
         assert!(version_is_newer("v7.2.4", "v7.2.4-beta.5"));
         assert!(!version_is_newer("v7.2.4-beta.5", "v7.2.4"));
         assert!(version_is_newer("v7.2.4-beta.1", "v7.2.3"));
+    }
+
+    #[test]
+    fn prepared_desktop_installer_metadata_checks_version_and_cleans_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("prepared-installer.json");
+        let installer = dir
+            .path()
+            .join("JeikCode.Desktop_7.8.0-beta.3_x64-setup.exe");
+        std::fs::write(&installer, b"stub").unwrap();
+
+        persist_prepared_desktop_installer_at(&meta, &installer, "7.8.0-beta.3").unwrap();
+        assert_eq!(
+            prepared_desktop_installer_path_at(&meta, "7.8.0-beta.2"),
+            Some(installer.clone())
+        );
+
+        // Already upgraded to the same version: drop stale metadata.
+        assert_eq!(
+            prepared_desktop_installer_path_at(&meta, "7.8.0-beta.3"),
+            None
+        );
+        assert!(!meta.exists());
+
+        // Legacy metadata without version is rejected and cleaned up.
+        std::fs::write(
+            &meta,
+            serde_json::json!({ "path": installer.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared_desktop_installer_path_at(&meta, "7.8.0-beta.2"),
+            None
+        );
+        assert!(!meta.exists());
+
+        // Missing installer file is rejected and cleaned up.
+        persist_prepared_desktop_installer_at(&meta, &installer, "7.8.0-beta.4").unwrap();
+        std::fs::remove_file(&installer).unwrap();
+        assert_eq!(
+            prepared_desktop_installer_path_at(&meta, "7.8.0-beta.2"),
+            None
+        );
+        assert!(!meta.exists());
     }
 
     fn sample_release(tag: &str, prerelease: bool) -> ListedRelease {

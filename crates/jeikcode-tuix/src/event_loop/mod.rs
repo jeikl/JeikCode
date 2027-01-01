@@ -3745,6 +3745,8 @@ pub struct LoopCtx {
     /// Cache of "Always Allow" tool/command decisions for the active TUI session.
     pub allowed_always: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub native_tools: std::collections::HashMap<String, (String, std::time::Instant)>,
+    /// 流式工具调用参数阶段按 `index` 缓存工具名，避免续片缺省 `name` 时回退为 `"tool"`。
+    pub streaming_tool_names: std::collections::HashMap<u32, String>,
     /// Force-exit watchdog deadline. Armed by [`arm_shutdown_watchdog`] when the
     /// user genuinely asks to leave (`/quit`, `/exit`, a confirmed Ctrl+C). The
     /// normal exit is the graceful break (Idle + `cmd_tx` closed); this is the
@@ -5542,25 +5544,17 @@ mod menu_tests {
         assert_eq!(
             names,
             vec![
-                "webui",
-                "provider",
-                "modelsadd",
-                "model",
-                "new",
-                "sessions",
-                "init",
-                "tokens",
-                "tasks",
-                "setup"
+                "webui", "provider", "models", "model", "new", "sessions", "init", "tokens",
+                "tasks", "setup"
             ]
         );
         assert!(reg.find("app").is_none(), "/app command must be removed");
         assert!(!names.contains(&"app"));
-        assert_eq!(
-            reg.find("modeladd").map(|c| c.name),
-            Some("modelsadd"),
-            "modeladd stays as an alias of /modelsadd"
+        assert!(
+            reg.find("modelsadd").is_none(),
+            "/modelsadd command must be replaced by /models"
         );
+        assert_eq!(reg.find("models").map(|c| c.name), Some("models"));
     }
 
     #[test]
@@ -6983,18 +6977,21 @@ mod tool_format_tests {
             display_batch_child_running_name("global_search_replace"),
             "Editing"
         );
+        assert_eq!(
+            display_batch_child_running_name("parallel_edit_files"),
+            "Editing"
+        );
         assert_eq!(display_batch_child_running_name("write"), "Writing");
         assert_eq!(display_batch_child_running_name("write_file"), "Writing");
         assert_eq!(display_batch_child_running_name("create_file"), "Writing");
         assert_eq!(display_batch_child_running_name("read_file"), "Reading");
         assert_eq!(display_batch_child_running_name("read"), "Reading");
-        assert_eq!(display_batch_child_running_name("grep"), "Searching");
-        assert_eq!(display_batch_child_running_name("glob"), "Searching");
+        assert_eq!(display_batch_child_running_name("grep"), "Grepping");
+        assert_eq!(display_batch_child_running_name("glob"), "Finding");
         assert_eq!(
             display_batch_child_running_name("code_explore"),
-            "Searching"
+            "Exploring"
         );
-        assert_eq!(display_batch_child_running_name("repo_map"), "Searching");
         assert_eq!(display_batch_child_running_name("bash"), "Running");
         assert_eq!(display_batch_child_running_name("run_command"), "Running");
         assert_eq!(display_batch_child_running_name("shell"), "Running");
@@ -7279,13 +7276,6 @@ mod tool_format_tests {
         let args = r#"{"query":"BaseTotalAmount"}"#;
         let out = format_tool_detail("code_explore", args);
         assert_eq!(out, "BaseTotalAmount");
-    }
-
-    #[test]
-    fn format_tool_detail_repo_map_with_focus() {
-        let args = r#"{"path":"src","focus":"auth"}"#;
-        let out = format_tool_detail("repo_map", args);
-        assert_eq!(out, "src (focus: auth)");
     }
 
     #[test]
@@ -9973,6 +9963,9 @@ mod external_config_tests {
                 compat: Default::default(),
                 pricing: None,
                 supports_vision: None,
+                supports_video: None,
+                supports_audio: None,
+                supports_rich_media: None,
                 reasoning_model: None,
             },
         );
@@ -10117,7 +10110,7 @@ mod external_config_tests {
             .models
             .get_mut("account/old")
             .unwrap()
-            .context_window = 64_000;
+            .context_window = Some(64_000);
 
         let merged = merge_persisted_config_preserving_active(&current, persisted, true);
 
@@ -10220,7 +10213,7 @@ mod external_config_tests {
             .models
             .get_mut("account/old")
             .unwrap()
-            .context_window = 64_000;
+            .context_window = Some(64_000);
 
         let merged = merge_persisted_config_preserving_active(&current, persisted, false);
 
@@ -10311,7 +10304,7 @@ mod external_config_tests {
             .models
             .get_mut("account/old")
             .unwrap()
-            .context_window = 64_000;
+            .context_window = Some(64_000);
         desired.language = Some(jeikcode_config::locale::Locale::ZhCn);
 
         let saved = config_for_persistence(&desired, &persisted, false);
@@ -10320,7 +10313,7 @@ mod external_config_tests {
         let resolved = saved.resolve_model(None).unwrap();
         assert_eq!(resolved.selection_id, "account/new");
         assert_eq!(resolved.model, "new-wire");
-        assert_eq!(saved.models["account/old"].context_window, 64_000);
+        assert_eq!(saved.models["account/old"].context_window, Some(64_000));
         assert_eq!(saved.language, Some(jeikcode_config::locale::Locale::ZhCn));
     }
 
@@ -10385,6 +10378,7 @@ mod external_config_tests {
                 "new-account".into(),
                 jeikcode_config::config::provider::ProviderAccountConfig {
                     provider: "openai".into(),
+                    protocol: None,
                     display_name: None,
                     api_key: None,
                     base_url: None,
@@ -10393,6 +10387,7 @@ mod external_config_tests {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
             Ok("new-account".to_string())
@@ -14133,6 +14128,13 @@ pub(crate) fn set_agent_mode(
         .ok();
     jeikcode_daemon::live_set_mode(mode); // daemon ApprovalMode == core Mode
     jeikcode_daemon::update_session_config_approval_mode(&ctx.current_session.id, mode.wire());
+    {
+        let mgr = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir);
+        if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+            meta.approval_mode = Some(mode.wire().to_string());
+            let _ = mgr.write_meta(&meta);
+        }
+    }
     // The footer persistently shows the current mode, so a scrollback feedback line
     // is redundant in the interactive renderer — and it spams on rapid Tab / Shift+Tab
     // cycling. Emit it ONLY in plain mode (pipe / CI), which has no persistent footer.
@@ -14513,6 +14515,14 @@ fn poll_agent_requested_config_reload(
 }
 
 pub(crate) fn request_capability_reload(ctx: &mut LoopCtx) -> Result<(), String> {
+    request_capability_reload_with_options(ctx, true, false)
+}
+
+pub(crate) fn request_capability_reload_with_options(
+    ctx: &mut LoopCtx,
+    reconcile_mcp: bool,
+    retry_failed_mcp: bool,
+) -> Result<(), String> {
     if ctx.pending_session_transition.is_some()
         || ctx.pending_session_resume.is_some()
         || ctx.pending_session_resume_preparation.is_some()
@@ -14522,13 +14532,15 @@ pub(crate) fn request_capability_reload(ctx: &mut LoopCtx) -> Result<(), String>
     }
     let plugin_skill_dirs =
         jeikcode_capabilities::plugin::loader::installed_plugin_skill_dirs(&ctx.working_dir);
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async {
-            jeikcode_capabilities::mcp::ProjectMcpPool::global()
-                .reload_full(&ctx.working_dir)
-                .await;
-        })
-    });
+    if reconcile_mcp {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                jeikcode_capabilities::mcp::ProjectMcpPool::global()
+                    .reconcile_all_with_options(&ctx.working_dir, None, retry_failed_mcp)
+                    .await;
+            })
+        });
+    }
     ctx.runtime
         .reload_capabilities(
             plugin_skill_dirs.clone(),
@@ -14607,7 +14619,7 @@ pub(crate) fn reload_plugins(ctx: &mut LoopCtx) -> (usize, Vec<String>) {
     // Hook executor lives on the agent loop. Send a one-shot rebuild signal
     // so plugin-contributed hooks (especially UserPromptSubmit) fire on the
     // next user message rather than waiting for /cd or restart.
-    if let Err(error) = request_capability_reload(ctx) {
+    if let Err(error) = request_capability_reload_with_options(ctx, false, false) {
         warnings.push(error);
     }
     (loaded, warnings)
@@ -14717,12 +14729,7 @@ where
     } = match commit_config_delta(&ctx.config_store, mutate) {
         Ok(committed) => committed,
         Err(error) => {
-            renderer.render(UiLine::Error(
-                crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                    error: &error.to_string(),
-                })
-                .into_owned(),
-            ));
+            renderer.render(UiLine::Error(error.to_string()));
             renderer.flush();
             return None;
         }
@@ -14814,12 +14821,7 @@ fn save_and_reload_with_notice(
             language_change_notice,
         ),
         Err(e) => {
-            renderer.render(UiLine::Error(
-                crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                    error: &format!("{}", e),
-                })
-                .into_owned(),
-            ));
+            renderer.render(UiLine::Error(e.to_string()));
             renderer.flush();
             false
         }
@@ -14905,12 +14907,7 @@ pub(crate) fn save_proxy_and_reload(
         match commit_proxy_config(&ctx.config_store, &proxy) {
             Ok(committed) => committed,
             Err(error) => {
-                renderer.render(UiLine::Error(
-                    crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                        error: &error.to_string(),
-                    })
-                    .into_owned(),
-                ));
+                renderer.render(UiLine::Error(error.to_string()));
                 renderer.flush();
                 return false;
             }
@@ -14963,12 +14960,7 @@ pub(crate) fn save_language_and_reload(
         ) {
             Ok(committed) => committed.commit,
             Err(error) => {
-                renderer.render(UiLine::Error(
-                    crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                        error: &error.to_string(),
-                    })
-                    .into_owned(),
-                ));
+                renderer.render(UiLine::Error(error.to_string()));
                 renderer.flush();
                 return false;
             }
@@ -15089,7 +15081,16 @@ pub(crate) fn apply_session_model_switch(
             .update_meta(&ctx.current_session.id, |meta| {
                 meta.preferred_model = Some(provider_name.to_string());
             });
-        select_provider_and_reload(ctx, provider_name, renderer)
+        let switched = select_provider_and_reload(ctx, provider_name, renderer);
+        if switched {
+            let account_id = ctx
+                .config
+                .logical_models()
+                .get(provider_name)
+                .map(|m| m.account.clone());
+            jeikcode_daemon::record_model_used(account_id.as_deref(), provider_name);
+        }
+        switched
     }
 }
 
@@ -15103,6 +15104,12 @@ pub(crate) fn promote_pending_first_turn_default_model(ctx: &mut LoopCtx) {
     if ctx.config.resolve_model(Some(&provider_name)).is_err() {
         return;
     }
+    let account_id = ctx
+        .config
+        .logical_models()
+        .get(&provider_name)
+        .map(|m| m.account.clone());
+    jeikcode_daemon::record_model_used(account_id.as_deref(), &provider_name);
     let store = ctx.config_store.clone();
     match store.update(|config| {
         if config.resolve_model(Some(&provider_name)).is_err() {
@@ -15179,12 +15186,7 @@ pub(crate) fn set_default_provider_and_reload(
     }) {
         Ok(commit) => commit,
         Err(error) => {
-            renderer.render(UiLine::Error(
-                crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                    error: &error.to_string(),
-                })
-                .into_owned(),
-            ));
+            renderer.render(UiLine::Error(error.to_string()));
             renderer.flush();
             return false;
         }
@@ -15353,6 +15355,26 @@ fn withdraw_pending_steer_to_draft(
             Some(display_text.clone()),
             pending.message_id.clone(),
         );
+        let mgr = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir);
+        if let Ok(db) =
+            jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(mgr.root())
+        {
+            db.record_named_event(
+                &ctx.current_session.id,
+                "steer",
+                "cancel",
+                "cancelled",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "source": "tui_withdraw",
+                    "message_id": pending.message_id,
+                    "text_preview": display_text.chars().take(240).collect::<String>(),
+                }),
+            );
+        }
     }
     app.buf.restore_cancelled_text(display_text);
     use std::collections::hash_map::DefaultHasher;
@@ -16510,6 +16532,25 @@ mod bypass_approval_tests {
             "bash grants are command-scoped and must not imply tool-wide approval"
         );
         assert_eq!((opts[2].kind, opts[2].accel), (ApprovalKind::Deny, 'n'));
+    }
+
+    #[test]
+    fn approval_panel_identity_unwraps_mcp_target_and_params() {
+        use super::{display_tool_name, format_tool_detail, get_approval_cache_key};
+        let (tool, args) = jeikcode_capabilities::mcp::approval_display_identity(
+            "mcp_call",
+            r#"{"tool":"mcp__rea__analyze_function","params":{"procedure":"main"}}"#,
+        );
+        let display = display_tool_name(&tool);
+        let detail = format_tool_detail(&tool, &args);
+        assert!(!display.contains("mcp_call"));
+        assert!(display.contains("analyze_function"));
+        assert!(detail.contains("main"));
+        assert!(!detail.contains("params"));
+        assert_eq!(
+            get_approval_cache_key(&tool, &args),
+            "mcp__rea__analyze_function::"
+        );
     }
 
     #[test]
@@ -19266,20 +19307,42 @@ fn project_kernel_event(
 ) -> Option<AgentEvent> {
     use jeikcode_kernel::event::AgentEvent as Kernel;
     match event {
-        Kernel::TurnStarted => Some(AgentEvent::PhaseChange(AgentPhase::Thinking)),
+        Kernel::TurnStarted => {
+            ctx.streaming_tool_names.clear();
+            Some(AgentEvent::PhaseChange(AgentPhase::Thinking))
+        }
+        Kernel::AssistantMessage { .. } => {
+            ctx.streaming_tool_names.clear();
+            None
+        }
         Kernel::TextDelta(text) => Some(AgentEvent::TextDelta(text)),
         Kernel::Reasoning(text) => Some(AgentEvent::ReasoningDelta(text)),
         Kernel::ToolCallStreaming {
-            name, arguments, ..
+            index,
+            name,
+            arguments,
+            ..
         } => {
+            let resolved_name = match name.filter(|n| !n.is_empty()) {
+                Some(n) => {
+                    ctx.streaming_tool_names.insert(index, n.clone());
+                    n
+                }
+                None => ctx
+                    .streaming_tool_names
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or_else(|| "tool".into()),
+            };
             let arg_chars = arguments.chars().count();
             Some(AgentEvent::ToolCallStreaming {
-                name: name.unwrap_or_else(|| "tool".into()),
+                name: resolved_name,
                 hint: arguments.chars().take(80).collect(),
                 arg_chars,
             })
         }
         Kernel::ToolBatchStarted { batch_id, calls } => {
+            ctx.streaming_tool_names.clear();
             Some(AgentEvent::ToolBatchStarted { batch_id, calls })
         }
         Kernel::ToolBatchCompleted {
@@ -19317,17 +19380,18 @@ fn project_kernel_event(
             success: !is_error,
             preview_output,
         }),
-        Kernel::ToolResult { result } => {
-            let (name, started) = ctx
-                .native_tools
-                .remove(&result.call_id)
-                .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
+        Kernel::ToolResult { result, call } => {
+            let (name, duration) = match (ctx.native_tools.remove(&result.call_id), call) {
+                (Some((name, started)), _) => (name, started.elapsed()),
+                (None, Some(call)) => (call.name, std::time::Duration::ZERO),
+                (None, None) => ("tool".into(), std::time::Duration::ZERO),
+            };
             Some(AgentEvent::ToolCallResult {
                 call_id: result.call_id,
                 name,
                 output: result.content,
                 success: !result.is_error,
-                duration: started.elapsed(),
+                duration,
                 background_meta: result.background_meta,
             })
         }
@@ -19342,10 +19406,13 @@ fn project_kernel_event(
             system_event,
         }),
         Kernel::Usage(meta) => Some(project_token_usage(meta)),
-        Kernel::Error { message, .. } => Some(AgentEvent::Error {
-            error: message,
-            snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
-        }),
+        Kernel::Error { message, .. } => {
+            ctx.streaming_tool_names.clear();
+            Some(AgentEvent::Error {
+                error: message,
+                snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
+            })
+        }
         Kernel::Warning(message) => Some(AgentEvent::Warning(message)),
         Kernel::SystemNotice(notice) => {
             if notice.kind == jeikcode_kernel::event::NoticeKind::RateLimit
@@ -19374,10 +19441,11 @@ fn project_kernel_event(
         Kernel::UserMessage { message_id, .. } => {
             Some(AgentEvent::UserMessageIdentified { message_id })
         }
-        Kernel::Cancelled
-        | Kernel::Request { .. }
-        | Kernel::Snapshot { .. }
-        | Kernel::TurnComplete { .. }
+        Kernel::Cancelled | Kernel::Request { .. } | Kernel::TurnComplete { .. } => {
+            ctx.streaming_tool_names.clear();
+            None
+        }
+        Kernel::Snapshot { .. }
         | Kernel::CompactionStarted { .. }
         | Kernel::Compacted { .. }
         | Kernel::CompactionFailed { .. } => None,
@@ -19727,6 +19795,42 @@ mod tui_semantic_display_tests {
         assert_eq!(
             tool_batch_label(&[call("1", "read", true), call("2", "bash", false)], false),
             "Running 2 tools"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "grep", true), call("2", "grep", true)], true),
+            "Grepping 2 patterns in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "glob", true), call("2", "glob", true)], true),
+            "Finding 2 patterns in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[
+                    call("1", "code_explore", true),
+                    call("2", "code_explore", true)
+                ],
+                true
+            ),
+            "Exploring 2 queries in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "web_search", true)], false),
+            "Searching 1 query"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[call("1", "web_search", true), call("2", "web_search", true)],
+                true
+            ),
+            "Searching 2 queries in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[call("1", "web_fetch", true), call("2", "web_fetch", true)],
+                true
+            ),
+            "Fetching 2 pages in parallel"
         );
     }
 
@@ -20473,6 +20577,13 @@ fn handle_runtime_event(
                             return;
                         }
                     };
+                    let mut approval = approval;
+                    let display = jeikcode_capabilities::mcp::approval_display_identity(
+                        &approval.tool,
+                        &approval.args,
+                    );
+                    approval.tool = display.0;
+                    approval.args = display.1;
                     let snapshot = request.snapshot.as_deref().cloned().unwrap_or_else(|| {
                         jeikcode_kernel::message::SessionSnapshot::new(Vec::new())
                     });
@@ -20615,6 +20726,15 @@ fn handle_runtime_event(
                         &ctx.current_session.id,
                         agent_mode.wire(),
                     );
+                    {
+                        let mgr = jeikcode_capabilities::session::SessionManager::for_project(
+                            &ctx.working_dir,
+                        );
+                        if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+                            meta.approval_mode = Some(agent_mode.wire().to_string());
+                            let _ = mgr.write_meta(&meta);
+                        }
+                    }
                     return;
                 }
                 CodingRuntimeEvent::WorkingDirectoryChanged(directory) => {
@@ -20849,8 +20969,20 @@ fn handle_runtime_event(
                 CodingRuntimeEvent::ContextStatsRefreshed(result) => {
                     match result {
                         Ok(stats) => {
+                            let skills_tokens =
+                                stats.breakdown.skills_prompt.min(stats.system_tokens);
+                            let mcp_tokens = stats
+                                .breakdown
+                                .mcp_prompt
+                                .min(stats.system_tokens.saturating_sub(skills_tokens));
+                            let system_tokens = stats
+                                .system_tokens
+                                .saturating_sub(skills_tokens)
+                                .saturating_sub(mcp_tokens);
                             state.on_runtime_context_stats(
-                                stats.system_tokens,
+                                system_tokens,
+                                skills_tokens,
+                                mcp_tokens,
                                 stats.sent_tokens,
                                 stats.used_tokens as usize,
                                 stats.tool_defs_tokens,
@@ -21480,6 +21612,15 @@ fn publish_registry_runtime_event(
         bg_runtime::RuntimeEventPayload::Native(event) => (0, event.clone()),
         _ => return,
     };
+
+    let is_observer = if runtime_id == ctx.foreground_runtime_id {
+        ctx.runtime.is_shared_observer()
+    } else {
+        ctx.bg_manager.is_shared_observer_for_runtime(runtime_id)
+    };
+    if is_observer {
+        return;
+    }
 
     let host = InProcessSessionHost::new();
     let session_id = if runtime_id == ctx.foreground_runtime_id {
@@ -22949,12 +23090,17 @@ fn reconcile_authority_interactive(
                 .and_then(|value| value.as_str())
                 .unwrap_or("")
                 .to_string();
-            let arguments = item
+            let raw_arguments = item
                 .payload
                 .get("arguments")
-                .and_then(|value| value.as_str())
-                .unwrap_or("{}")
-                .to_string();
+                .cloned()
+                .unwrap_or(serde_json::Value::String("{}".to_string()));
+            let raw_arguments = match raw_arguments {
+                serde_json::Value::String(arguments) => arguments,
+                value => value.to_string(),
+            };
+            let (tool_name, arguments) =
+                jeikcode_capabilities::mcp::approval_display_identity(&tool_name, &raw_arguments);
             if !tool_name.is_empty() {
                 let display = display_tool_name(&tool_name);
                 let detail = format_tool_detail(&tool_name, &arguments);
@@ -25551,7 +25697,10 @@ pub(crate) fn mirror_live_kernel_event(
         Kernel::ToolStarted { call } => {
             mirror_live_attach_tool_call(session, call.clone());
         }
-        Kernel::ToolResult { result } => {
+        Kernel::ToolResult { result, call } => {
+            if let Some(call) = call {
+                mirror_live_attach_tool_call(session, call.clone());
+            }
             let already = session.messages.iter().rev().take(16).any(|m| {
                 m.role == Role::Tool && m.tool_call_id.as_deref() == Some(result.call_id.as_str())
             });
@@ -25797,6 +25946,7 @@ mod session_naming_tests {
                     is_error: false,
                     ..Default::default()
                 },
+                call: None,
             },
         );
         let roles: Vec<_> = session.messages.iter().map(|m| m.role.clone()).collect();
@@ -25812,6 +25962,38 @@ mod session_naming_tests {
         assert_eq!(session.messages[1].tool_calls.len(), 1);
         assert_eq!(session.messages[1].tool_calls[0].id, "c-1");
         assert_eq!(session.messages[2].tool_call_id.as_deref(), Some("c-1"));
+    }
+
+    #[test]
+    fn mirror_live_kernel_event_attaches_unstarted_blocked_call() {
+        let mut session = Session::default_session(std::path::PathBuf::from("/tmp/project"));
+        mirror_live_kernel_event(
+            &mut session,
+            &jeikcode_kernel::event::AgentEvent::ToolResult {
+                result: jeikcode_kernel::tool::ToolResult {
+                    call_id: "c-glob".into(),
+                    content: "blocked: searching a sensitive path with `glob` is not supported"
+                        .into(),
+                    is_error: true,
+                    ..Default::default()
+                },
+                call: Some(jeikcode_kernel::tool::ToolCall {
+                    id: "c-glob".into(),
+                    name: "glob".into(),
+                    arguments: r#"{"path":"/root/.ssh","pattern":"*"}"#.into(),
+                }),
+            },
+        );
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].role, Role::Assistant);
+        assert_eq!(session.messages[0].tool_calls.len(), 1);
+        assert_eq!(session.messages[0].tool_calls[0].name, "glob");
+        assert_eq!(
+            session.messages[0].tool_calls[0].arguments,
+            r#"{"path":"/root/.ssh","pattern":"*"}"#
+        );
+        assert_eq!(session.messages[1].role, Role::Tool);
+        assert_eq!(session.messages[1].tool_call_id.as_deref(), Some("c-glob"));
     }
 
     #[test]
@@ -27192,9 +27374,9 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
             | "search_replace"
             | "global_search_replace"
             | "parallel_edit_files" => ("Editing", "file".to_string(), "files".to_string()),
-            "grep" | "glob" | "code_explore" | "repo_map" => {
-                ("Searching", "pattern".to_string(), "patterns".to_string())
-            }
+            "grep" => ("Grepping", "pattern".to_string(), "patterns".to_string()),
+            "glob" => ("Finding", "pattern".to_string(), "patterns".to_string()),
+            "code_explore" => ("Exploring", "query".to_string(), "queries".to_string()),
             "bash" | "run_command" => ("Running", "command".to_string(), "commands".to_string()),
             "request_user_input" => ("Asking", "question".to_string(), "questions".to_string()),
             "jeikcode_config" | "jeikcode_config_guide" | "jeikcode_config_reload" => {
@@ -27215,7 +27397,8 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
             "todo_write" | "todowrite" | "todo" => {
                 ("Updating", "plan".to_string(), "plans".to_string())
             }
-            "web_search" | "web_fetch" => ("Fetching", "page".to_string(), "pages".to_string()),
+            "web_search" => ("Searching", "query".to_string(), "queries".to_string()),
+            "web_fetch" => ("Fetching", "page".to_string(), "pages".to_string()),
             _ => ("Running", format!("{raw} call"), format!("{raw} calls")),
         };
         let noun = if count == 1 { singular } else { plural };
@@ -27247,16 +27430,22 @@ pub(crate) fn is_batch_diff_tool(name: &str) -> bool {
 }
 
 /// 批量调用运行中的子行标签：所有已知工具家族先展示进行时（如 `Editing` / `Writing` /
-/// `Reading` / `Searching` / `Running`），完成后由结果更新切回正式工具名；未知或 MCP 工具保持原短名。
+/// `Reading` / `Grepping` / `Finding` / `Exploring` / `Searching` / `Running`），完成后由结果更新切回正式工具名；未知或 MCP 工具保持原短名。
 pub(crate) fn display_batch_child_running_name(name: &str) -> String {
     match name.trim().to_ascii_lowercase().as_str() {
         "read" | "read_file" | "jeikcode_config" | "jeikcode_config_guide" => "Reading".to_string(),
         "jeikcode_config_reload" => "Reloading".to_string(),
-        "edit" | "edit_file" | "apply_patch" | "search_replace" | "global_search_replace" => {
-            "Editing".to_string()
-        }
+        "edit"
+        | "edit_file"
+        | "apply_patch"
+        | "search_replace"
+        | "global_search_replace"
+        | "parallel_edit_files" => "Editing".to_string(),
         "write" | "write_file" | "create_file" => "Writing".to_string(),
-        "grep" | "glob" | "code_explore" | "repo_map" | "web_search" => "Searching".to_string(),
+        "grep" => "Grepping".to_string(),
+        "glob" => "Finding".to_string(),
+        "code_explore" => "Exploring".to_string(),
+        "web_search" => "Searching".to_string(),
         "web_fetch" => "Fetching".to_string(),
         "bash" | "run_command" | "shell" | "task_ctl" | "taskctl" => "Running".to_string(),
         "request_user_input" => "Asking".to_string(),
@@ -27526,23 +27715,6 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
             } else {
                 let detail = format!("{q} in {p}");
                 crate::width::truncate_with_ellipsis(&detail, 150)
-            }
-        }
-        "repo_map" => {
-            let p = get_str("path").unwrap_or_default();
-            let focus = get_str("focus").unwrap_or_default();
-            if focus.is_empty() {
-                if p.is_empty() {
-                    ".".to_string()
-                } else {
-                    crate::width::truncate_with_ellipsis(&p, 100)
-                }
-            } else if p.is_empty() || p == "." {
-                let detail = format!("focus: {focus}");
-                crate::width::truncate_with_ellipsis(&detail, 100)
-            } else {
-                let detail = format!("{p} (focus: {focus})");
-                crate::width::truncate_with_ellipsis(&detail, 120)
             }
         }
         "glob" => {
@@ -28758,13 +28930,23 @@ fn persist_reasoning_effort(ctx: &mut LoopCtx) {
         Ok(commit) => ctx.observed_config_revision = Some(commit.snapshot.revision),
         Err(e) => eprintln!("[reasoning_effort] failed to save config: {e}"),
     }
+    let budget = ctx
+        .config
+        .provider_config_for_selection(&selection)
+        .and_then(|provider| provider.thinking_budget);
     jeikcode_daemon::update_session_config_effort(
         &ctx.current_session.id,
         ctx.reasoning_effort.as_deref(),
-        ctx.config
-            .provider_config_for_selection(&selection)
-            .and_then(|provider| provider.thinking_budget),
+        budget,
     );
+    {
+        let mgr = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir);
+        if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+            meta.reasoning_effort = ctx.reasoning_effort.clone();
+            meta.thinking_budget = budget;
+            let _ = mgr.write_meta(&meta);
+        }
+    }
 }
 
 pub(crate) fn reasoning_effort_applicable_on_provider(ctx: &LoopCtx) -> bool {

@@ -5,7 +5,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "已共享当前会话（与浏览器实时互通）".into(),
         Msg::SessionModelRequired => "未配置模型：请先使用 /model 或 /provider 添加提供商和模型后再开始对话。".into(),
-        Msg::ConfigSyncIntroduction => "\n🔍 检测到默认配置（已自动保护用户模型、默认选择模型与档位等自定义项）发生更改：\n   MCP / skills 相关项默认不勾选（多为用户自定义接线），可用空格勾选后覆盖。\n   覆盖文件或目录项如下（使用 ↑/↓ 导航，[空格] 选择/取消，[a] 全选，[Enter] 确认更新，[ESC] 跳过）：\n".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 检测到默认配置（已自动保护用户模型、默认选择模型与档位等自定义项）发生更改：\n   MCP / skills 相关项默认不勾选（多为用户自定义接线），可用空格勾选后覆盖。\n   覆盖文件或目录项如下（使用 ↑/↓ 导航，[空格] 选择/取消，[d] 查看差异，[a] 全选，[Enter] 确认更新，[ESC] 跳过）：\n".into(),
         Msg::ConfigSyncStatus { change, description } => {
             let status = match change {
                 super::ConfigSyncChange::New => " (新增文件)",
@@ -13,6 +13,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
                 super::ConfigSyncChange::Obsolete => " (已废弃/建议清理)",
             };
             format!("{description}{status}").into()
+        },
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("源：{source} → 目标（新建）：{target}").into(),
+            super::ConfigSyncChange::Modified => format!("源：{source} → 目标（覆盖）：{target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("目标（清理/迁移）：{target}").into(),
         },
         Msg::ConfigSyncUnchanged { skipped } => if skipped {
             "⏩ 已按 [ESC] 跳过默认配置文件更新，保持当前本地配置不变。".into()
@@ -227,10 +232,20 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("（{current}/{total}）").into(),
 
         // ── Provider 面板 ──
-        Msg::ProviderPanelTabAccounts => "账号".into(),
+        Msg::ProviderPanelTabAccounts => "提供商".into(),
         Msg::ProviderPanelTabModels => "模型".into(),
         Msg::ProviderPanelEmptyAccounts =>
             "（尚无 Provider — 按 Ctrl+A 添加）".into(),
+        Msg::ProviderPanelTabEndpoints => "端点".into(),
+        Msg::ProviderPanelAddEndpointRow => "+ 添加端点".into(),
+        Msg::ProviderPanelEndpointsHint => "Enter 默认 · Ctrl+A 添加 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab · Esc".into(),
+        Msg::ProviderPanelFilteredEndpointsHint { account } =>
+            format!("〔{account}〕· Enter 默认 · Ctrl+A 添加 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab 全部 · Esc").into(),
+        Msg::ProviderPanelAddEndpointTitle => "【添加端点】".into(),
+        Msg::ProviderPanelEditEndpointTitle { id } =>
+            format!("【编辑端点 {id}】").into(),
+        Msg::ProviderPanelEndpointFormHint => "Space 勾选 · Ctrl+S 保存 · Esc 返回".into(),
+        Msg::ProviderPanelEndpointSaved => "端点已保存。".into(),
         Msg::ProviderPanelNoMatchingAccounts => "（无匹配的 Provider）".into(),
         Msg::ProviderPanelEmptyModels =>
             "（尚无模型 — 按 Ctrl+A 添加，将拉取上游 /models）".into(),
@@ -240,23 +255,30 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelModelCount { count } => format!("{count} 个模型").into(),
         Msg::ProviderPanelAddModelRow => "＋ 添加模型".into(),
         Msg::ProviderPanelAddProviderRow => "＋ 添加自定义 provider".into(),
+        Msg::ProviderPanelCustomProvider => "自定义提供商".into(),
         Msg::ProviderPanelAccountsHint =>
-            "筛选 · ↑↓选择 · ↵模型 · Ctrl+A添加 · Ctrl+E编辑 · Ctrl+Dx2 删除 · Tab切换 · Esc关闭".into(),
+            "Ctrl+A 添加 · Enter/Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab · Esc".into(),
         Msg::ProviderPanelModelsHint =>
-            "筛选 · ↑↓选择 · ↵默认/添加 · Ctrl+A添加模型并拉取上游列表 · Ctrl+E编辑 · Ctrl+Dx2 删除 · Tab切换 · Esc关闭".into(),
+            "Enter 默认 · Ctrl+A 添加 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab · Esc".into(),
         Msg::ProviderPanelFilteredModelsHint { account } =>
-            format!("〔{account}〕· ↑↓选择 · ↵默认/添加 · Ctrl+A添加模型并拉取上游列表 · Ctrl+E编辑 · Ctrl+Dx2 删除 · Tab全部 · Esc关闭").into(),
+            format!("〔{account}〕· Enter 默认 · Ctrl+A 添加 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab 全部 · Esc").into(),
         Msg::ProviderPanelModelSaved { model } => format!("已保存模型“{model}”。").into(),
         Msg::ProviderPanelImageDirectWhileVlSet => {
             "贴图将直发本模型；要用 VL 请关闭「支持图片输入」。".into()
         }
         Msg::ProviderPanelAddTitle => "【添加 Provider】".into(),
         Msg::ProviderPanelEditAccountTitle { account } =>
-            format!("【编辑账号 {account}】").into(),
+            format!("【编辑提供商 {account}】").into(),
         Msg::ProviderPanelAddModelTitle => "【添加模型】".into(),
         Msg::ProviderPanelEditModelTitle => "【编辑模型】".into(),
         Msg::ProviderPanelFieldVendor => "厂商".into(),
-        Msg::ProviderPanelFieldAccount => "账号".into(),
+        Msg::ProviderPanelFieldProvider => "提供商".into(),
+        Msg::ProviderPanelFieldAccount => "提供商".into(),
+        Msg::ProviderPanelFieldEndpoint => "端点".into(),
+        Msg::ProviderPanelFieldEndpoints { count } => format!("端点 ({count})").into(),
+        Msg::ProviderPanelEndpointCount { count } => format!("{count} 个端点").into(),
+        Msg::ProviderPanelEndpointFullUrl => "自定义".into(),
+        Msg::ProviderPanelSaveButton => "保存".into(),
         Msg::ProviderPanelFieldName => "名称".into(),
         Msg::ProviderPanelFieldProtocol => "协议".into(),
         Msg::ProviderPanelRequired => "(必填)".into(),
@@ -271,36 +293,56 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelCapabilitySourceModelsDev => "目录共识".into(),
         Msg::ProviderPanelCapabilitySourceNameInference => "名称推断".into(),
         Msg::ProviderPanelCapabilitySourceUnknown => "未检测到".into(),
-        Msg::ProviderPanelFieldSupportsVision => "支持图片输入？".into(),
+        Msg::ProviderPanelFieldSupportsVision => "图片输入".into(),
         Msg::ProviderPanelVisionYes => "是 [✓]".into(),
         Msg::ProviderPanelVisionNo => "否 [ ]".into(),
-        Msg::ProviderPanelFieldReasoningModel => "是否为思考模型？".into(),
-        Msg::ProviderPanelFieldReasoningHistory => "包含思考历史？".into(),
+        Msg::ProviderPanelFieldSupportsVideo => "支持视频输入？".into(),
+        Msg::ProviderPanelFieldSupportsAudio => "支持音频输入？".into(),
+        Msg::ProviderPanelFieldSupportsRichMedia => "支持文档与多媒体输入？".into(),
+        Msg::ProviderPanelFieldReasoningModel => "思考模型".into(),
+        Msg::ProviderPanelFieldReasoningHistory => "思考历史".into(),
         Msg::ProviderPanelReasoningYes => "是 [✓]".into(),
         Msg::ProviderPanelReasoningNo => "否 [ ]".into(),
         Msg::ProviderPanelFieldMakeDefault => "设为默认".into(),
-        Msg::ProviderPanelSwitchHint => "←→ 切换".into(),
+        Msg::ProviderPanelSwitchHint => "".into(),
+        Msg::ProviderPanelSearchHint => "Enter".into(),
+        Msg::ProviderPanelPickProviderTitle => "选择提供商".into(),
+        Msg::ProviderPanelPickAccountTitle => "选择提供商".into(),
+        Msg::ProviderPanelPickEndpointTitle => "选择端点".into(),
+        Msg::ProviderPanelSelectHint => "Enter 确认 · Esc 返回".into(),
+        Msg::ProviderPanelEnterSearch => "Enter 搜索".into(),
+        Msg::ProviderPanelNoMatches => "无匹配项".into(),
         Msg::ProviderPanelEnvHint { env } => format!("留空使用 ${env}").into(),
         Msg::ProviderPanelDefaultValue => "自动推荐".into(),
         Msg::ProviderPanelKeepOriginal => "留空保留原值".into(),
-        Msg::ProviderPanelProviderFormHint => "Tab/↵ 下一项（末项 ↵ 保存）  ←→ 切厂商  空格 勾选  Esc 返回".into(),
-        Msg::ProviderPanelAccountFormHint => "Tab/↵ 下一项（末项 ↵ 保存）  Esc 返回".into(),
-        Msg::ProviderPanelAddAccountHint => "Tab/↵ 下一项（末项 ↵ 保存）  ←→ 切协议  Esc 返回  （名称必填；模型到模型页加）".into(),
-        Msg::ProviderPanelEditAccountLockedHint => "Tab/↵ 下一项（末项 ↵ 保存）  Esc 返回  （厂商协议已锁定）".into(),
-        Msg::ProviderPanelEditAccountHint => "Tab/↵ 下一项（末项 ↵ 保存）  ←→ 切协议  Esc 返回".into(),
+        Msg::ProviderPanelProviderFormHint => "Space 勾选 · Esc 返回".into(),
+        Msg::ProviderPanelAccountFormHint => "Esc 返回".into(),
+        Msg::ProviderPanelAddAccountHint => "Space 切换 · Ctrl+N 加端点 · Ctrl+D 删端点 · Ctrl+S 保存 · Esc 返回".into(),
+        Msg::ProviderPanelEditAccountLockedHint => "Space 勾选 · Ctrl+S 保存 · Esc 返回".into(),
+        Msg::ProviderPanelEditAccountHint => "Space 切换 · Ctrl+N 加端点 · Ctrl+D 删端点 · Ctrl+S 保存 · Esc 返回".into(),
         Msg::ProviderPanelAccountNeedsKeyHint => "(该 provider 尚未配置)".into(),
-        Msg::ProviderPanelModelFormHint => "打开即拉取上游列表  输入筛选  ↑↓选择  Tab/↵填入  ←→切账号（模型框为空时）  空格切换  末项↵保存  Esc返回".into(),
-        Msg::ProviderPanelModelPlaceholder => "（自动推荐）".into(),
+        Msg::ProviderPanelModelFormHint => "Space 勾选 · Ctrl+S 保存 · Esc 返回".into(),
+        Msg::ProviderPanelModelPlaceholder => "—".into(),
         Msg::ProviderPanelUpstreamListLabel => "上游模型列表".into(),
-        Msg::ProviderPanelUpstreamPickHint => "↑↓ 选择 · Tab/↵ 填入".into(),
+        Msg::ProviderPanelUpstreamPickHint => "Tab/Enter".into(),
         Msg::ProviderPanelUpstreamLoading => "加载中…".into(),
         Msg::ProviderPanelUpstreamLoaded { n } =>
-            format!("已加载 {n} 个上游模型 · 输入即筛选 · ↑↓ 选择 · Tab/↵ 填入").into(),
+            format!("{n} 个模型").into(),
         Msg::ProviderPanelUpstreamEmpty => "上游无模型列表，可直接输入模型 id".into(),
         Msg::ProviderPanelUpstreamFailed { error } =>
             format!("上游列表请求失败（{error}），可直接输入模型 id").into(),
         Msg::ProviderPanelUpstreamNoUrl => "无可用上游地址，可直接输入模型 id".into(),
         // ── Model picker ──
+        Msg::ModelPickerTitle => "选择模型".into(),
+        Msg::ModelPickerSearchPlaceholder => "搜索模型、提供商或类型…".into(),
+        Msg::ModelsManagerTitle => "管理模型".into(),
+        Msg::ModelsManagerHint => "Enter 编辑 · Ctrl+A 添加 · Ctrl+D 删除 · Esc 返回".into(),
+        Msg::ModelsAddNewRow => "+ 添加新模型".into(),
+        Msg::ModelsDeleteConfirmTitle => "删除模型".into(),
+        Msg::ModelsDeleteConfirmBody { provider, model } =>
+            format!("确定删除 {provider} · {model}？").into(),
+        Msg::ModelsDeleteConfirmYes => "删除".into(),
+        Msg::ModelsDeleteConfirmNo => "取消".into(),
         Msg::ModelPickerNoModelsConfigured =>
             "(未配置模型 — 请使用 /provider 添加)".into(),
         Msg::ModelPickerNoModelsMatch => "(无匹配模型)".into(),
@@ -428,7 +470,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── 欢迎屏幕提示 ──
         Msg::WelcomeTipsHeading => "上手提示".into(),
-        Msg::WelcomeTipProvider => "添加模型".into(),
+        Msg::WelcomeTipProvider => "管理提供商".into(),
+        Msg::WelcomeTipModels => "管理模型".into(),
         Msg::WelcomeTipModel => "设置默认模型".into(),
         Msg::WelcomeTipResume => "查看历史会话".into(),
         Msg::WelcomeTipSetup => "重新初始化环境与配置".into(),
@@ -887,7 +930,7 @@ Msg::PluginActionBackDesc => "返回已安装插件列表".into(),
         Msg::CmdDescResume => "列出并切换会话（别名：请用 /sessions）".into(),
         Msg::CmdDescRename => "重命名当前会话".into(),
         Msg::CmdDescModel => "切换模型（设置默认 / 切换当前会话）".into(),
-        Msg::CmdDescModelAdd => "添加模型".into(),
+        Msg::CmdDescModelAdd => "管理模型".into(),
         Msg::CmdDescProvider => "添加提供商".into(),
         Msg::CmdDescStatus => "显示会话状态".into(),
         Msg::CmdDescConfig => "显示配置文件路径".into(),
@@ -972,7 +1015,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
 ".into(),
         Msg::GuideMenuDocUrl => "".into(),
         Msg::CmdGuideFallbackPrompt { question } => format!(
-            "Answer the user's JeikCode usage/config question. FIRST call the `jeikcode_config_guide` tool with the best-matching `topic` (overview, prompts, models, mcp, skills, thesaurus, tools, directories, project, updates, or all). THEN answer concisely in the user's language based only on that tool output. Do not invent settings, and do not promote third-party skill stores.\n\nUser question: {question}"
+            "Answer the user's JeikCode usage/config question. FIRST call the `jeikcode_config_guide` tool with the best-matching `topic` (overview, prompts, models, mcp, codeexplore, tools, project, updates, session, or all). THEN answer concisely in the user's language based only on that tool output. Do not invent settings, and do not promote third-party skill stores.\n\nUser question: {question}"
         ).into(),
         Msg::CmdGuideInstalling => "正在准备指南回答，请稍候...".into(),
         Msg::CmdGuideAutoInstall => "可选 ask skill 未安装，改用内置指南回答。".into(),
@@ -1058,6 +1101,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CtxProvider => "Provider".into(),
         Msg::CtxCtxName => "ctx".into(),
         Msg::CtxLabelSystemPrompt => "系统提示".into(),
+        Msg::CtxLabelSkillsPrompt => "技能提示词".into(),
+        Msg::CtxLabelMcpPrompt => "MCP 提示词".into(),
         Msg::CtxLabelToolDefs => "工具定义".into(),
         Msg::CtxLabelColdZone => "冷区".into(),
         Msg::CtxLabelMessages => "消息".into(),
@@ -1069,6 +1114,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CompactNothingShort => "（无需压缩 — 当前对话较短）\n".into(),
         Msg::CompactStarting => "（正在使用 LLM 摘要进行压缩...）\n".into(),
         Msg::CompactInterrupted => "（压缩已中断 — coding runtime 已变更或停止）\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("目标模型上下文窗口（{window}）不足以容纳系统提示词、工具定义与摘要开销（约 {overhead}），已暂停自动压缩；请调大窗口、切换更大模型或新开会话。").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("已由原模型完成降窗压缩（{from_window} → {to_window}）").into(),
         Msg::CompactUnavailableDuringSync =>
             "同步模式下 /compact 暂不可用；请先执行 /sync off".into(),
         Msg::CompactUnavailableDuringResync =>
@@ -1264,6 +1313,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliAboutMcpLogin => "完成远程 MCP 服务器的 OAuth 登录".into(),
         Msg::CliAboutMcpLogout => "删除远程 MCP 服务器的已保存 OAuth 凭证".into(),
         Msg::CliHelpContinue => "继续上一次会话而不是启动新会话".into(),
+        Msg::CliHelpResume => "按 ID 恢复指定会话（或使用 \"latest\"）".into(),
+        Msg::CliHelpInitialPrompt => "启动交互式终端界面并立即提交初始提示词".into(),
         Msg::CliHelpProvider => "指定使用的 Provider（覆盖配置默认值）".into(),
         Msg::CliHelpModel => "指定使用的模型（覆盖配置中的 Provider 模型）".into(),
         Msg::CliHelpLang => "设置界面语言（如 en、zh-CN、zh）".into(),
